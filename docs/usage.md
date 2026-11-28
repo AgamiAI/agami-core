@@ -108,7 +108,7 @@ Claude to apply.
 The panel also states what it did **not** establish, section by section. An empty
 section with such a note means "not checked", and an empty section without one
 means "checked, nothing to report" — see
-[the trust layer](trust-layer.md#every-answer-ships-a-receipt).
+[the governance layer](trust-layer.md#every-answer-ships-a-receipt).
 
 ## Common workflows
 
@@ -180,7 +180,7 @@ change), per-table + per-column Exclude / Include buttons. Useful when:
 - A re-introspect pulled in staging / archive tables you don't want considered.
 - You want to scan field names across the whole schema (e.g. "where do we have
   `created_at` columns?").
-- You want a single view of every metric definition the trust layer is enforcing.
+- You want a single view of every metric definition the governance layer is enforcing.
 
 Excluded entries flip `agami.review_state` to `rejected`. The runtime model loader
 filters them out everywhere — they never appear in prompts, never get joined to,
@@ -277,7 +277,7 @@ Parses the CSV (auto-detects headers + number formatting — currency, magnitude
 suffixes, accounting parens, percentages), generates the matching NL question for
 each row, runs it through agami, and shows a side-by-side diff. Matches are green;
 mismatches drill into the receipt so you can see *why* the two numbers disagree
-(typically a definitional disagreement, which is exactly what the trust layer is
+(typically a definitional disagreement, which is exactly what the governance layer is
 for).
 
 ### Edit the semantic model by hand
@@ -303,7 +303,7 @@ kick the refresh yourself.
 
 **What survives the re-introspect** (your hand-edits are not lost):
 - Descriptions, `choice_field` maps, metric definitions, entities
-- Trust-layer sign-offs (`signed_off_by` / `signed_off_at` / `signed_off_role`) on
+- Governance sign-offs (`signed_off_by` / `signed_off_at` / `signed_off_role`) on
   every unchanged entry
 - The rule is: **the DB is canonical for structure (tables / columns / types / PK /
   FK); the YAML is canonical for meaning** (prose, business definitions, approvals)

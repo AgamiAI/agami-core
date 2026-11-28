@@ -1,6 +1,6 @@
 # agami-core
 
-**The governed trust layer between an AI agent and your database.** The importable core behind the
+**The governance layer between AI and your database.** The importable core behind the
 [agami](https://agami.ai) Claude Code skill and MCP server — the semantic model, the shared MCP
 `TOOLS` harness, and the local query executor.
 
