@@ -14,6 +14,10 @@ below corresponds to one such version.
 
 ### Changed
 
+- **agami is "the governance layer between AI and your data", as on agami.ai.** The README, the
+  plugin and marketplace descriptions, the package README and the docs say "governance layer" where
+  they said "trust layer", and the README opens with the website's description of agami-core. Links
+  to the README's old `#the-trust-layer` section still land on it.
 - **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
   Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
   full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and

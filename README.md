@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><strong>The trust layer between AI and your data. Local. Private. Yours.</strong></p>
+<p align="center"><strong>The governance layer between AI and your data. Local. Private. Yours.</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-fair--code-blue.svg" alt="License: fair-code"></a>
@@ -19,7 +19,9 @@
 
 
 
-**agami-core** is the trust layer between an AI agent and your database — a governed, self-improving semantic model that enforces correct joins, signed-off metric definitions, and a full audit receipt on every answer. Same question, same answer, every time. It builds itself from your live schema, messy or clean. The rules live in the model, not the prompt.
+**agami-core** is the source-available distribution of [Agami](https://agami.ai), the governance layer between AI and your data. It's a semantic layer built by AI agents and approved by your team.
+
+AI guesses your business logic and gets it confidently wrong. agami-core gives Claude your team's definitions (approved joins, signed-off metrics) and shows the SQL behind each answer. Same question, same answer, every time. It builds itself from your live schema, messy or clean, and gets better with each correction. The rules live in the model, not the prompt.
 
 Real enterprise schemas have thousands of tables, mostly undocumented, with columns named `col_47` and three definitions of "revenue". That's the problem this solves.
 
@@ -83,7 +85,7 @@ who are the top 5 customers by total spend?
 **Step 3 is where the governance fires.** The sample question is deliberately one
 an ungoverned agent gets *confidently wrong* — a multi-table join where a naive
 agent silently returns a bad number. agami's pre-flight catches it and returns the
-correct answer *with a join receipt* — the trust layer, enforced on your very first
+correct answer *with a join receipt*: the governance layer, enforced on your very first
 query.
 
 **Step 4 is the real point.** Natural-language querying is everywhere; what's rare
@@ -201,7 +203,9 @@ switch to the **Plugins** tab and click **Install** on `agami-core`.
 
 Per-host walkthroughs: [docs/install/](docs/install/).
 
-## The trust layer
+<a id="the-trust-layer"></a>
+
+## The governance layer
 
 Most AI data agents quietly pick a join, quietly pick a definition of "revenue",
 and quietly return a number. agami makes every one of those decisions auditable:
@@ -288,7 +292,7 @@ connect with your permission). Details: [docs/privacy.md](docs/privacy.md).
 ## Fair-code vs hosted
 
 agami is **fair-code** (source-available). Everything here — introspection, the portable
-semantic model, NL→SQL + local execution, the trust layer, corrections, and self-hosting for
+semantic model, NL→SQL + local execution, the governance layer, corrections, and self-hosting for
 your own organization — is **free** (serving people outside your organization needs a commercial
 license). The hosted cloud adds the org-scale layer on top: advanced governance and access
 controls (**RBAC**, audit, enterprise **SSO** with SAML/SCIM), a shared multi-tenant model
@@ -342,7 +346,7 @@ by environment variables, and **LLM-free + zero-egress by default**. Self-hostin
 
 - [Quickstart & usage](docs/usage.md) — first-run walkthrough + common workflows
 - [Credentials](docs/credentials.md) — every dialect, the connection-method picker
-- [The trust layer](docs/trust-layer.md) — confidence, sign-off, receipts, snapshots
+- [The governance layer](docs/trust-layer.md) — confidence, sign-off, receipts, snapshots
 - [Format spec](docs/format-spec.md) — the semantic-model layout + a worked example
 - [Model spec workbook](plugins/agami/shared/model-spec-format.md) *(early)* — build the model from a filled-in spreadsheet ([template](plugins/agami/shared/model-spec-template.xlsx))
 - [Golden datasets](plugins/agami/shared/golden-dataset-shape.md) — the question bank `/agami-eval` scores against
