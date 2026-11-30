@@ -144,7 +144,10 @@ class OrgResolver(Protocol):
 
     OSS default = single-tenant (returns the one configured org). An implementation that *can* fail to
     place a caller raises ``PermissionError`` to refuse — the server turns that into a 403, so a
-    resolver never has to choose between a wrong default and a 500."""
+    resolver never has to choose between a wrong default and a 500.
+
+    Like ``AuthProvider``, the HTTP server calls ``resolve_org`` on a worker thread, so an implementation
+    may block and must be thread-safe."""
 
     def resolve_org(self, ctx: object | None = None) -> Org: ...
 
@@ -153,7 +156,13 @@ class OrgResolver(Protocol):
 class AuthProvider(Protocol):
     """Validate a bearer token → ``Principal`` (or ``None`` if invalid).
 
-    OSS default = presence only (enough for a token-gated server); real providers come later."""
+    OSS default = presence only (enough for a token-gated server); real providers come later.
+
+    An implementation **may block** — a database lookup on every call is fine. The HTTP server calls
+    ``validate_token`` on a worker thread, off the event loop, so a slow check delays only its own
+    request. It must therefore be **thread-safe**: concurrent requests call it at the same time from
+    different threads. It runs in a copy of the request's context, so a contextvar it sets is not seen
+    by the caller; return everything the request needs on the ``Principal``."""
 
     def validate_token(self, token: str) -> Principal | None: ...
 

@@ -117,6 +117,16 @@ def _principal_from_scope(scope: dict, auth: AuthProvider) -> object | None:
     return None
 
 
+async def _principal_for_request(scope: dict, auth: AuthProvider) -> object | None:
+    """`_principal_from_scope` for the request path: the principal the middleware already attached, or
+    the fallback re-validation run on a worker thread, since a provider may block (see `AuthProvider`).
+    The common case, a principal on the scope state, costs no thread hop."""
+    principal = (scope.get("state") or {}).get("principal")
+    if principal is not None:
+        return principal
+    return await run_blocking(_principal_from_scope, scope, auth)
+
+
 def _actor_from_scope(scope: dict, auth: AuthProvider) -> str | None:
     """The authenticated user's subject for this /mcp request, or None. Thin wrapper over
     `_principal_from_scope` — `handle_mcp` resolves the principal once and reads both values off it, so this
@@ -304,7 +314,10 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # bearer-presence locally.
         if not authz.lower().startswith("bearer "):
             return _unauthenticated(public_base_url(), request)
-        principal = self._auth.validate_token(authz[7:].strip())
+        # Off the event loop: the port allows a provider that blocks (a database lookup per call), and
+        # run on the loop it would stall every other request while it waits. Its exceptions re-raise
+        # here unchanged; a contextvar it sets stays in the worker, so it must return what it found.
+        principal = await run_blocking(self._auth.validate_token, authz[7:].strip())
         if principal is None:
             return _unauthenticated(public_base_url(), request)
         # Carry the validated principal on the ASGI scope state so the /mcp endpoint can stamp the
@@ -314,7 +327,8 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # of context; nothing downstream consumes it yet (tools key on `datasource`), so this asserts
         # the contract and reserves the seam — it does not add org-scoped behavior.
         try:
-            request.state.org = self._resolver.resolve_org(request)
+            # Off the loop for the same reason as the token check: a resolver may look the org up.
+            request.state.org = await run_blocking(self._resolver.resolve_org, request)
         except PermissionError:
             # A resolver may refuse a principal it cannot place. The refusal has to land as a clean 403,
             # not the 500 an uncaught raise would give (which leaks a traceback under debug). Authentication
@@ -720,7 +734,7 @@ def create_app(
         # middleware attached to the scope state; the actor falls back to re-validating the bearer.
         # Resolve the caller ONCE: the subject and the session must describe the same principal, and on the
         # fallback path two lookups would mean validating the same bearer twice.
-        principal = _principal_from_scope(scope, auth_provider)
+        principal = await _principal_for_request(scope, auth_provider)
         token = _actor_ctx.set(getattr(principal, "subject", None))
         org_token = _current_org_ctx.set(_org_id_from_scope(scope))
         session_token = _session_ctx.set(_normalized_session(principal))
