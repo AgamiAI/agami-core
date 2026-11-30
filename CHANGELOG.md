@@ -21,12 +21,13 @@ below corresponds to one such version.
   What your company calls things (the glossary, still editable), Metrics across every area,
   Questions with more than one meaning, and Storage connections. After those come your own note
   (datasource.md, still editable) and what agami worked out from your schema. An area's page lists
-  its Tables, Metrics, Entities and Joins. A table's card adds Always filtered by, Columns, Defining
-  SQL and Joins. Review, editing and saving work as before.
+  its Tables, Metrics, the questions with more than one meaning that reach it, Entities and Joins.
+  A table's card adds Always filtered by, Columns, Defining SQL and Joins. Review, editing and
+  saving work as before.
 - **The model explorer shows the questions you declared as having more than one meaning.** Each one
   shows when it applies, its options with the default marked, what agami does ("Asks the person
-  first" or "Answers with the default and offers the others") and the metrics it concerns. The list
-  is read-only. When none are declared, one quiet line says so.
+  first" or "Answers with the default and offers the others") and the metrics, tables or columns
+  it concerns. The list is read-only. When none are declared, one quiet line says so.
 
 - **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
   Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's

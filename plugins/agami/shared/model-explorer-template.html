@@ -939,7 +939,7 @@
       .sidebar .tab-bar { flex-direction: row; flex-wrap: wrap; gap: 4px; }
       .sidebar .tab-bar button { width: auto; }
       .sidebar .tab-bar .nav-label { width: 100%; margin: 6px 8px 0; }
-      .sidebar-foot { display: none; }
+      .sidebar-foot { margin-top: 0; padding-top: 0; }
       main.wrap { padding: 16px 16px 140px; }
       .sticky-footer { left: 0; padding: 12px 16px; }
     }
@@ -1120,7 +1120,8 @@
       proposed:  'Proposed: an AI suggestion (like a metric definition) that no one has confirmed yet. Read it carefully before you trust it.',
     };
 
-    // Review leads: it is where decisions wait. Queued stays last — it is the outbox, not a part of the model.
+    // The tabs and their labels. The sidebar draws them in NAV_GROUPS' order below, not this one.
+    // Queued stays last there — it is the outbox, not a part of the model.
     const TABS = [
       { id: 'review',       label: 'Review' },
       { id: 'datasource',   label: 'Overview' },
@@ -2105,10 +2106,18 @@
     function tableSection(title) {
       return el('div', { class: 'tbl-section' }, el('div', { class: 'tbl-section-title', text: title }));
     }
-    // The joins this table takes part in, inside its area and to another one.
+    // The joins this table takes part in, inside its area and to another one. A join declared in an
+    // area that only references this table (a shared dimension defined elsewhere) counts too: the
+    // card is drawn only under the defining area, so it is the one place that join can show.
+    function definesTable(area, name) {
+      const s = (manifest.schemas || []).find(x => x.name === area);
+      return !!s && (s.tables || []).some(t => t.name === name);
+    }
     function tableJoins(table) {
-      const here = r => (r.from_table === table.name && (r.from_subject_area || r.area) === table.area)
-                     || (r.to_table === table.name && (r.to_subject_area || r.area) === table.area);
+      const sameArea = (area, name) => name === table.name && (area === table.area || !definesTable(area, name));
+      const here = r => r.from_subject_area !== undefined
+        ? (r.from_table === table.name && r.from_subject_area === table.area) || (r.to_table === table.name && r.to_subject_area === table.area)
+        : sameArea(r.area, r.from_table) || sameArea(r.area, r.to_table);
       return [...(manifest.relationships || []), ...(manifest.cross_relationships || [])].filter(r => !r.excluded && here(r));
     }
 
@@ -3648,10 +3657,24 @@
     const CARDINALITY_WORDS = { many_to_one: 'many to one', one_to_many: 'one to many', one_to_one: 'one to one', many_to_many: 'many to many' };
     function openArea(name) { navTo('area', name); }
     function openTable(area, name) {
+      const qname = area + '.' + name;
       activeTab = 'tables'; activeArea = null; selected.clear();
-      expandedTables.add(area + '.' + name);
-      searchQ = name.toLowerCase(); document.getElementById('search').value = name;
+      // A status filter chosen earlier on the Tables tab could hide the very table asked for.
+      activeFilter = 'all';
+      document.querySelectorAll('#filter-chips button').forEach(b =>
+        b.classList.toggle('active', b.getAttribute('data-filter') === 'all'));
+      expandedTables.add(qname);
+      // Search by the qualified name, not the bare one, so 'order' does not bring up every table
+      // with an order_id column; then bring the card itself into view.
+      searchQ = qname.toLowerCase(); document.getElementById('search').value = qname;
       renderAll();
+      const card = Array.from(document.querySelectorAll('.table-card')).find(c => c.getAttribute('data-qname') === qname);
+      if (card && card.scrollIntoView) {
+        card.scrollIntoView({ block: 'start' });
+        // the search bar sticks to the top of the window and would sit over the card's header
+        const bar = document.querySelector('.toolbar');
+        if (bar) window.scrollBy(0, -bar.getBoundingClientRect().height - 8);
+      }
     }
     function liveMetrics(area) {
       return (manifest.metrics || []).filter(m => !m.excluded && (area === undefined || m.area === area));
@@ -3917,7 +3940,10 @@
       addRow.appendChild(ti); addRow.appendChild(di);
       addRow.appendChild(btnSm('Add term', () => {
         const k = ti.value.trim(), v = di.value.trim();
-        if (k && v) mutateTerms(t => { t[k] = v; });
+        if (!k || !v) return;
+        // An active search would filter the new term straight out of the redraw; clear it so it shows.
+        if (searchQ) { searchQ = ''; document.getElementById('search').value = ''; }
+        mutateTerms(t => { t[k] = v; });
       }, 'primary'));
       card.appendChild(addRow);
       sec.appendChild(card);
@@ -4161,6 +4187,9 @@
     }
     function renderTabBar() {
       const bar = document.getElementById('tab-bar');
+      // The bar is rebuilt on every render, which drops keyboard focus to the page; put it back on the
+      // open entry so a keyboard user carries on from where they were in the sidebar.
+      const hadFocus = !!(document.activeElement && bar.contains && bar.contains(document.activeElement));
       bar.innerHTML = '';
       const byId = {}; TABS.forEach(t => { byId[t.id] = t; });
       NAV_GROUPS.forEach(g => {
@@ -4170,6 +4199,7 @@
           (manifest.subject_areas || []).forEach(a => {
             const b = el('button', { type: 'button', title: a.name,
               class: 'nav-area' + (activeTab === 'area' && activeArea === a.name ? ' active' : ''),
+              'aria-current': activeTab === 'area' && activeArea === a.name ? 'page' : null,
               onclick: () => navTo('area', a.name) });
             b.appendChild(el('span', { class: 'nav-text', text: a.name }));
             b.appendChild(el('span', { class: 'tab-count', text: String(a.table_count) }));
@@ -4184,6 +4214,7 @@
           const b = el('button', {
             type: 'button',
             class: (t.id === activeTab ? 'active ' : '') + (t.id === 'queued' ? 'tab-queued' + (totalQueued() ? ' has-queued' : '') : ''),
+            'aria-current': t.id === activeTab ? 'page' : null,
             onclick: () => navTo(t.id),
           }, t.label);
           // Review's count is red while anything waits on it, a grey 0 when nothing does.
@@ -4191,6 +4222,7 @@
           bar.appendChild(b);
         });
       });
+      if (hadFocus) { const cur = bar.querySelector('[aria-current="page"]'); if (cur) cur.focus(); }
       // status filter only relevant on entity tabs
       document.getElementById('filter-chips').style.display = FILTERABLE_TABS.has(activeTab) ? 'flex' : 'none';
       document.getElementById('area-filter').style.display = AREA_TABS.has(activeTab) && AREAS.length > 1 ? 'inline-flex' : 'none';

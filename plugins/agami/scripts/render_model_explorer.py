@@ -33,7 +33,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import _interp  # noqa: F401 — re-exec under agami's configured interpreter if PyYAML is missing
 import _scratch_out
@@ -176,11 +176,13 @@ def ambiguity_areas(org: Any) -> dict[str, list[str]]:
     return out
 
 
-def ambiguities_for_page(org: Any) -> list[dict]:
+def ambiguities_for_page(org: Any, served: Callable[[], Any]) -> list[dict]:
     """The datasource's declared ambiguities (#473), as the page shows them, read-only: each option's
-    `how` (shown on the overview only), what it is tied to, and the areas it shows on."""
+    `how` (shown on the overview only), what it is tied to, and the areas it shows on. `served` is the
+    model as the server loads it, without rejected entries: the page's `org` keeps them so they can be
+    toggled, and a rejected metric or table must not make an ambiguity look as if it reaches an area."""
     declared = getattr(org, "ambiguities", None) or []
-    areas = ambiguity_areas(org) if declared else {}
+    areas = ambiguity_areas(served()) if declared else {}
     return [{
         "name": a.name, "when": a.when, "behaviour": a.behaviour,
         "options": [{"label": o.label, "how": o.how, "default": o.default} for o in a.options],
@@ -391,9 +393,10 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
         # and credential references, which have no place on a page.
         "storage_connections": [{"name": c.name, "storage_type": c.storage_type}
                                 for c in (org.storage_connections or [])],
-        "ambiguities": ambiguities_for_page(org),
-        # the overview's Fiscal year figure, drawn only once a person has stated it
-        "fiscal_year_start_month": org.fiscal_year_start_month if org.fiscal_year_start_confirmed else None,
+        "ambiguities": ambiguities_for_page(org, lambda: _L.load_datasource(profile_dir)),
+        # the overview's Fiscal year figure, drawn only once a person has stated it: core's own rule,
+        # under which a month other than January on file counts as stated even without the flag
+        "fiscal_year_start_month": None if org.fiscal_year_start_unasked() else org.fiscal_year_start_month,
         "datasource_md": datasource_md,
         # model-derived domain summary (read-only in the UI; not part of the editable file)
         "derived_context_md": derived_context_md,

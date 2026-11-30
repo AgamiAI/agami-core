@@ -448,3 +448,85 @@ def test_ambiguity_text_is_shown_as_text_never_as_markup(profile_dir):
     out = _overview(profile_dir)
     assert out["text"].count(hostile) == 4  # name, when, option and the metric chip, verbatim
     assert out["html"] == ""  # built from text nodes; nothing in the section was set as HTML
+
+
+# --- review fixes -----------------------------------------------------------------------------------
+
+def test_a_rejected_metric_does_not_put_an_ambiguity_on_an_area_page(profile_dir):
+    # The page loads the model with rejected entries so they can be toggled; the server does not, so
+    # an ambiguity tied only to a rejected metric never reaches the area's schema reply.
+    metric = profile_dir / "subject_areas" / "sales" / "metrics" / "order_count.yaml"
+    doc = yaml.safe_load(metric.read_text())
+    doc["review_state"] = "rejected"
+    metric.write_text(yaml.safe_dump(doc))
+    _declare(profile_dir, AMBIGUITIES[:1])
+    m = build_manifest(profile_dir, "test")
+    assert m["ambiguities"][0]["areas"] == []
+
+
+@pytest.mark.parametrize("month, confirmed, shown", [
+    (7, None, 7),      # a non-January month on file counts as stated, flag or not (core's rule)
+    (1, None, None),   # January without the flag is what older builds wrote unasked
+    (1, True, 1),      # a confirmed calendar year is stated
+    (None, None, None),
+])
+def test_the_overview_fiscal_year_follows_cores_rule_for_a_stated_month(profile_dir, month, confirmed, shown):
+    ds = yaml.safe_load((profile_dir / "datasource.yaml").read_text())
+    if month is not None:
+        ds["fiscal_year_start_month"] = month
+    if confirmed is not None:
+        ds["fiscal_year_start_confirmed"] = confirmed
+    (profile_dir / "datasource.yaml").write_text(yaml.safe_dump(ds))
+    assert build_manifest(profile_dir, "test")["fiscal_year_start_month"] == shown
+
+
+def test_a_table_defined_by_sql_carries_its_defining_sql_and_a_stored_one_none(profile_dir):
+    tables = profile_dir / "subject_areas" / "sales" / "tables"
+    doc = yaml.safe_load((tables / "orders.yaml").read_text())
+    doc.update({"source_type": "sql", "sql": "SELECT id, customer_id, total FROM raw.orders"})
+    (tables / "orders.yaml").write_text(yaml.safe_dump(doc))
+    by_name = {t["name"]: t for t in build_manifest(profile_dir, "test")["schemas"][0]["tables"]}
+    assert by_name["orders"]["defining_sql"] == "SELECT id, customer_id, total FROM raw.orders"
+    assert by_name["customers"]["defining_sql"] == ""
+
+
+def _run_page(profile_dir: Path, probe: str) -> object:
+    from test_model_explorer_bulk_reject import DOM, NODE
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    import subprocess
+
+    html = render(title="t", profile="test", manifest=build_manifest(profile_dir, "test"))
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    proc = subprocess.run([NODE, "-"], input=DOM + script + "\n" + probe,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_a_table_card_lists_a_join_declared_in_an_area_that_only_references_it(profile_dir):
+    # `ops` references sales' orders without defining it and declares a join to it; the orders card is
+    # drawn only under sales, so that is where the join must show. A join in an area with its OWN
+    # orders table is about that table, not this one.
+    probe = r"""
+manifest.schemas.push({ name: 'ops', tables: [{ name: 'shipments', fields: [] }] });
+manifest.schemas.push({ name: 'other', tables: [{ name: 'orders', fields: [] }, { name: 'refunds', fields: [] }] });
+manifest.relationships.push(
+  { area: 'ops', from_table: 'shipments', to_table: 'orders', from_column: 'order_id', to_column: 'id', excluded: false },
+  { area: 'other', from_table: 'refunds', to_table: 'orders', from_column: 'order_id', to_column: 'id', excluded: false });
+const orders = manifest.schemas[0].tables.find(t => t.name === 'orders');
+console.log(JSON.stringify(tableJoins(orders).map(r => r.area + ':' + r.from_table)));
+"""
+    assert _run_page(profile_dir, probe) == ["ops:shipments"]
+
+
+def test_opening_a_table_from_an_area_page_clears_a_status_filter_that_would_hide_it(profile_dir):
+    probe = r"""
+activeTab = 'tables'; activeFilter = 'excluded'; renderAll();
+openTable('sales', 'orders');
+const card = document.getElementById('tab-content').walk([]).find(n => n.getAttribute && n.getAttribute('data-qname') === 'sales.orders');
+console.log(JSON.stringify({ tab: activeTab, filter: activeFilter, q: searchQ,
+  hidden: card ? card.classList.contains('hidden') : null }));
+"""
+    assert _run_page(profile_dir, probe) == {"tab": "tables", "filter": "all", "q": "sales.orders", "hidden": False}
