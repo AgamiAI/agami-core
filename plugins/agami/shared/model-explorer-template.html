@@ -745,7 +745,6 @@
     .cell-area { word-break: normal; overflow-wrap: break-word; }
     /* Review's "Why it's here" is read aloud: it wraps in full between words, and the row grows. */
     .cell-full { white-space: normal; word-break: normal; overflow-wrap: break-word; }
-    .kind-tag.kind-inline { margin-right: 6px; }
     .cell-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
     .cell-empty { color: var(--muted); }
     .more-link { display: none; font: inherit; font-size: 12px; color: var(--accent); background: none;
@@ -1785,12 +1784,17 @@
       if (show && !READ_ONLY) slot.appendChild(selectBar());
     }
     // opts: { id, cols:[{key,label,width,sort,cell}], items, groups:[{head, items, closed}] | null,
-    //         selectable, card(it) }. Sorting a column shows the rows flat; with no sort, the groups.
+    //         sortWithinGroups, selectable, card(it) }. Sorting a column shows the rows flat; with no
+    //         sort, the groups. `sortWithinGroups` keeps the groups and sorts inside each: Review's
+    //         headers carry each kind's bulk Approve / Reject, which a flat list would drop.
     function renderGrid(root, opts) {
       const selectable = !!opts.selectable && !READ_ONLY;
+      const groups = opts.groups && opts.sortWithinGroups
+        ? opts.groups.map(g => ({ ...g, items: sortItems(opts.id, g.items, opts.cols) || g.items }))
+        : opts.groups;
       // What is drawn: a folded group's rows are not, so neither a tick nor a bulk button reaches them.
-      const flat = sortItems(opts.id, opts.items, opts.cols);
-      const drawn = flat || (opts.groups ? opts.groups.filter(g => !g.closed).flatMap(g => g.items) : opts.items);
+      const flat = opts.sortWithinGroups ? null : sortItems(opts.id, opts.items, opts.cols);
+      const drawn = flat || (groups ? groups.filter(g => !g.closed).flatMap(g => g.items) : opts.items);
       if (selectable) gridShown = drawn.slice();
       // A read-only page has no Actions column at all. Hiding it with CSS was not enough: a fixed-layout
       // table still gave the hidden column its share, and the rest stopped short of the card's edge.
@@ -1857,7 +1861,7 @@
         }
       };
       if (flat) flat.forEach(emit);
-      else if (opts.groups) opts.groups.forEach(g => {
+      else if (groups) groups.forEach(g => {
         const gr = el('tr', { class: 'group-row' });
         const td = el('td', { colspan: String(ncols) });
         td.appendChild(g.head);
@@ -3222,15 +3226,14 @@
     }
     // Review's table fits a 1280px window (958px for the table) with nothing under the sticky Actions:
     // "Why it's here" is what a reviewer reads, so it wraps in full rather than scrolling under them.
-    // To make the room: no Kind column (each kind's rows sit under its own header; a sorted, flat list
-    // tags each row instead), and a Status column only on the decided piles, where it says who decided
+    // To make the room: no Kind column (each kind's rows sit under its own header, and a sort orders
+    // the rows within each header), and a Status column only on the decided piles, where it says who decided
     // and confidence is history. On the open piles every row is waiting, so status adds only its chips,
     // shown under the name.
     function reviewCols(decided) {
       return [
         { key: 'item', label: 'Item', width: decided ? 210 : 240, sort: it => it._kind === 'relationship' ? joinLabel(it) : it.name, cell: it => {
           const d = el('div');
-          if (gridSort.review) d.appendChild(el('span', { class: 'kind-tag kind-inline', text: KIND_LABEL[it._kind] || it._kind }));
           if (it._kind === 'relationship') {
             d.appendChild(el('span', { class: 'cell-code' }, highlight(joinLabel(it), searchQ)));
             if (it.cross_schema) d.appendChild(el('span', { class: 'cell-sub' }, el('span', { class: 'table-state-badge xschema-badge', text: 'cross-schema' })));
@@ -3370,7 +3373,7 @@
       const rows = tabled.flatMap(kg => kg.items);
       // Ticks only on the piles that offer bulk decisions (not Approved / Rejected), and "select every
       // row" only while one kind is shown: approving metrics must never approve the joins too.
-      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(!g.bulk), items: rows, selectable: g.bulk,
+      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(!g.bulk), items: rows, selectable: g.bulk, sortWithinGroups: true,
                                          groups: tabled.map(kg => ({ head: kindSubhead(kg.label, kg.items, g.bulk), items: kg.items })),
                                          selectAll: tabled.length === 1, card: it => reviewCard(it, true) });
       else gridShown = [];

@@ -687,3 +687,48 @@ const cells = grid.walk([]).filter(n => n.tagName === 'TD' && cls(n).includes('c
 console.log(JSON.stringify({ heads, cells }));
 """, read_only=True)
     assert "Actions" not in out["heads"] and out["cells"] == 0
+
+
+def test_sorting_review_orders_rows_within_each_kind_and_keeps_its_bulk_buttons(book):
+    # Sorting used to flatten the table, which dropped the kind headers and with them each kind's
+    # "✓ Approve N / ✕ Reject N": a sorted Review could no longer decide a kind in one go.
+    (book / "subject_areas" / "order_book" / "metrics" / "avg_id.yaml").write_text(yaml.safe_dump({
+        "name": "avg_id", "calculation": "average id", "bindings": {"PostgreSQL": "AVG(id)"},
+        "source_tables": ["orders"], "primary_table": "orders", "confidence": "proposed",
+        "review_state": "unreviewed"}))
+    out = _book_page(book, r"""
+activeTab = 'review'; reviewSubTab = 'eyes'; reviewSubTabChosen = true; renderAll();
+function order() {
+  const grid = document.getElementById('tab-content').walk([]).find(n => n.tagName === 'TABLE');
+  return grid.walk([]).filter(n => n.tagName === 'TR' && (cls(n).includes('group-row') || cls(n).includes('row')))
+    .map(tr => cls(tr).includes('group-row') ? 'head:' + tr.textContent.split(/\d/)[0].trim() : tr.attrs['data-qname']);
+}
+function bulk() {
+  return document.getElementById('tab-content').walk([]).filter(n => n.tagName === 'BUTTON'
+    && /bulk-(approve|reject)/.test(n.attrs.class || '')).map(n => n.textContent);
+}
+cycleSort('review', 'item'); const asc = order(), ascBulk = bulk();
+cycleSort('review', 'item'); const desc = order();
+const metricHead = document.getElementById('tab-content').walk([]).find(n => n.tagName === 'BUTTON'
+  && (n.attrs.class || '').includes('bulk-approve') && n.textContent === '✓ Approve 2');
+if (metricHead) metricHead.click();
+console.log(JSON.stringify({ asc, desc, ascBulk, approved: Object.keys(ops).sort() }));
+""")
+    join = "order_book.orders.customer_id->customers.id"
+    assert out["asc"] == ["head:Metrics", "order_book.avg_id", "order_book.order_count", "head:Joins", join]
+    assert out["desc"] == ["head:Metrics", "order_book.order_count", "order_book.avg_id", "head:Joins", join]
+    assert out["ascBulk"] == ["✓ Approve 2", "✕ Reject 2", "✓ Approve 1", "✕ Reject 1"]
+    # the Metrics header's button still approves exactly the metrics, never the join
+    assert out["approved"] == ["order_book.avg_id", "order_book.order_count"]
+
+
+def test_a_waiting_rows_confidence_keeps_its_fill_and_sorts_ahead_of_decided_rows(book):
+    out = _book_page(book, r"""
+activeTab = 'joins'; renderAll();
+const grid = document.getElementById('tab-content').walk([]).find(n => n.tagName === 'TABLE');
+const chip = grid.walk([]).find(n => (n.attrs.class || '').startsWith('conf-chip'));
+const waiting = { confidence: 'confirmed', review_state: 'unreviewed' };
+const decided = { confidence: 'proposed', review_state: 'approved' };
+console.log(JSON.stringify({ chip: chip.attrs.class, order: confSort(waiting) < confSort(decided) }));
+""")
+    assert out == {"chip": "conf-chip conf-proposed tip", "order": True}
