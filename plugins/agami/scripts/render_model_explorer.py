@@ -157,35 +157,36 @@ def has_pending_review(manifest: dict) -> bool:
     return False
 
 
-def ambiguity_areas(org: Any, a: Any) -> list[str]:
-    """The subject areas an ambiguity shows on, by the rule core uses when it serves an area's schema
-    (tools._add_ambiguities): one of its tables (named, or the table of a column or column group it
-    is tied to) is a table the area defines or references, or one of its metrics is the area's. One
-    tied to nothing belongs to the whole datasource and shows on no area page."""
-    from semantic_model.models import bare_name
+def ambiguity_areas(org: Any) -> dict[str, list[str]]:
+    """Each ambiguity's name → the subject areas it shows on: the areas whose schema reply, served by
+    core, reaches it. Asked of core itself (tools._add_ambiguities, with an area scope and nothing
+    opened, so every entry the area reaches comes back as a signpost) rather than restated here,
+    because the rule weighs column-group restrictions, schemas and cross-area metrics, and a copy
+    drifts on each. One tied to nothing belongs to the whole datasource and shows on no area page."""
+    import tools
 
-    if not a.anchored():
-        return []
-    tables = {bare_name(t).lower() for t in a.applies_to}
-    tables |= {bare_name(r.rsplit(".", 1)[0]).lower() for r in (*a.columns, *a.column_groups) if "." in r}
-    out = []
+    all_metrics = tools._all_metrics(org)
+    out: dict[str, list[str]] = {}
     for sa in org.subject_areas:
-        in_scope = ({bare_name(t.name).lower() for t in sa.tables_defined}
-                    | {bare_name(r.table).lower() for r in sa.tables})
-        if tables & in_scope or set(a.metrics) & {m.name for m in sa.metrics}:
-            out.append(sa.name)
+        scope = tools.Scope(level="area", area=sa.name, tables=())
+        reply: dict[str, Any] = {}
+        tools._add_ambiguities(reply, org, scope, tools._scoped_metrics(org, all_metrics, scope))
+        for s in reply.get("ambiguity_signposts", []):
+            out.setdefault(s["name"], []).append(sa.name)
     return out
 
 
 def ambiguities_for_page(org: Any) -> list[dict]:
     """The datasource's declared ambiguities (#473), as the page shows them, read-only: each option's
     `how` (shown on the overview only), what it is tied to, and the areas it shows on."""
+    declared = getattr(org, "ambiguities", None) or []
+    areas = ambiguity_areas(org) if declared else {}
     return [{
         "name": a.name, "when": a.when, "behaviour": a.behaviour,
         "options": [{"label": o.label, "how": o.how, "default": o.default} for o in a.options],
         "metrics": list(a.metrics), "tables": list(a.applies_to), "columns": list(a.columns),
-        "column_groups": list(a.column_groups), "areas": ambiguity_areas(org, a),
-    } for a in (getattr(org, "ambiguities", None) or [])]
+        "column_groups": list(a.column_groups), "areas": areas.get(a.name, []),
+    } for a in declared]
 
 
 def build_manifest(profile_dir: Path, profile: str) -> dict:
@@ -514,7 +515,7 @@ def main() -> int:
         return 1
 
     manifest = build_manifest(profile_dir, args.profile)
-    # 'auto' default: lead with the sign-off queue when anything waits on it, else the Datasource tab,
+    # 'auto' default: lead with the sign-off queue when anything waits on it, else the Overview (the 'datasource' tab),
     # which says what the model is about before its parts.
     initial = args.initial_tab
     if initial == "auto":

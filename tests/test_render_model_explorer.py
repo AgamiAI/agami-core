@@ -272,18 +272,37 @@ def test_manifest_carries_the_ambiguities_and_the_areas_they_show_on(profile_dir
 
 @pytest.mark.parametrize("tie, shows", [
     ({"applies_to": ["public.orders"]}, True),       # a table the area defines, schema-qualified
-    ({"columns": ["orders.total"]}, True),           # a column's table
+    ({"columns": ["orders.total"]}, True),           # a column in a group the area exposes
+    ({"column_groups": ["orders.basic"]}, True),     # a group the area exposes
+    ({"columns": ["orders.secret"]}, False),         # a column only in a group the area hides
+    ({"column_groups": ["orders.private"]}, False),  # a group the area hides
     ({"metrics": ["order_count"]}, True),            # one of the area's metrics
     ({"applies_to": ["elsewhere"]}, False),          # a table the area does not have
 ])
-def test_an_ambiguity_shows_on_an_area_by_cores_rule(profile_dir, tie, shows):
+def test_an_ambiguity_shows_on_an_area_exactly_when_core_serves_it_there(profile_dir, tie, shows):
+    # The area page's list and what core hands the agent for that area must agree, so the page's
+    # answer is checked against core's own reply, and against the expected one in case both drift.
+    sa = profile_dir / "subject_areas" / "sales"
+    t = yaml.safe_load((sa / "tables" / "orders.yaml").read_text())
+    t["columns"].append({"name": "secret", "type": "string"})
+    t["column_groups"] = {"basic": ["id", "total"], "private": ["secret"]}
+    (sa / "tables" / "orders.yaml").write_text(yaml.safe_dump(t))
+    area = yaml.safe_load((sa / "subject_area.yaml").read_text())
+    area["tables"][0]["expose_column_groups"] = ["basic"]
+    (sa / "subject_area.yaml").write_text(yaml.safe_dump(area))
     _declare(profile_dir, [{"name": "x", "when": "w", **tie,
                             "options": [{"label": "a", "how": "a"}, {"label": "b", "how": "b"}]}])
+    import tools
     from render_model_explorer import ambiguity_areas
     from semantic_model import loader
 
     org = loader.load_datasource(profile_dir, include_rejected=True)
-    assert ambiguity_areas(org, org.ambiguities[0]) == (["sales"] if shows else [])
+    scope = tools.Scope(level="area", area="sales", tables=())
+    reply: dict = {}
+    tools._add_ambiguities(reply, org, scope, tools._scoped_metrics(org, tools._all_metrics(org), scope))
+    served = any(s["name"] == "x" for s in reply.get("ambiguity_signposts", []))
+    assert served is shows
+    assert ambiguity_areas(org).get("x", []) == (["sales"] if shows else [])
 
 
 def test_manifest_has_no_ambiguities_when_none_are_declared(profile_dir):
@@ -374,6 +393,35 @@ def test_an_area_page_lists_only_its_ambiguities_compactly_after_metrics(profile
     assert out["titles"][:3] == ["Tables", "Metrics", "Questions with more than one meaning"]
     assert out["count"] == "1" and len(out["items"]) == 1  # Revenue only; Active customer is datasource-wide
     assert "Subtract refunds." not in out["text"]  # no option guidance on an area page
+
+
+def test_an_area_pages_header_counts_what_its_lists_show(profile_dir):
+    # A rejected entity or join is left out of the lists, so the figures above them leave it out too.
+    area = profile_dir / "subject_areas" / "sales"
+    (area / "entities").mkdir()
+    for name, state in (("customer", "unreviewed"), ("buyer", "rejected")):
+        (area / "entities" / f"{name}.yaml").write_text(yaml.safe_dump({
+            "name": name, "maps_to": [{"table": "customers", "column": "id", "primary": True}],
+            "confidence": "inferred", "review_state": state}))
+    (area / "relationships.yaml").write_text(yaml.safe_dump({"relationships": [
+        {"from_table": "orders", "from_column": "customer_id", "to_table": "customers", "to_column": "id",
+         "relationship": "many_to_one", "review_state": "rejected", "confidence": "inferred"}]}))
+    from test_model_explorer_bulk_reject import DOM, NODE
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    import subprocess
+
+    html = render(title="t", profile="test", manifest=build_manifest(profile_dir, "test"))
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    probe = """activeTab = 'area'; activeArea = 'sales'; renderAll();
+const stats = document.getElementById('tab-content').walk([]).filter(n => (n.attrs.class || '') === 'pp-stat');
+console.log(JSON.stringify(Object.fromEntries(stats.map(s => [s.children[0].textContent, s.children[1].textContent]))));"""
+    proc = subprocess.run([NODE, "-"], input=DOM + script + "\n" + probe,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    stats = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert stats["Entities"] == "1" and stats["Joins"] == "0"
 
 
 def test_an_area_with_no_ambiguities_leaves_the_section_out(profile_dir):

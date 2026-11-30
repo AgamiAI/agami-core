@@ -3939,8 +3939,10 @@
                      ...(manifest.cross_relationships || []).filter(r => r.from_subject_area === a.name || r.to_subject_area === a.name)]
         .filter(r => !r.excluded && ppHit(q, r.from_table, r.to_table, r.description || ''));
       if (!q) {
+        // Counted from the lists drawn below (no search is active here), so a rejected entity or
+        // join, and a join to another area, are counted the way the list shows them.
         const head = ppHead(a.name, a.description || '', [
-          ['Tables', a.table_count], ['Metrics', liveMetrics(a.name).length], ['Entities', a.entity_count], ['Joins', a.relationship_count],
+          ['Tables', a.table_count], ['Metrics', liveMetrics(a.name).length], ['Entities', entities.length], ['Joins', joins.length],
         ]);
         if (a.default_time_window) head.appendChild(el('p', { class: 'pp-desc', text: 'Questions here default to ' + a.default_time_window }));
         root.appendChild(head);
