@@ -22,6 +22,7 @@ consumer needs.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -64,10 +65,37 @@ class Principal:
     paths have no such notion: presence auth, a hand-minted bearer, and a username/password check all
     leave it None, and a consumer must read it as "no session", never as an error. It is an identity, not
     a liveness signal — see `oauth_server._session_id`.
+
+    `client` is the display name of the calling app or agent (#737) — what the app called itself when
+    it registered, e.g. "Claude". Recorded on each tool call's audit row so an administrator can tell
+    one app from another. **Self-declared, like a User-Agent**: a label for display, never an
+    authorization input, and nothing may branch on it. None when the auth path knows no client (every
+    provider but the OAuth one today, and any token minted before the claim existed). A provider that
+    fills it should pass the value through `clean_client_name` first.
     """
 
     subject: str
     session_id: str | None = None
+    client: str | None = None
+
+
+#: The longest client name kept. Far beyond any honest app name; the cap bounds what an
+#: unauthenticated registration can make every later audit row carry.
+CLIENT_NAME_MAX_CHARS = 100
+
+
+def clean_client_name(raw: object) -> str | None:
+    """A client-declared app name made safe to store and display, or None when nothing is left.
+
+    The name arrives from an unauthenticated registration, so it is untrusted text: anything that is
+    not a string is dropped, every control and format character (Unicode category C*, which takes in
+    newlines that could forge a log line and bidirectional overrides that could disguise one name as
+    another) is removed, and the rest is trimmed and capped. Blank after all that means "no name".
+    """
+    if not isinstance(raw, str):
+        return None
+    kept = "".join(ch for ch in raw if not unicodedata.category(ch).startswith("C")).strip()
+    return kept[:CLIENT_NAME_MAX_CHARS].strip() or None
 
 
 # ---------------------------------------------------------------------------

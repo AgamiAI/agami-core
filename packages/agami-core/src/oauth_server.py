@@ -30,7 +30,7 @@ from uuid import uuid4
 import jwt
 import ui
 from async_offload import run_blocking
-from ports import Principal
+from ports import Principal, clean_client_name
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from store import Store
@@ -136,13 +136,20 @@ def _signing_secret() -> str:
     return secret
 
 
-def issue_jwt(subject: str, *, sid: str | None = None) -> str:
+def issue_jwt(
+    subject: str, *, sid: str | None = None, client: dict[str, str] | None = None
+) -> str:
     """A self-signed HS256 JWT for `subject` — the Bearer token the transport will accept.
 
     `sid` identifies the CLIENT AUTHORIZATION this token belongs to, so one login driving two clients is
     distinguishable per request (see `_session_id`). Omitted when there is none — a token minted outside
     the OAuth flow (a script, a test, an operator's hand-rolled bearer) carries exactly the claims it
     always did, and consumers must treat its absence as "no session", never as an error.
+
+    `client` is the registered app this token was issued to (#737), as `_client_claim` builds it:
+    `{"id": <client_id>, "name": <display name>}`, with `name` absent when the app registered none.
+    Signed with everything else, so it cannot be altered without failing validation, and read back
+    without a database lookup. Omitted outside the OAuth flow, exactly like `sid`.
     """
     from mcp_http import public_base_url  # lazy: mcp_http imports these handlers at module load
 
@@ -158,6 +165,8 @@ def issue_jwt(subject: str, *, sid: str | None = None) -> str:
     # on the way back in — a claim that exists on the wire but never reaches a consumer.
     if isinstance(sid, str) and sid.strip():
         payload["sid"] = sid
+    if client:
+        payload["client"] = client
     return jwt.encode(payload, _signing_secret(), algorithm="HS256")
 
 
@@ -192,8 +201,21 @@ class JwtAuthProvider:
         # one degrades to None (no session) rather than rejecting an otherwise-valid token.
         sid = claims.get("sid")
         return Principal(
-            subject=sub, session_id=sid if isinstance(sid, str) and sid.strip() else None
+            subject=sub,
+            session_id=sid if isinstance(sid, str) and sid.strip() else None,
+            client=_client_from_claims(claims),
         )
+
+
+def _client_from_claims(claims: dict) -> str | None:
+    """The calling app's display name off a validated token's `client` claim, or None.
+
+    Optional for the reason `sid` is: a token minted before the claim existed, or outside the OAuth
+    flow, has none and must keep validating. Cleaned again on the way out even though this server
+    cleaned it on the way in, so a malformed claim degrades to "not recorded" and never to a raw
+    value or a rejected token."""
+    client = claims.get("client")
+    return clean_client_name(client.get("name")) if isinstance(client, dict) else None
 
 
 def _b64url_nopad(raw: bytes) -> str:
@@ -364,9 +386,14 @@ async def register(request: Request) -> Response:
             # client will later try to use. The description never echoes the submitted value.
             return _oauth_error("invalid_redirect_uri", "a redirect_uri is not on the allow-list")
         client_id = uuid4().hex
+        # The app's own name for itself (#737), kept so each call can say which app made it. Cleaned
+        # rather than validated: a missing, malformed or over-long name is no reason to refuse a
+        # connector, and nothing about it is echoed back — the response below never carries it.
+        client_name = clean_client_name(body.get("client_name"))
         store.execute(
-            "INSERT INTO oauth_client (client_id, redirect_uris, created) VALUES (?, ?, ?)",
-            (client_id, " ".join(redirect_uris), _now().isoformat()),
+            "INSERT INTO oauth_client (client_id, redirect_uris, created, client_name) "
+            "VALUES (?, ?, ?, ?)",
+            (client_id, " ".join(redirect_uris), _now().isoformat(), client_name),
         )
         store.commit()
         return JSONResponse(
@@ -616,14 +643,37 @@ def _cleanup_expired_revoked(store: Store) -> None:
     )
 
 
-def _token_body(username: str, refresh_token: str, family: str) -> JSONResponse:
+def _client_claim(store: Store, client_id: str) -> dict[str, str] | None:
+    """The `client` claim for a token issued to `client_id`: its id and registered name (#737).
+
+    Read from `oauth_client` at every issue — the first one and every refresh — because the refresh
+    row keeps the `client_id` and registration never changes the name, so a renewed token names the
+    same app its predecessor did without the claim having to be copied anywhere. None when there is no
+    client id or it was never registered: an authorize can name an id nobody registered, and that
+    caller-chosen text has no business riding a signed token as though the server vouched for it."""
+    if not client_id:
+        return None
+    rows = store.query("SELECT client_name FROM oauth_client WHERE client_id = ?", (client_id,))
+    if not rows:
+        return None
+    claim = {"id": client_id}
+    name = clean_client_name(rows[0]["client_name"])
+    if name:
+        claim["name"] = name
+    return claim
+
+
+def _token_body(
+    username: str, refresh_token: str, family: str, client: dict[str, str] | None = None
+) -> JSONResponse:
     """The OAuth token response body: a fresh access JWT + the given refresh token.
 
     `family` is the refresh lineage this token belongs to; it rides the JWT as a hashed `sid` so the
-    server can tell one client authorization from another on a later request."""
+    server can tell one client authorization from another on a later request. `client` is the app it
+    was issued to (`_client_claim`)."""
     return JSONResponse(
         {
-            "access_token": issue_jwt(username, sid=_session_id(family)),
+            "access_token": issue_jwt(username, sid=_session_id(family), client=client),
             "token_type": "Bearer",
             "expires_in": int(_access_ttl().total_seconds()),
             "refresh_token": refresh_token,
@@ -643,7 +693,9 @@ def _token_response(
     store.commit()
     # `resolved_family`, not `family`: on the authorization_code path the caller passes None and the
     # lineage is minted inside — so this is the only frame that knows it.
-    return _token_body(username, refresh_token, resolved_family)
+    return _token_body(
+        username, refresh_token, resolved_family, client=_client_claim(store, client_id)
+    )
 
 
 async def token(request: Request) -> Response:
@@ -765,7 +817,12 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         store.commit()
         # The UPDATE above rewrites only token_hash + expires_at, so the lineage is unchanged — the
         # renewed access token keeps the same `sid` its predecessor carried.
-        return _token_body(row["username"], new_token, row["family"])
+        return _token_body(
+            row["username"],
+            new_token,
+            row["family"],
+            client=_client_claim(store, row["client_id"] or ""),
+        )
 
     # 'rotate' mode: revoke the presented token and issue a successor in the same family, keeping the
     # revoked row for stolen-token reuse detection. Atomic: only the request that flips revoked 0→1
