@@ -65,6 +65,7 @@ from guardrail import (
     receipt_from_assembled,
     undetermined_receipt,
 )
+from ports import clean_client_name
 
 # The tool edge's logger. The audit write is best-effort — it must never break an answer — but
 # "best-effort" is not "silent": a permanently broken sink has to be distinguishable from a working
@@ -5010,6 +5011,7 @@ def record_tool_call(
     org_id: str | None = None,
     datasource: str | None = None,
     missed: list[dict[str, Any]] | None = None,
+    client_app: str | None = None,
 ) -> None:
     """Record one MCP tool call to the activity log (the transport calls this for **every** tool). The
     audit-grade fields are server-observed; `success`/`row_count`/`error_kind` are derived from the
@@ -5052,6 +5054,9 @@ def record_tool_call(
     - `missed` is the names the handler found the model lacked, each `{kind, name,
       did_you_mean}`, bounded here. Like `datasource` it is an independent override, not one of the
       coherent trio: a partial miss is still a success.
+    - `client_app` is the calling app's name as the authenticated principal carries it
+      (`Principal.client`, #737), cleaned here for the reason `basis` is bounded here. Never read off
+      `arguments`: it comes from sign-in, not from anything the model sends. None is "not recorded".
     """
     args = arguments or {}
     derived_success, derived_row_count, derived_error_kind = True, None, None
@@ -5218,6 +5223,7 @@ def record_tool_call(
         # The size of the text the client received; a call that raised sent none.
         "result_chars": result_chars,
         "result_tokens_est": math.ceil(result_chars / 4) if result_chars is not None else None,
+        "client_app": clean_client_name(client_app),
     }
     if org_id is not None:
         # Set rather than left absent, so `_record_tool_call`'s `setdefault` keeps it instead of

@@ -259,3 +259,112 @@ def test_a_malformed_claim_degrades_to_none(env, claim):
 def test_principal_client_defaults_to_none():
     assert Principal(subject="someone").client is None
     assert Principal("someone", "sid").client is None
+
+
+# --- every tool-call audit row records the app ----------------------------------------------------
+
+
+def _call_a_tool(bearer: str) -> None:
+    """initialize, then one `list_datasources` call over the authenticated HTTP transport."""
+    headers = {
+        "Authorization": f"Bearer {bearer}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    with TestClient(mcp_http.build_app()) as c:
+        init = c.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "not-the-registered-name", "version": "1"},
+                },
+            },
+        )
+        session = init.headers.get("mcp-session-id")
+        h2 = {**headers, **({"mcp-session-id": session} if session else {})}
+        c.post("/mcp", headers=h2, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        r = c.post(
+            "/mcp",
+            headers=h2,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "list_datasources", "arguments": {}},
+            },
+        )
+        assert r.status_code == 200, r.text
+
+
+def _client_apps(db_url: str) -> list[str | None]:
+    s = Store.connect(db_url)
+    try:
+        rows = s.query("SELECT client_app FROM tool_calls WHERE tool_name = 'list_datasources'")
+        return [r["client_app"] for r in rows]
+    finally:
+        s.close()
+
+
+def test_a_tool_call_records_the_registered_app(env):
+    c = TestClient(mcp_http.build_app())
+    cid = _register(c, client_name="Claude")
+    _call_a_tool(_sign_in(c, cid)["access_token"])
+    # The registered name, not MCP `initialize` clientInfo (out of scope for #737).
+    assert _client_apps(env) == ["Claude"]
+
+
+def test_a_tool_call_on_a_refreshed_token_records_the_app(env):
+    c = TestClient(mcp_http.build_app())
+    cid = _register(c, client_name="ChatGPT")
+    renewed = _refresh(c, _sign_in(c, cid)["refresh_token"], cid)
+    _call_a_tool(renewed["access_token"])
+    assert _client_apps(env) == ["ChatGPT"]
+
+
+def test_a_tool_call_on_a_token_without_the_claim_records_null(env):
+    _call_a_tool(oauth_server.issue_jwt("admin"))
+    assert _client_apps(env) == [None]
+
+
+def test_a_tool_call_from_a_nameless_client_records_null(env):
+    c = TestClient(mcp_http.build_app())
+    cid = _register(c)
+    _call_a_tool(_sign_in(c, cid)["access_token"])
+    assert _client_apps(env) == [None]
+
+
+def test_another_providers_client_is_cleaned_before_it_reaches_the_row():
+    class _Principal:
+        subject = "someone"
+        client = " Agent\x1b[31m "
+
+    assert mcp_http._normalized_client(_Principal()) == "Agent[31m"
+    assert mcp_http._normalized_client(object()) is None
+    assert mcp_http._normalized_client(None) is None
+
+
+def test_the_app_is_never_read_off_the_arguments(env):
+    import tools
+
+    tools.record_tool_call(
+        name="list_datasources",
+        arguments={"client_app": "Spoofed"},
+        result_text="{}",
+        execution_ms=1,
+        actor="admin",
+    )
+    tools.record_tool_call(
+        name="list_datasources",
+        arguments={},
+        result_text="{}",
+        execution_ms=1,
+        actor="admin",
+        client_app="  Claude\n",
+    )
+    assert sorted(_client_apps(env), key=str) == ["Claude", None]

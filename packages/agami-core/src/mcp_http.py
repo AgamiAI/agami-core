@@ -38,7 +38,7 @@ from oss_adapters import (
     PresenceAuthProvider,
     SingleTenantOrgResolver,
 )
-from ports import Adapters, AuthProvider, Org, OrgResolver
+from ports import Adapters, AuthProvider, Org, OrgResolver, clean_client_name
 from security_headers import SecurityHeaders
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -81,6 +81,11 @@ _actor_ctx: ContextVar[str | None] = ContextVar("agami_tool_actor", default=None
 # Set alongside `_actor_ctx` and for the same reason. None whenever the caller's auth has no session
 # notion (presence auth, a hand-minted bearer): consumers must read that as "no session", not an error.
 _session_ctx: ContextVar[str | None] = ContextVar("agami_tool_session", default=None)
+
+
+# The calling app's display name (`Principal.client`, #737), set alongside the two above so the audit
+# write can stamp it on the tool-call row. None whenever the caller's auth knows no client.
+_client_ctx: ContextVar[str | None] = ContextVar("agami_tool_client", default=None)
 
 
 def current_session_id() -> str | None:
@@ -128,6 +133,12 @@ def _normalized_session(principal: object | None) -> str | None:
     Same rule as `JwtAuthProvider.validate_token`'s read — non-string or blank is "no session"."""
     sid = getattr(principal, "session_id", None)
     return sid if isinstance(sid, str) and sid.strip() else None
+
+
+def _normalized_client(principal: object | None) -> str | None:
+    """A principal's client name, or None — cleaned here because a third-party provider's principal
+    may carry no `client`, a non-string one, or one it never cleaned (#737)."""
+    return clean_client_name(getattr(principal, "client", None))
 
 
 def _session_from_scope(scope: dict, auth: AuthProvider) -> str | None:
@@ -598,6 +609,8 @@ def build_server(
                 execution_ms=int((time.monotonic() - started) * 1000),
                 actor=_actor_ctx.get(),
                 raised=raised,
+                # The app that made the call (#737), off the principal like `actor`.
+                client_app=_client_ctx.get(),
                 # The classified outcome, when the handler produced one (ACE-098). Empty for every
                 # tool that does not speak the Envelope, which means "derive it the way you always
                 # have" — so those tools keep the body parse and nothing about them changes.
@@ -711,12 +724,14 @@ def create_app(
         token = _actor_ctx.set(getattr(principal, "subject", None))
         org_token = _current_org_ctx.set(_org_id_from_scope(scope))
         session_token = _session_ctx.set(_normalized_session(principal))
+        client_token = _client_ctx.set(_normalized_client(principal))
         try:
             await session_manager.handle_request(scope, receive, send)
         finally:
             _actor_ctx.reset(token)
             _current_org_ctx.reset(org_token)
             _session_ctx.reset(session_token)
+            _client_ctx.reset(client_token)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
