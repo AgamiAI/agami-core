@@ -115,12 +115,21 @@ def test_a_refused_registration_never_echoes_the_name(env):
     assert r.status_code == 400 and "Marker-Name" not in r.text
 
 
+@pytest.mark.parametrize("body", ["[1, 2]", '"Claude"', "5", "null"])
+def test_a_registration_body_that_is_not_a_json_object_is_refused_not_crashed(env, body):
+    c = TestClient(mcp_http.build_app(), raise_server_exceptions=False)
+    r = c.post("/oauth/register", content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_redirect_uri"
+
+
 @pytest.mark.parametrize(
     ("raw", "cleaned"),
     [
         ("ChatGPT", "ChatGPT"),
         ("  Claude  ", "Claude"),
         ("a\tb\r\nc", "abc"),
+        ("Claude [ERROR] forged ", "Claude[ERROR] forged"),  # line/paragraph separators
         ("​​", None),  # format characters only
         ("x" * (CLIENT_NAME_MAX_CHARS - 1) + " y", "x" * (CLIENT_NAME_MAX_CHARS - 1)),
         (["Claude"], None),

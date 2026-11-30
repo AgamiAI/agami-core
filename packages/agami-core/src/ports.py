@@ -84,17 +84,24 @@ class Principal:
 CLIENT_NAME_MAX_CHARS = 100
 
 
+def _unsafe_in_a_name(ch: str) -> bool:
+    category = unicodedata.category(ch)
+    return category.startswith("C") or category in ("Zl", "Zp")
+
+
 def clean_client_name(raw: object) -> str | None:
     """A client-declared app name made safe to store and display, or None when nothing is left.
 
     The name arrives from an unauthenticated registration, so it is untrusted text: anything that is
     not a string is dropped, every control and format character (Unicode category C*, which takes in
     newlines that could forge a log line and bidirectional overrides that could disguise one name as
-    another) is removed, and the rest is trimmed and capped. Blank after all that means "no name".
+    another) is removed, as are the line and paragraph separators U+2028/U+2029 (categories Zl/Zp: not
+    control characters, but line breaks to `str.splitlines` and to JavaScript), and the rest is trimmed
+    and capped. Blank after all that means "no name".
     """
     if not isinstance(raw, str):
         return None
-    kept = "".join(ch for ch in raw if not unicodedata.category(ch).startswith("C")).strip()
+    kept = "".join(ch for ch in raw if not _unsafe_in_a_name(ch)).strip()
     return kept[:CLIENT_NAME_MAX_CHARS].strip() or None
 
 

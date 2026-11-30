@@ -372,6 +372,10 @@ async def register(request: Request) -> Response:
             body = await request.json()
         except Exception:
             body = {}
+        # Valid JSON need not be an object; an array, string, number or null would otherwise raise on
+        # `.get` and answer 500. Treated as no fields, so it is refused below for naming no redirect_uri.
+        if not isinstance(body, dict):
+            body = {}
         redirect_uris = body.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not all(
             isinstance(u, str) for u in redirect_uris
