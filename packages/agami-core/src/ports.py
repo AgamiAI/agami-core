@@ -146,8 +146,10 @@ class OrgResolver(Protocol):
     place a caller raises ``PermissionError`` to refuse — the server turns that into a 403, so a
     resolver never has to choose between a wrong default and a 500.
 
-    Like ``AuthProvider``, the HTTP server calls ``resolve_org`` on a worker thread, so an implementation
-    may block and must be thread-safe."""
+    Unlike ``AuthProvider``, the HTTP server calls ``resolve_org`` on the event loop, once per request
+    and never from two threads, so an implementation may hold a connection that only its opening thread
+    can use. It must not block for long: answer from memory and refresh rarely, or every other request
+    waits."""
 
     def resolve_org(self, ctx: object | None = None) -> Org: ...
 

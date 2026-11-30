@@ -31,7 +31,7 @@ from typing import Any
 import admin
 import onboarding
 import user_store
-from async_offload import run_blocking
+from async_offload import run_blocking, run_sign_in_check
 from execute_sql import BUILTIN_EXECUTOR
 from oss_adapters import (
     FileActivitySink,
@@ -124,7 +124,7 @@ async def _principal_for_request(scope: dict, auth: AuthProvider) -> object | No
     principal = (scope.get("state") or {}).get("principal")
     if principal is not None:
         return principal
-    return await run_blocking(_principal_from_scope, scope, auth)
+    return await run_sign_in_check(_principal_from_scope, scope, auth)
 
 
 def _actor_from_scope(scope: dict, auth: AuthProvider) -> str | None:
@@ -317,7 +317,7 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # Off the event loop: the port allows a provider that blocks (a database lookup per call), and
         # run on the loop it would stall every other request while it waits. Its exceptions re-raise
         # here unchanged; a contextvar it sets stays in the worker, so it must return what it found.
-        principal = await run_blocking(self._auth.validate_token, authz[7:].strip())
+        principal = await run_sign_in_check(self._auth.validate_token, authz[7:].strip())
         if principal is None:
             return _unauthenticated(public_base_url(), request)
         # Carry the validated principal on the ASGI scope state so the /mcp endpoint can stamp the
@@ -327,8 +327,11 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # of context; nothing downstream consumes it yet (tools key on `datasource`), so this asserts
         # the contract and reserves the seam — it does not add org-scoped behavior.
         try:
-            # Off the loop for the same reason as the token check: a resolver may look the org up.
-            request.state.org = await run_blocking(self._resolver.resolve_org, request)
+            # On the loop, unlike the token check. A resolver may keep a database connection of its own
+            # that only the thread which opened it may use (SQLite's default), and serve requests from a
+            # preload so that it does not block; on a worker thread its reload would raise and every
+            # request would get a 500. See `OrgResolver`.
+            request.state.org = self._resolver.resolve_org(request)
         except PermissionError:
             # A resolver may refuse a principal it cannot place. The refusal has to land as a clean 403,
             # not the 500 an uncaught raise would give (which leaks a traceback under debug). Authentication

@@ -1,16 +1,18 @@
-"""Sign-in checks run off the event loop, so a provider that blocks cannot stall the server.
+"""Token checks run off the event loop, so a provider that blocks cannot stall the server.
 
-`AuthProvider.validate_token` and `OrgResolver.resolve_org` may block (a provider that looks a hashed
-token up in a database on every call). The server runs on one event loop, so a blocking call made on
-it would hold up every other request until it returned. These tests drive the real ASGI app with a
-provider that sleeps, and check that other requests still finish and that the provider ran on a worker
-thread.
+`AuthProvider.validate_token` may block (a provider that looks a hashed token up in a database on
+every call). The server runs on one event loop, so a blocking call made on it would hold up every
+other request until it returned. These tests drive the real ASGI app with a provider that sleeps, and
+check that other requests still finish and that the provider ran on a worker thread.
+`OrgResolver.resolve_org` stays on the loop, because a resolver may own a connection only its
+opening thread can use.
 
 Needs the [server] extra; skipped cleanly without it.
 """
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -23,6 +25,7 @@ httpx = pytest.importorskip("httpx")
 
 import anyio  # noqa: E402
 import mcp_http  # noqa: E402
+from anyio import to_thread  # noqa: E402
 from ports import Org  # noqa: E402
 
 BASE = "https://demo.example.com"
@@ -110,7 +113,7 @@ def test_a_slow_token_check_does_not_hold_up_another_authenticated_request():
     assert done["fast"][0] < done["slow"][0] - 0.2, done
 
 
-def test_the_token_check_and_org_resolve_run_on_a_worker_thread():
+def test_the_token_check_runs_on_a_worker_thread_and_the_org_resolve_on_the_loop():
     auth, resolver = _SlowAuth(), _RecordingResolver()
     loop_thread: dict = {}
 
@@ -122,8 +125,60 @@ def test_the_token_check_and_org_resolve_run_on_a_worker_thread():
             assert r.status_code == 404
 
     anyio.run(_main)
-    assert auth.threads and resolver.threads
-    assert loop_thread["id"] not in auth.threads + resolver.threads
+    assert auth.threads and loop_thread["id"] not in auth.threads
+    assert resolver.threads == [loop_thread["id"]]
+
+
+def test_a_resolver_with_its_own_sqlite_connection_still_resolves():
+    """A resolver may open its own SQLite connection when the app is built and read it in
+    `resolve_org`; SQLite lets only the opening thread use it. The server builds the app and runs
+    the loop on one thread, so on the loop this works, and on a worker thread it raised: a 500 on
+    every request."""
+
+    class _SqliteResolver:
+        def __init__(self) -> None:
+            self.conn = sqlite3.connect(":memory:")
+
+        def resolve_org(self, ctx=None) -> Org:
+            self.conn.execute("SELECT 1").fetchall()
+            return Org(id="acme")
+
+    app = _app(_SlowAuth(), _SqliteResolver())  # built on this thread, as the server builds it
+    status: dict = {}
+
+    async def _main():
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            r = await client.get("/authed-nowhere", headers={"Authorization": "Bearer fast"})
+            status["code"] = r.status_code
+
+    anyio.run(_main)
+    assert status["code"] == 404  # passed auth and the org lookup; no route
+
+
+def test_a_full_tool_thread_pool_does_not_stop_a_token_check():
+    """Tool calls share anyio's default thread pool, and a warehouse query can hold its thread for
+    minutes. With every one of those threads busy, a request must still be able to sign in."""
+    release = threading.Event()
+    status: dict = {}
+
+    async def _main():
+        to_thread.current_default_thread_limiter().total_tokens = 1
+        transport = httpx.ASGITransport(app=_app(_SlowAuth()))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(to_thread.run_sync, release.wait)  # holds the only default thread
+                try:
+                    await anyio.sleep(0.05)
+                    with anyio.move_on_after(5):
+                        r = await client.get("/authed-nowhere", headers={"Authorization": "Bearer t"})
+                        status["code"] = r.status_code
+                finally:
+                    # Inside the task group: it waits for that thread, which cannot be cancelled.
+                    release.set()
+
+    anyio.run(_main)
+    assert status.get("code") == 404, "the token check waited for a tool-call thread"
 
 
 def test_the_fallback_revalidation_in_handle_mcp_runs_on_a_worker_thread():
@@ -151,7 +206,7 @@ def test_the_fallback_revalidation_in_handle_mcp_runs_on_a_worker_thread():
 
 def test_errors_from_the_offloaded_calls_are_mapped_as_before():
     """A resolver that refuses still lands as a 403, and a provider that rejects still lands as a 401,
-    now that both run on a worker thread."""
+    now that the token check runs on a worker thread."""
 
     class _Refusing:
         def resolve_org(self, ctx=None) -> Org:

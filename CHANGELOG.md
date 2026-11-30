@@ -33,10 +33,12 @@ below corresponds to one such version.
   nothing grants access by it. A connection registered before this change keeps working but shows no
   app name until the app registers again; no tool input changes, so no one has to reconnect.
   Migration `029_oauth_client_name.sql` adds the two columns.
-  Sign-in checks now run off the event loop: the server calls `AuthProvider.validate_token` and
-  `OrgResolver.resolve_org` on a worker thread, so a provider that reads a database on every call
-  delays only its own request instead of stalling the server. Both ports now say an implementation
-  may block and must be thread-safe.
+  Token checks now run off the event loop: the server calls `AuthProvider.validate_token` on a
+  worker thread, from a small pool tool calls do not share, so a provider that reads a database on
+  every call delays only its own request instead of stalling the server, and slow queries cannot
+  stop a request from signing in. The port now says an implementation may block and must be
+  thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
+  resolver may own a connection only its opening thread can use, so it must answer from memory.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
