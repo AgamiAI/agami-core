@@ -157,6 +157,37 @@ def has_pending_review(manifest: dict) -> bool:
     return False
 
 
+def ambiguity_areas(org: Any, a: Any) -> list[str]:
+    """The subject areas an ambiguity shows on, by the rule core uses when it serves an area's schema
+    (tools._add_ambiguities): one of its tables (named, or the table of a column or column group it
+    is tied to) is a table the area defines or references, or one of its metrics is the area's. One
+    tied to nothing belongs to the whole datasource and shows on no area page."""
+    from semantic_model.models import bare_name
+
+    if not a.anchored():
+        return []
+    tables = {bare_name(t).lower() for t in a.applies_to}
+    tables |= {bare_name(r.rsplit(".", 1)[0]).lower() for r in (*a.columns, *a.column_groups) if "." in r}
+    out = []
+    for sa in org.subject_areas:
+        in_scope = ({bare_name(t.name).lower() for t in sa.tables_defined}
+                    | {bare_name(r.table).lower() for r in sa.tables})
+        if tables & in_scope or set(a.metrics) & {m.name for m in sa.metrics}:
+            out.append(sa.name)
+    return out
+
+
+def ambiguities_for_page(org: Any) -> list[dict]:
+    """The datasource's declared ambiguities (#473), as the page shows them, read-only: each option's
+    `how` (shown on the overview only), what it is tied to, and the areas it shows on."""
+    return [{
+        "name": a.name, "when": a.when, "behaviour": a.behaviour,
+        "options": [{"label": o.label, "how": o.how, "default": o.default} for o in a.options],
+        "metrics": list(a.metrics), "tables": list(a.applies_to), "columns": list(a.columns),
+        "column_groups": list(a.column_groups), "areas": ambiguity_areas(org, a),
+    } for a in (getattr(org, "ambiguities", None) or [])]
+
+
 def build_manifest(profile_dir: Path, profile: str) -> dict:
     """Build the explorer manifest from the semantic model. Subject areas map to
     the explorer's top-level groups ("schemas"), tables → tables, columns → fields.
@@ -251,6 +282,8 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                               if t.performance_hints else None),
                 "review_state": t.review_state, "origin": "", "excluded": t_excluded,
                 "yaml_path": f"subject_areas/{sa.name}/tables/{t.name}.yaml",
+                # the SELECT a table defined by SQL rather than stored stands for ("Defining SQL")
+                "defining_sql": (t.sql or "") if t.source_type == "sql" else "",
                 "grain": t.grain, "unique_keys": t.unique_keys, "caveats": t.caveats, "default_filters": t.default_filters,
                 "synonyms": [], "area": sa.name, "db_schema": t.schema_name or "",
                 # ordered group names for the wide-table grouped field view (empty on
@@ -351,6 +384,15 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
 
     manifest = {
         "profile": profile,
+        "datasource_name": org.datasource,
+        "description": org.description or "",
+        # name and type only, as the admin explorer shows them: a connection's config holds hosts
+        # and credential references, which have no place on a page.
+        "storage_connections": [{"name": c.name, "storage_type": c.storage_type}
+                                for c in (org.storage_connections or [])],
+        "ambiguities": ambiguities_for_page(org),
+        # the overview's Fiscal year figure, drawn only once a person has stated it
+        "fiscal_year_start_month": org.fiscal_year_start_month if org.fiscal_year_start_confirmed else None,
         "datasource_md": datasource_md,
         # model-derived domain summary (read-only in the UI; not part of the editable file)
         "derived_context_md": derived_context_md,
@@ -366,6 +408,7 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
             "relationships": len(rels_out), "examples": len(examples_out), "named_filters": 0,
             "cross_relationships": len(cross_out),
             "cross_datasource_relationships": len(xds_out),
+            "ambiguities": len(getattr(org, "ambiguities", None) or []),
             # the model was validated on write (the loader only succeeds on a valid tree),
             # so a successful render implies a structurally-valid model.
             "validated": True,
@@ -437,7 +480,7 @@ def main() -> int:
                    choices=["auto", "datasource", "tables", "pii", "metrics", "entities",
                             "joins", "cross_datasource", "examples", "review", "queued"],
                    help="Tab the dashboard opens on. 'auto' (default) opens on Review when "
-                        "anything needs sign-off, else Datasource; 'review' forces the sign-off queue; "
+                        "anything needs sign-off, else the Overview ('datasource'); 'review' forces the sign-off queue; "
                         "'pii' the personal-data columns.")
     p.add_argument("--section", choices=sorted(REVIEW_SECTIONS),
                    help="With --initial-tab review: open on this kind of item, so a review card "

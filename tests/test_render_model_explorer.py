@@ -11,6 +11,7 @@ applies exclude/include via semantic_model.curate; see test_semantic_model_curat
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -234,3 +235,168 @@ def test_the_review_tab_opens_where_the_items_are():
     # its items: the tab stays there while any of the three has something.
     assert "!reviewSubTabChosen && reviewSubTab === 'eyes' && !groups.eyes.items.length && !unknown.length && !placeholders.length && groups.looks.items.length" in text
     assert "manifest.signoff && manifest.signoff.email" in text
+
+
+# --- "Questions with more than one meaning" (the declared ambiguities, read-only) ------------------
+
+AMBIGUITIES = [
+    {"name": "Revenue", "when": "Someone asks for revenue without saying whether refunds come off.",
+     "behaviour": "answer_and_offer", "metrics": ["order_count"],
+     "options": [{"label": "Gross, before refunds", "how": "Use the revenue metric.", "default": True},
+                 {"label": "Net, after refunds", "how": "Subtract refunds."}]},
+    {"name": "Active customer", "when": "Someone asks how many customers are active.",
+     "options": [{"label": "Ordered in the last 90 days", "how": "Orders in 90 days."},
+                 {"label": "Holds a subscription", "how": "Active subscriptions."}]},
+]
+
+
+def _declare(profile_dir: Path, ambiguities: list[dict]) -> None:
+    ds = yaml.safe_load((profile_dir / "datasource.yaml").read_text())
+    ds["ambiguities"] = ambiguities
+    (profile_dir / "datasource.yaml").write_text(yaml.safe_dump(ds))
+
+
+def test_manifest_carries_the_ambiguities_and_the_areas_they_show_on(profile_dir):
+    _declare(profile_dir, AMBIGUITIES)
+    m = build_manifest(profile_dir, "test")
+    assert m["totals"]["ambiguities"] == 2
+    assert m["ambiguities"][0] == {
+        "name": "Revenue", "when": "Someone asks for revenue without saying whether refunds come off.",
+        "behaviour": "answer_and_offer", "metrics": ["order_count"], "tables": [], "columns": [],
+        "column_groups": [], "areas": ["sales"],  # tied to one of sales' metrics
+        "options": [{"label": "Gross, before refunds", "how": "Use the revenue metric.", "default": True},
+                    {"label": "Net, after refunds", "how": "Subtract refunds.", "default": False}]}
+    assert m["ambiguities"][1]["behaviour"] == "ask"  # the model's default
+    assert m["ambiguities"][1]["areas"] == []  # tied to nothing: the whole datasource, no area page
+
+
+@pytest.mark.parametrize("tie, shows", [
+    ({"applies_to": ["public.orders"]}, True),       # a table the area defines, schema-qualified
+    ({"columns": ["orders.total"]}, True),           # a column's table
+    ({"metrics": ["order_count"]}, True),            # one of the area's metrics
+    ({"applies_to": ["elsewhere"]}, False),          # a table the area does not have
+])
+def test_an_ambiguity_shows_on_an_area_by_cores_rule(profile_dir, tie, shows):
+    _declare(profile_dir, [{"name": "x", "when": "w", **tie,
+                            "options": [{"label": "a", "how": "a"}, {"label": "b", "how": "b"}]}])
+    from render_model_explorer import ambiguity_areas
+    from semantic_model import loader
+
+    org = loader.load_datasource(profile_dir, include_rejected=True)
+    assert ambiguity_areas(org, org.ambiguities[0]) == (["sales"] if shows else [])
+
+
+def test_manifest_has_no_ambiguities_when_none_are_declared(profile_dir):
+    m = build_manifest(profile_dir, "test")
+    assert m["ambiguities"] == [] and m["totals"]["ambiguities"] == 0
+
+
+def test_manifest_names_the_storage_connections_and_nothing_of_their_config(profile_dir):
+    m = build_manifest(profile_dir, "test")
+    assert m["storage_connections"] == [{"name": "c", "storage_type": "PostgreSQL"}]
+    assert m["datasource_name"] == "test"
+
+
+# The overview drawn in Node with the small DOM the page tests share: each section's title, and the
+# ambiguity section's text, read back from the nodes the page built.
+OVERVIEW = r"""
+function sections() { return document.getElementById('tab-content').walk([]).filter(n => n.tagName === 'SECTION'); }
+function titleOf(s) { return s.children[0].children[0]._text; }
+function amb() { return sections().find(s => s.attrs['data-section'] === 'ambiguities'); }
+function cls(n) { return (n.attrs.class || '').split(' '); }
+activeTab = 'datasource'; __SETUP__ renderAll();
+const a = amb();
+const items = a ? a.walk([]).filter(n => n.tagName === 'LI' && cls(n).includes('amb')) : [];
+console.log(JSON.stringify({
+  titles: sections().map(titleOf),
+  count: a ? a.children[0].children[1].textContent : null,
+  text: a ? a.textContent : null,
+  html: a ? a.walk([]).map(n => n._html || '').join('') : null,
+  items: items.map(li => ({
+    options: li.walk([]).filter(n => cls(n).includes('amb-option'))
+      .map(o => { const line = o.children[0].children[0];
+        return { label: line.children[0].textContent, isDefault: cls(o).includes('is-default'), tag: line.textContent }; }),
+    meta: li.walk([]).find(n => cls(n).includes('amb-meta')).textContent,
+    ties: li.walk([]).filter(n => cls(n).includes('pp-chip')).map(n => n.textContent),
+  })),
+  empty: a ? a.walk([]).filter(n => cls(n).includes('pp-empty')).map(n => n.textContent) : null,
+}));
+"""
+
+
+def _overview(profile_dir: Path, setup: str = "") -> dict:
+    from test_model_explorer_bulk_reject import DOM, NODE
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    import subprocess
+
+    html = render(title="t", profile="test", manifest=build_manifest(profile_dir, "test"))
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    proc = subprocess.run([NODE, "-"], input=DOM + script + "\n" + OVERVIEW.replace("__SETUP__", setup),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_the_overview_uses_the_admin_explorers_sections_in_its_order(profile_dir):
+    _declare(profile_dir, AMBIGUITIES)
+    out = _overview(profile_dir)
+    admin = ["Subject areas", "What your company calls things", "Metrics across every area",
+             "Questions with more than one meaning", "Storage connections"]
+    assert [t for t in out["titles"] if t in admin] == admin
+
+
+def test_each_ambiguity_shows_its_options_with_the_default_marked_and_says_what_agami_does(profile_dir):
+    _declare(profile_dir, AMBIGUITIES)
+    out = _overview(profile_dir)
+    assert out["count"] == "2"
+    assert "Someone asks for revenue without saying whether refunds come off." in out["text"]
+    revenue, active = out["items"]
+    assert revenue["options"] == [
+        {"label": "Gross, before refunds", "isDefault": True, "tag": "Gross, before refundsDefault"},
+        {"label": "Net, after refunds", "isDefault": False, "tag": "Net, after refunds"}]
+    assert not any(o["isDefault"] for o in active["options"])  # no default declared, none marked
+    assert "Answers with the default and offers the others" in revenue["meta"]
+    assert "Asks the person first" in active["meta"]
+    assert revenue["ties"] == ["Metricsorder_count"]  # labelled chips for what it is tied to
+    assert active["ties"] == ["Any question on this datasource"]
+    # on the overview each option's guidance shows under it
+    assert "Use the revenue metric." in out["text"] and "Subtract refunds." in out["text"]
+    # plain English only: the stored behaviour value never reaches the page
+    for internal in ("answer_and_offer", "behaviour"):
+        assert internal not in out["text"]
+
+
+def test_an_area_page_lists_only_its_ambiguities_compactly_after_metrics(profile_dir):
+    _declare(profile_dir, AMBIGUITIES)
+    out = _overview(profile_dir, "activeTab = 'area'; activeArea = 'sales';")
+    assert out["titles"][:3] == ["Tables", "Metrics", "Questions with more than one meaning"]
+    assert out["count"] == "1" and len(out["items"]) == 1  # Revenue only; Active customer is datasource-wide
+    assert "Subtract refunds." not in out["text"]  # no option guidance on an area page
+
+
+def test_an_area_with_no_ambiguities_leaves_the_section_out(profile_dir):
+    _declare(profile_dir, AMBIGUITIES[1:])
+    out = _overview(profile_dir, "activeTab = 'area'; activeArea = 'sales';")
+    assert "Questions with more than one meaning" not in out["titles"]
+
+
+def test_no_ambiguities_is_one_quiet_line(profile_dir):
+    out = _overview(profile_dir)
+    assert "Questions with more than one meaning" in out["titles"]
+    assert out["empty"] == ["None declared yet."] and out["items"] == []
+
+
+def test_ambiguity_text_is_shown_as_text_never_as_markup(profile_dir):
+    hostile = '<img src=x onerror="alert(1)"></script><b>bold</b>'
+    _declare(profile_dir, [{"name": hostile, "when": hostile, "metrics": [hostile],
+                            "options": [{"label": hostile, "how": "x", "default": True},
+                                        {"label": "plain", "how": "y"}]}])
+    m = build_manifest(profile_dir, "test")
+    html = render(title="t", profile="test", manifest=m)
+    # the manifest cannot close the script that holds it
+    assert html.count("</script>") == TEMPLATE.read_text(encoding="utf-8").count("</script>")
+    out = _overview(profile_dir)
+    assert out["text"].count(hostile) == 4  # name, when, option and the metric chip, verbatim
+    assert out["html"] == ""  # built from text nodes; nothing in the section was set as HTML
