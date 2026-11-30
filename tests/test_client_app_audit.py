@@ -96,7 +96,7 @@ def test_register_with_no_usable_name_stores_null(env, extra):
 
 
 def test_register_cleans_the_name_and_never_echoes_it(env):
-    raw = "  Evil\nApp‮\x00" + "x" * 200 + "  "
+    raw = "  Evil\nApp\u202e\x00" + "x" * 200 + "  "
     c = TestClient(mcp_http.build_app())
     r = c.post("/oauth/register", json={"redirect_uris": [REDIRECT], "client_name": raw})
     assert r.status_code == 201
@@ -123,20 +123,35 @@ def test_a_registration_body_that_is_not_a_json_object_is_refused_not_crashed(en
     assert r.json()["error"] == "invalid_redirect_uri"
 
 
+# "I want" in Persian: the zero-width non-joiner (U+200C) is part of how the word is spelled.
+PERSIAN_WITH_ZWNJ = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+
+
 @pytest.mark.parametrize(
     ("raw", "cleaned"),
     [
         ("ChatGPT", "ChatGPT"),
         ("  Claude  ", "Claude"),
         ("a\tb\r\nc", "abc"),
-        ("Claude [ERROR] forged ", "Claude[ERROR] forged"),  # line/paragraph separators
-        ("​​", None),  # format characters only
+        ("Claude\u2028[ERROR] forged\u2029", "Claude[ERROR] forged"),  # line/paragraph separators
+        ("\u200b\u200b", None),  # zero-width spaces only
+        ("Ask \U0001f469\u200d\U0001f4bb", "Ask \U0001f469\u200d\U0001f4bb"),  # ZWJ emoji kept
+        (PERSIAN_WITH_ZWNJ, PERSIAN_WITH_ZWNJ),  # ZWNJ kept
+        ("Claude\u202egpt\u2066x\u2069\u200f", "Claudegptx"),  # bidi overrides, isolates, marks
+        ("a\u2028b\u2029c\x85d", "abcd"),  # line/paragraph separators, NEL
+        ("Cla\ud800ude", "Claude"),  # a lone surrogate no database could store
         ("x" * (CLIENT_NAME_MAX_CHARS - 1) + " y", "x" * (CLIENT_NAME_MAX_CHARS - 1)),
         (["Claude"], None),
     ],
 )
 def test_clean_client_name(raw, cleaned):
     assert clean_client_name(raw) == cleaned
+
+
+def test_register_keeps_a_name_that_needs_a_joiner(env):
+    c = TestClient(mcp_http.build_app())
+    cid = _register(c, client_name="Ask \U0001f469\u200d\U0001f4bb")
+    assert _stored_name(env, cid) == "Ask \U0001f469\u200d\U0001f4bb"
 
 
 # --- the signed claim: issued, validated, preserved on refresh ------------------------------------
@@ -227,6 +242,76 @@ def test_a_refreshed_token_keeps_the_client_claim(env, monkeypatch, mode):
         assert oauth_server.JwtAuthProvider().validate_token(body["access_token"]).client == (
             "ChatGPT"
         )
+
+
+# --- a failed name lookup changes nothing ---------------------------------------------------------
+# The claim is read from `oauth_client` on every issue. That read must happen before the code is
+# burned or the refresh token rewritten or revoked: after the commit, a failure answers 500 and the
+# retry is refused (and in 'rotate' mode the retry is a replay that burns the whole family).
+
+
+def _break_the_name_lookup(monkeypatch) -> None:
+    real = Store.query
+
+    def query(self, sql, params=()):
+        if "SELECT client_name FROM oauth_client" in sql:
+            raise RuntimeError("connection dropped")
+        return real(self, sql, params)
+
+    monkeypatch.setattr(Store, "query", query)
+
+
+def _authorize(c: TestClient, client_id: str) -> str:
+    resp = c.post(
+        "/oauth/authorize",
+        data={
+            "username": "admin",
+            "password": PASSWORD,
+            "redirect_uri": REDIRECT,
+            "client_id": client_id,
+            "code_challenge": _challenge(VERIFIER),
+            "state": "xyz",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 302
+    return parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+
+
+def test_a_failed_name_lookup_leaves_the_code_usable(env, monkeypatch):
+    c = TestClient(mcp_http.build_app(), raise_server_exceptions=False)
+    cid = _register(c, client_name="Claude")
+    form = {
+        "grant_type": "authorization_code",
+        "code": _authorize(c, cid),
+        "code_verifier": VERIFIER,
+        "redirect_uri": REDIRECT,
+        "client_id": cid,
+    }
+    with monkeypatch.context() as broken:
+        _break_the_name_lookup(broken)
+        assert c.post("/oauth/token", data=form).status_code == 500
+    retry = c.post("/oauth/token", data=form)
+    assert retry.status_code == 200
+    assert _claims(retry.json()["access_token"])["client"] == {"id": cid, "name": "Claude"}
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "rotate"])
+def test_a_failed_name_lookup_leaves_the_refresh_token_usable(env, monkeypatch, mode):
+    monkeypatch.setenv("AGAMI_REFRESH_TOKEN_MODE", mode)
+    c = TestClient(mcp_http.build_app(), raise_server_exceptions=False)
+    cid = _register(c, client_name="Claude")
+    refresh_token = _sign_in(c, cid)["refresh_token"]
+    form = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": cid}
+    with monkeypatch.context() as broken:
+        _break_the_name_lookup(broken)
+        assert c.post("/oauth/token", data=form).status_code == 500
+    retry = c.post("/oauth/token", data=form)
+    assert retry.status_code == 200
+    assert _claims(retry.json()["access_token"])["client"] == {"id": cid, "name": "Claude"}
+    # And the session goes on: in 'rotate' mode a retry that had tripped reuse detection would have
+    # burned the family, so its successor would be refused here.
+    assert _refresh(c, retry.json()["refresh_token"], cid)["access_token"]
 
 
 def test_a_token_minted_before_the_claim_still_validates(env):

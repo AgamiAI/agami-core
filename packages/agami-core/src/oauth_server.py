@@ -686,20 +686,28 @@ def _token_body(
 
 
 def _token_response(
-    store: Store, *, username: str, client_id: str, family: str | None
+    store: Store,
+    *,
+    username: str,
+    client_id: str,
+    family: str | None,
+    client: dict[str, str] | None,
 ) -> JSONResponse:
     """The shared token body for the INSERT path (initial issue + 'rotate' refresh): mint a NEW
     refresh row, then commit it together with whatever the caller already staged (code burn /
-    rotate / expired-revoked cleanup)."""
+    rotate / expired-revoked cleanup).
+
+    `client` is the claim the caller resolved with `_client_claim` BEFORE staging anything: a lookup
+    that fails after the commit would answer 500 with the code already burned or the old refresh token
+    already revoked, so the retry is refused — and in 'rotate' mode trips reuse detection and burns the
+    family. Resolved first, a failed lookup changes nothing."""
     refresh_token, resolved_family = _issue_refresh_token(
         store, client_id=client_id, username=username, family=family
     )
     store.commit()
     # `resolved_family`, not `family`: on the authorization_code path the caller passes None and the
     # lineage is minted inside — so this is the only frame that knows it.
-    return _token_body(
-        username, refresh_token, resolved_family, client=_client_claim(store, client_id)
-    )
+    return _token_body(username, refresh_token, resolved_family, client=client)
 
 
 async def token(request: Request) -> Response:
@@ -742,6 +750,8 @@ def _grant_authorization_code(store: Store, form: dict[str, str]) -> Response:
     except RuntimeError:
         return _oauth_error("server_error", "token signing is not configured", status=500)
 
+    # Read before the code is burned, so a failed lookup leaves the code usable (see _token_response).
+    client = _client_claim(store, row["client_id"] or "")
     # Single-use, atomically: only the request that flips used 0→1 may issue a token. The
     # conditional UPDATE + rowcount check closes the read-then-write race two concurrent exchanges
     # would otherwise win together (double-issued tokens for one code). Committed with the refresh
@@ -753,7 +763,11 @@ def _grant_authorization_code(store: Store, form: dict[str, str]) -> Response:
         store.commit()
         return _oauth_error("invalid_grant", "code is invalid or already used")
     return _token_response(
-        store, username=row["username"], client_id=row["client_id"] or "", family=None
+        store,
+        username=row["username"],
+        client_id=row["client_id"] or "",
+        family=None,
+        client=client,
     )
 
 
@@ -803,6 +817,9 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
     stored_client = row["client_id"] or ""
     if client_id and stored_client and client_id != stored_client:
         return _oauth_error("invalid_grant", "client mismatch")
+    # Read before either mode rewrites or revokes the presented token, so a failed lookup leaves it
+    # usable (see _token_response).
+    client = _client_claim(store, stored_client)
 
     if _refresh_token_mode() == "overwrite":
         # Overwrite in place: the presented row BECOMES the successor (new hash + expiry), so a
@@ -821,12 +838,7 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         store.commit()
         # The UPDATE above rewrites only token_hash + expires_at, so the lineage is unchanged — the
         # renewed access token keeps the same `sid` its predecessor carried.
-        return _token_body(
-            row["username"],
-            new_token,
-            row["family"],
-            client=_client_claim(store, row["client_id"] or ""),
-        )
+        return _token_body(row["username"], new_token, row["family"], client=client)
 
     # 'rotate' mode: revoke the presented token and issue a successor in the same family, keeping the
     # revoked row for stolen-token reuse detection. Atomic: only the request that flips revoked 0→1
@@ -842,7 +854,11 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         return _oauth_error("invalid_grant", "refresh token is invalid")
     _cleanup_expired_revoked(store)
     return _token_response(
-        store, username=row["username"], client_id=row["client_id"] or "", family=row["family"]
+        store,
+        username=row["username"],
+        client_id=row["client_id"] or "",
+        family=row["family"],
+        client=client,
     )
 
 

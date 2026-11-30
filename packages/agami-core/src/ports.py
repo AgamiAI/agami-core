@@ -84,20 +84,38 @@ class Principal:
 CLIENT_NAME_MAX_CHARS = 100
 
 
+# Removed from a client name by code point, not by Unicode category, so the result does not change
+# with the Python version's Unicode tables and nothing legitimate goes with them: the zero-width
+# non-joiner and joiner (U+200C/U+200D) stay, because Persian words and emoji sequences such as
+# "👩\u200d💻" need them.
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f"  # Arabic letter mark, left-to-right and right-to-left marks
+    "\u202a\u202b\u202c\u202d\u202e"  # embeddings and overrides
+    "\u2066\u2067\u2068\u2069"  # isolates
+)
+# Line breaks that are not control characters: U+2028/U+2029 end a line for `str.splitlines` and
+# for JavaScript. The zero-width space, word joiner and byte-order mark are invisible, so a name made
+# of them would display as blank.
+_LINE_BREAKS_AND_INVISIBLES = frozenset("\u2028\u2029\u200b\u2060\ufeff")
+
+
 def _unsafe_in_a_name(ch: str) -> bool:
-    category = unicodedata.category(ch)
-    return category.startswith("C") or category in ("Zl", "Zp")
+    if unicodedata.category(ch) == "Cc":  # C0 and C1 controls: a fixed set in every Unicode version
+        return True
+    if "\ud800" <= ch <= "\udfff":  # a lone surrogate from JSON: no database can encode it
+        return True
+    return ch in _BIDI_CONTROLS or ch in _LINE_BREAKS_AND_INVISIBLES
 
 
 def clean_client_name(raw: object) -> str | None:
     """A client-declared app name made safe to store and display, or None when nothing is left.
 
     The name arrives from an unauthenticated registration, so it is untrusted text: anything that is
-    not a string is dropped, every control and format character (Unicode category C*, which takes in
-    newlines that could forge a log line and bidirectional overrides that could disguise one name as
-    another) is removed, as are the line and paragraph separators U+2028/U+2029 (categories Zl/Zp: not
-    control characters, but line breaks to `str.splitlines` and to JavaScript), and the rest is trimmed
-    and capped. Blank after all that means "no name".
+    not a string is dropped, and so are the characters that could forge or disguise a line of the
+    activity log — control characters (newlines among them), the bidirectional marks, embeddings,
+    overrides and isolates that could make one name read as another, the line and paragraph
+    separators U+2028/U+2029, zero-width spaces, and lone surrogates. The joiners U+200C/U+200D stay.
+    The rest is trimmed and capped. Blank after all that means "no name".
     """
     if not isinstance(raw, str):
         return None

@@ -26,12 +26,13 @@ below corresponds to one such version.
 ### Added
 
 - **The activity log records which app made each call** (#737). The hosted server now keeps the
-  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into the access
-  token it issues and keeps it there across refreshes, and stamps it on every tool call's audit row
-  in a new `client_app` column. Consumers read it as `Principal.client`. The name is the app's own
-  label, cleaned and capped at 100 characters, and nothing grants access by it. Connections made
-  before this keep working and record no app name until they reconnect; no tool input changes, so
-  no one has to reconnect. Migration `029_oauth_client_name.sql` adds the two columns.
+  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into each access
+  token it issues, reading it from the registration every time a token is issued or refreshed, and
+  stamps it on every tool call's audit row in a new `client_app` column. Consumers read it as
+  `Principal.client`. The name is the app's own label, cleaned and capped at 100 characters, and
+  nothing grants access by it. A connection registered before this change keeps working but shows no
+  app name until the app registers again; no tool input changes, so no one has to reconnect.
+  Migration `029_oauth_client_name.sql` adds the two columns.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
