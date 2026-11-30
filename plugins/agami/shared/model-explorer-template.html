@@ -663,6 +663,9 @@
     /* Confidence is how agami came by an item, not a decision: every level is the same neutral grey,
        because green on this page means only that a person approved it. */
     .conf-proposed, .conf-inferred, .conf-confirmed { background: var(--code-bg); color: var(--muted); border: 1px solid var(--border); }
+    /* On a row a person has already decided, the level is history: drawn without its fill, so the
+       rows still waiting for a decision are the ones that stand out. */
+    .conf-chip.conf-settled { background: transparent; border-color: transparent; padding-left: 0; font-weight: 500; }
 
     /* Modal */
     .modal {
@@ -722,7 +725,12 @@
     table.grid tr.group-row > td { background: var(--bg-elev); padding: 2px 10px; }
     table.grid tr.group-row .kind-subhead { margin: 6px 0 4px; border-bottom: none; padding-bottom: 0; }
     table.grid tr.detail-row > td { padding: 4px 14px 14px 44px; }
-    table.grid tr.detail-row .table-card { margin: 0; }
+    /* The open card is held to the visible box, not the table: on a table wider than the window it
+       would otherwise run off the right edge with its text cut. */
+    .grid-wrap { container-type: inline-size; }
+    table.grid tr.detail-row .table-card { margin: 0; position: sticky; left: 44px; max-width: calc(100cqw - 60px); }
+    /* A group's header, and its Approve / Reject buttons, likewise stay within the visible box. */
+    table.grid tr.group-row > td > * { position: sticky; left: 10px; max-width: calc(100cqw - 20px); }
     table.grid .card-actions { padding: 0; gap: 6px; }
     table.grid .card-actions button { padding: 4px 9px; }
     table.grid .card-actions .moot-note { font-size: 11.5px; }
@@ -734,6 +742,10 @@
     .cell-clip { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .cell-code { font-family: var(--font-mono); font-size: 12.5px; font-weight: 500; }
     .cell-name { font-weight: 600; }
+    .cell-area { word-break: normal; overflow-wrap: break-word; }
+    /* Review's "Why it's here" is read aloud: it wraps in full between words, and the row grows. */
+    .cell-full { white-space: normal; word-break: normal; overflow-wrap: break-word; }
+    .kind-tag.kind-inline { margin-right: 6px; }
     .cell-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
     .cell-empty { color: var(--muted); }
     .more-link { display: none; font: inherit; font-size: 12px; color: var(--accent); background: none;
@@ -813,9 +825,14 @@
       width: 100%; padding: 6px 8px; border: none; border-radius: 8px;
       background: transparent; color: var(--ink-2); cursor: pointer;
     }
-    .sidebar .tab-bar button:hover { color: var(--fg); background: var(--nav-active); }
-    .sidebar .tab-bar button.active { color: var(--fg); font-weight: 600; background: var(--nav-active); border-bottom: none; }
-    .sidebar .tab-bar button .nav-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Hover only darkens the text, as the admin console's sidebar does. The fill belongs to the open
+       entry alone: with both using it, scrolling slid the sidebar under a resting pointer and two
+       entries looked current at once. */
+    .sidebar .tab-bar button:hover { color: var(--fg); background: transparent; }
+    .sidebar .tab-bar button.active, .sidebar .tab-bar button.active:hover { color: var(--fg); font-weight: 600; background: var(--nav-active); border-bottom: none; }
+    .sidebar .tab-bar button .nav-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* An entry with nothing behind it stays reachable but reads quiet, like an empty section's line. */
+    .sidebar .tab-bar button.nav-empty:not(.active) { color: var(--muted); }
     .sidebar .tab-bar button .tab-count {
       font-family: var(--font-mono); font-size: 11px; font-weight: 500; min-width: 0;
       background: transparent; color: var(--muted); padding: 0;
@@ -1029,6 +1046,10 @@
     const manifest = {{MANIFEST_JSON}};
     const STORAGE_TYPE = manifest.storage_type || '';
     const AREAS = (manifest.schemas || []).map(s => s.name);
+    // A subject area as a person reads it: `sales_and_returns` → "sales and returns", so it wraps
+    // between words instead of mid-word. Display only — the stored name still goes in every queued op,
+    // and an element showing the label carries the stored name as its title.
+    function areaLabel(name) { return String(name || '').replace(/_+/g, ' ').trim(); }
     const ALL_TABLES = [];
     const TABLE_AREA = {};   // table name -> its subject area, so a new metric's area can be inferred
     (manifest.schemas || []).forEach(s => (s.tables || []).forEach(t => { ALL_TABLES.push(t.name); TABLE_AREA[t.name] = s.name; }));
@@ -1139,11 +1160,13 @@
     // parts of the model, then each subject area (its own page, activeTab 'area'), and the outbox last.
     const NAV_GROUPS = [
       { label: '', ids: ['datasource', 'review'] },
-      { label: 'Model', ids: ['tables', 'metrics', 'entities', 'joins', 'pii', 'examples', 'cross_datasource'] },
+      // 'ambiguities' is not a tab: it opens the overview at its "Questions with more than one meaning".
+      { label: 'Model', ids: ['tables', 'metrics', 'entities', 'joins', 'pii', 'examples', 'cross_datasource', 'ambiguities'] },
       { label: 'Subject areas', areas: true },
       { label: '', ids: ['queued'] },
     ];
     let activeArea = null;   // the subject area whose page is open (activeTab 'area')
+    let navSection = null;   // 'ambiguities' while the overview was opened at that section from the sidebar
     // Tabs that show entity cards filterable by status (search + All/Active/Excluded/Unreviewed)
     const FILTERABLE_TABS = new Set(['tables', 'metrics', 'entities', 'joins', 'cross_datasource', 'examples']);
     // Tabs whose rows can be narrowed to one subject area (the Area select beside Status)
@@ -1656,17 +1679,20 @@
         if (more && more.classList.contains('more-link') && c.scrollHeight > c.clientHeight + 1) more.classList.add('shown');
       });
     }
-    function confChip(it) {
-      return el('span', { class: 'conf-chip conf-' + it.confidence + ' tip', text: it.confidence,
+    function confChip(it, settled) {
+      return el('span', { class: 'conf-chip conf-' + it.confidence + ' tip' + (settled ? ' conf-settled' : ''), text: it.confidence,
         'data-tip': CONF_MEANING[it.confidence] || ('confidence: ' + it.confidence) });
     }
-    // In a table row, confidence shows only while an item waits for a decision: once a person has
-    // approved it, the approval is what the row says (the open card still shows how agami came by it).
+    // Every row says how agami came by it. A row still waiting for a decision carries the full chip; on
+    // a decided row the level is drawn quietly, because the status beside it is what the row says now.
+    // (Showing it only while waiting left the column empty on a model where everything was approved.)
     function awaitsDecision(it) { return !it.excluded && ['unreviewed', 'stale'].includes(it.review_state || 'unreviewed'); }
     function confCell(it) {
-      if (!it.confidence || !awaitsDecision(it)) return null;
-      return confChip(it);
+      if (!it.confidence) return null;
+      return confChip(it, !awaitsDecision(it));
     }
+    // Waiting rows first, each pile in the order proposed → inferred → confirmed.
+    function confSort(it) { return (awaitsDecision(it) ? 0 : 10) + (CONF_ORDER[it.confidence] ?? 9); }
     // The approval tag: "✓ Approved" with who and when; a sign-off agami made itself (a declared key)
     // reads "Approved automatically"; anything else keeps its state badge. Queued actions and edits
     // waiting to be sent show under it, so the row says what will change.
@@ -1689,14 +1715,20 @@
         const b = stateBadge(it.review_state || 'unreviewed', false);
         if (b) d.appendChild(b);
       }
+      const extra = statusExtras(it);
+      if (extra) d.appendChild(extra);
+      return d;
+    }
+    // What the status adds beyond the state: unused, needs sign-off, a queued action, an edit. Review's
+    // open piles have no Status column (every row there is waiting), so it shows these under the name.
+    function statusExtras(it) {
       const extra = el('div', { class: 'st-extra' });
       if (it.rule !== undefined && mootReason(it)) extra.appendChild(el('span', { class: 'table-state-badge moot-badge', text: 'unused', title: "Won't be used — " + mootReason(it) }));
       if (it.rule === 1 && ['unreviewed', 'stale'].includes(effReviewState(it)) && !mootReason(it)) extra.appendChild(el('span', { class: 'table-state-badge', style: 'background:var(--info-bg);color:var(--accent);border-color:var(--info-border);', text: 'needs sign-off' }));
       const q = queuedAction(it.qname);
       if (q) extra.appendChild(el('span', { class: 'mini-chip', text: { approve: '✓ approve queued', exclude: '✗ reject queued', include: '↻ include queued' }[q] || q + ' queued' }));
       if (edits[it.qname]) extra.appendChild(el('span', { class: 'mini-chip', text: '✎ edited' }));
-      if (extra.children.length) d.appendChild(extra);
-      return d;
+      return extra.children.length ? extra : null;
     }
     function rowStateClass(it) {
       const q = queuedAction(it.qname);
@@ -1760,11 +1792,13 @@
       const flat = sortItems(opts.id, opts.items, opts.cols);
       const drawn = flat || (opts.groups ? opts.groups.filter(g => !g.closed).flatMap(g => g.items) : opts.items);
       if (selectable) gridShown = drawn.slice();
-      const ncols = opts.cols.length + 1;
+      // A read-only page has no Actions column at all. Hiding it with CSS was not enough: a fixed-layout
+      // table still gave the hidden column its share, and the rest stopped short of the card's edge.
+      const shownCols = opts.cols.filter(c => !(READ_ONLY && c.cls === 'col-actions'));
+      const ncols = shownCols.length + 1;
       const wrap = el('div', { class: 'grid-wrap' });
       // Every column has a floor (`width`, or `min` for a column that takes the spare room), and the
-      // table is never narrower than their sum. A hidden Actions column (read-only) takes no room.
-      const shownCols = opts.cols.filter(c => !(READ_ONLY && c.cls === 'col-actions'));
+      // table is never narrower than their sum.
       const floor = (selectable ? 66 : 42) + shownCols.reduce((n, c) => n + (c.width || c.min || 160), 0);
       const table = el('table', { class: 'grid', 'data-grid': opts.id, style: 'min-width:' + floor + 'px;' });
       const thead = el('thead');
@@ -1780,7 +1814,7 @@
       }
       hr.appendChild(lead);
       const s = gridSort[opts.id];
-      opts.cols.forEach(c => {
+      shownCols.forEach(c => {
         const sorted = s && s.col === c.key;
         // a native button, so sorting works from the keyboard; the heading says which way it is sorted
         const th = el('th', { class: (c.sort ? 'sortable' : '') + (sorted ? ' sorted' : '') + (c.cls ? ' ' + c.cls : ''),
@@ -1796,7 +1830,7 @@
       const tbody = el('tbody');
       const emit = it => {
         const open = rowIsOpen(it);
-        const tr = el('tr', { class: 'row' + rowStateClass(it) + (open ? ' open' : ''), 'data-qname': it.qname });
+        const tr = el('tr', { class: 'row' + rowStateClass(it) + (open ? ' open' : ''), 'data-qname': it.qname, 'data-kind': it._kind || false });
         const td0 = el('td');
         td0.appendChild(el('button', { type: 'button', class: 'row-exp' + (open ? ' open' : ''),
           'aria-label': open ? 'Close the full card' : 'Open the full card', 'aria-expanded': open ? 'true' : 'false',
@@ -1807,7 +1841,7 @@
             onclick: () => { if (selected.has(rowKey(it))) selected.delete(rowKey(it)); else selected.add(rowKey(it)); renderBody(); } }));
         }
         tr.appendChild(td0);
-        opts.cols.forEach(c => {
+        shownCols.forEach(c => {
           const td = el('td', { class: c.cls || false });
           const v = c.cell(it);
           if (v !== null && v !== undefined) td.appendChild(typeof v === 'string' ? document.createTextNode(v) : v);
@@ -1836,6 +1870,7 @@
       wrap.appendChild(table);
       root.appendChild(wrap);
     }
+    function areaCell(it) { return it.area ? el('span', { class: 'cell-area', title: it.area, text: areaLabel(it.area) }) : '—'; }
     function passesArea(it) {
       return areaFilter === 'all' || it.area === areaFilter || it.to_subject_area === areaFilter;
     }
@@ -1864,8 +1899,8 @@
           if (r.on) d.appendChild(el('span', { class: 'cell-sub cell-clip', text: 'ON ' + r.on, title: r.on }));
           return d; } },
         { key: 'card', label: 'Cardinality', width: 108, sort: r => r.cardinality || '', cell: r => (r.cardinality || '—').replace(/_/g, ' ') },
-        { key: 'desc', label: 'Description', min: 240, sort: r => r.description || '', cell: r => clipCell(r.description, r) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: r => awaitsDecision(r) ? (CONF_ORDER[r.confidence] ?? 9) : 9, cell: confCell },
+        { key: 'desc', label: 'Description', min: 220, sort: r => r.description || '', cell: r => clipCell(r.description, r) },
+        { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         { key: 'status', label: 'Status', width: 190, cls: 'col-status', sort: statusSort, cell: statusCell },
         actionsCol(() => 'relationship'),
       ];
@@ -2623,11 +2658,11 @@
       return [
         { key: 'name', label: 'Metric', width: 210, sort: m => m.name, cell: m => {
           const d = el('div'); d.appendChild(el('span', { class: 'cell-name' }, highlight(m.name, searchQ)));
-          const chip = confCell(m);
-          if (chip) { d.appendChild(document.createTextNode(' ')); d.appendChild(chip); }
+          // No Confidence column here: the chip beside the name flags only a metric still waiting.
+          if (m.confidence && awaitsDecision(m)) { d.appendChild(document.createTextNode(' ')); d.appendChild(confChip(m)); }
           if ((m.other_names || []).length) d.appendChild(el('span', { class: 'cell-sub', text: 'also: ' + m.other_names.join(', ') }));
           return d; } },
-        { key: 'area', label: 'Area', width: 130, sort: m => m.area, cell: m => m.area || '—' },
+        { key: 'area', label: 'Area', width: 130, sort: m => m.area, cell: areaCell },
         { key: 'unit', label: 'Unit', width: 64, sort: m => m.unit || '', cell: m => m.unit || '—' },
         { key: 'def', label: 'Definition', min: 220, sort: m => m.description || '', cell: m => clipCell(m.description, m) },
         { key: 'calc', label: 'Calculation', min: 220, sort: m => m.calculation || '', cell: m => clipCell(m.calculation, m) },
@@ -2638,7 +2673,7 @@
     function renderMetricsGrouped(root) {
       // `_kind` as reviewAll stamps it, so a bulk op from this tab names its kind.
       const all = (manifest.metrics || []).filter(m =>
-        (!searchQ || `${m.name} ${m.calculation} ${m.description} ${(m.other_names || []).join(' ')} ${m.area}`.toLowerCase().includes(searchQ))
+        (!searchQ || `${m.name} ${m.calculation} ${m.description} ${(m.other_names || []).join(' ')} ${m.area} ${areaLabel(m.area)}`.toLowerCase().includes(searchQ))
         && passesFilter(m, 'metric') && passesArea(m)).map(m => ({ ...m, _kind: 'metric' }));
       setSearchCounts(`${all.length} of ${(manifest.metrics || []).length} metric${(manifest.metrics || []).length === 1 ? '' : 's'} shown`);
       if (!all.length) {
@@ -2799,7 +2834,7 @@
         { key: 'to', label: 'To', width: 240, sort: x => x.to_datasource + xdsEnd(x, 'to').text, cell: x => xdsEndCell(x, 'to') },
         { key: 'card', label: 'Cardinality', width: 108, sort: x => x.cardinality || '', cell: x => (x.cardinality || '—').replace(/_/g, ' ') },
         { key: 'desc', label: 'Description', min: 240, sort: x => x.description || '', cell: x => clipCell(x.description, x) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: x => awaitsDecision(x) ? (CONF_ORDER[x.confidence] ?? 9) : 9, cell: confCell },
+        { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         { key: 'status', label: 'Status', width: 190, cls: 'col-status', sort: statusSort, cell: statusCell },
       ];
       const sec = el('div', { class: 'schema-section' });
@@ -3185,11 +3220,17 @@
       if (s) return s.head + ': ' + s.lines.join('; ');
       return it.description || it.calculation || '';
     }
-    function reviewCols() {
+    // Review's table fits a 1280px window (958px for the table) with nothing under the sticky Actions:
+    // "Why it's here" is what a reviewer reads, so it wraps in full rather than scrolling under them.
+    // To make the room: no Kind column (each kind's rows sit under its own header; a sorted, flat list
+    // tags each row instead), and a Status column only on the decided piles, where it says who decided
+    // and confidence is history. On the open piles every row is waiting, so status adds only its chips,
+    // shown under the name.
+    function reviewCols(decided) {
       return [
-        { key: 'kind', label: 'Kind', width: 84, sort: it => KIND_LABEL[it._kind] || '', cell: it => el('span', { class: 'kind-tag', text: KIND_LABEL[it._kind] || it._kind }) },
-        { key: 'item', label: 'Item', width: 300, sort: it => it._kind === 'relationship' ? joinLabel(it) : it.name, cell: it => {
+        { key: 'item', label: 'Item', width: decided ? 210 : 240, sort: it => it._kind === 'relationship' ? joinLabel(it) : it.name, cell: it => {
           const d = el('div');
+          if (gridSort.review) d.appendChild(el('span', { class: 'kind-tag kind-inline', text: KIND_LABEL[it._kind] || it._kind }));
           if (it._kind === 'relationship') {
             d.appendChild(el('span', { class: 'cell-code' }, highlight(joinLabel(it), searchQ)));
             if (it.cross_schema) d.appendChild(el('span', { class: 'cell-sub' }, el('span', { class: 'table-state-badge xschema-badge', text: 'cross-schema' })));
@@ -3197,11 +3238,15 @@
             d.appendChild(el('span', { class: 'cell-name' }, highlight(it.name + (it.plural ? ' / ' + it.plural : ''), searchQ)));
             if ((it.other_names || []).length) d.appendChild(el('span', { class: 'cell-sub', text: 'also: ' + it.other_names.join(', ') }));
           }
+          if (!decided) { const x = statusExtras(it); if (x) d.appendChild(x); }
           return d; } },
-        { key: 'area', label: 'Area', width: 130, sort: it => it.area || '', cell: it => it.area || '—' },
-        { key: 'why', label: "Why it's here", min: 240, sort: reviewWhy, cell: it => clipCell(reviewWhy(it), it) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: it => awaitsDecision(it) ? (CONF_ORDER[it.confidence] ?? 9) : 9, cell: confCell },
-        { key: 'status', label: 'Status', width: 170, cls: 'col-status', sort: statusSort, cell: statusCell },
+        { key: 'area', label: 'Area', width: 110, sort: it => it.area || '', cell: areaCell },
+        { key: 'why', label: "Why it's here", min: 200, sort: reviewWhy, cell: it => {
+          const t = reviewWhy(it);
+          if (!t.trim()) return el('span', { class: 'cell-empty', text: '—' });
+          const d = el('div', { class: 'cell-full' }); d.appendChild(highlight(t, searchQ)); return d; } },
+        decided ? { key: 'status', label: 'Status', width: 150, cls: 'col-status', sort: statusSort, cell: statusCell }
+                : { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         actionsCol(it => it._kind),
       ];
     }
@@ -3318,14 +3363,15 @@
       // so approving metrics can't silently approve the joins too (that was the footgun).
       if (g.hint) sec.appendChild(el('div', { class: 'field-hint', style: 'padding:0 0 8px;', text: g.hint }));
 
-      // Metrics, entities and joins share one table, told apart by its Kind column; each kind keeps
-      // its sub-header with its own "✓ Approve N / ✕ Reject N" above the table.
+      // Metrics, entities and joins share one table, one column set. Each kind's rows sit under its own
+      // sub-header, a group row in the table carrying that kind's "✓ Approve N / ✕ Reject N"; the
+      // headers stacked above the table read as if every row belonged to the last one.
       const tabled = shown.filter(kg => !kg.special);
-      tabled.forEach(kg => sec.appendChild(kindSubhead(kg.label, kg.items, g.bulk)));
       const rows = tabled.flatMap(kg => kg.items);
       // Ticks only on the piles that offer bulk decisions (not Approved / Rejected), and "select every
       // row" only while one kind is shown: approving metrics must never approve the joins too.
-      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(), items: rows, groups: null, selectable: g.bulk,
+      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(!g.bulk), items: rows, selectable: g.bulk,
+                                         groups: tabled.map(kg => ({ head: kindSubhead(kg.label, kg.items, g.bulk), items: kg.items })),
                                          selectAll: tabled.length === 1, card: it => reviewCard(it, true) });
       else gridShown = [];
       if (kindRow && rows.length && g.bulk && !READ_ONLY) kindRow.appendChild(selectBar());
@@ -3787,13 +3833,13 @@
       }
 
       // Subject areas
-      const areasShown = areas.filter(a => ppHit(q, a.name, a.description || '', (a.tables || []).join(' ')));
+      const areasShown = areas.filter(a => ppHit(q, a.name, areaLabel(a.name), a.description || '', (a.tables || []).join(' ')));
       if (areasShown.length) {
         const sec = ppSection('Subject areas', areas.length);
         const ul = el('ul', { class: 'pp-list' });
         areasShown.forEach(a => {
           const li = el('li');
-          li.appendChild(el('button', { type: 'button', class: 'pp-name', onclick: () => openArea(a.name) }, a.name));
+          li.appendChild(el('button', { type: 'button', class: 'pp-name', title: a.name, onclick: () => openArea(a.name) }, areaLabel(a.name)));
           li.appendChild(el('span', { class: 'pp-aside', text: plainCount(a.table_count, 'table', 'tables') + ' · ' + plainCount(a.metric_count, 'metric', 'metrics') }));
           if (a.description) li.appendChild(el('p', { class: 'pp-text', text: a.description }));
           ul.appendChild(li);
@@ -3967,7 +4013,7 @@
       if (!q) {
         // Counted from the lists drawn below (no search is active here), so a rejected entity or
         // join, and a join to another area, are counted the way the list shows them.
-        const head = ppHead(a.name, a.description || '', [
+        const head = ppHead(areaLabel(a.name), a.description || '', [
           ['Tables', a.table_count], ['Metrics', liveMetrics(a.name).length], ['Entities', entities.length], ['Joins', joins.length],
         ]);
         if (a.default_time_window) head.appendChild(el('p', { class: 'pp-desc', text: 'Questions here default to ' + a.default_time_window }));
@@ -4178,12 +4224,36 @@
         case 'cross_datasource': return XDS.length;
         case 'examples': return (manifest.examples || []).length + newExamples.length;
         case 'queued':   return totalQueued();
+        case 'ambiguities': return (manifest.ambiguities || []).length;
         default:         return null;
       }
     }
+    // A part of the model with nothing in it: its sidebar entry stays, drawn quiet. Review, PII and
+    // Queued count what waits on a person, so their 0 is news, never emptiness.
+    const EMPTY_WHEN_ZERO = new Set(['tables', 'metrics', 'entities', 'joins', 'examples', 'cross_datasource', 'ambiguities']);
     function navTo(tab, area) {
-      activeTab = tab; activeArea = area || null;
+      activeTab = tab; activeArea = area || null; navSection = null;
       document.getElementById('search').value = ''; searchQ = ''; selected.clear(); renderAll();
+    }
+    // The sidebar's "Ambiguous questions": the overview, scrolled to that section, and that entry the
+    // current one (not Overview), so the sidebar still marks exactly one place.
+    function openAmbiguities() {
+      navTo('datasource');
+      navSection = 'ambiguities';
+      renderTabBar();
+      const sec = typeof document.querySelector === 'function' && document.querySelector('[data-section="ambiguities"]');
+      if (sec && sec.scrollIntoView) {
+        sec.scrollIntoView({ block: 'start' });
+        const bar = document.querySelector('.toolbar');
+        if (bar) window.scrollBy(0, -bar.getBoundingClientRect().height - 8);
+      }
+    }
+    // Which sidebar entry is the open place: one id, or 'area:<name>'. Every entry compares against
+    // this one value, so two can never be current together.
+    function currentNavKey() {
+      if (activeTab === 'area') return 'area:' + activeArea;
+      if (activeTab === 'datasource' && navSection === 'ambiguities') return 'ambiguities';
+      return activeTab;
     }
     function renderTabBar() {
       const bar = document.getElementById('tab-bar');
@@ -4192,16 +4262,19 @@
       const hadFocus = !!(document.activeElement && bar.contains && bar.contains(document.activeElement));
       bar.innerHTML = '';
       const byId = {}; TABS.forEach(t => { byId[t.id] = t; });
+      byId.ambiguities = { id: 'ambiguities', label: 'Ambiguous questions', title: 'Questions with more than one meaning' };
+      const cur = currentNavKey();
       NAV_GROUPS.forEach(g => {
         if (g.areas && !(manifest.subject_areas || []).length) return;
         if (g.label) bar.appendChild(el('div', { class: 'nav-label', text: g.label }));
         if (g.areas) {
           (manifest.subject_areas || []).forEach(a => {
+            const here = cur === 'area:' + a.name;
             const b = el('button', { type: 'button', title: a.name,
-              class: 'nav-area' + (activeTab === 'area' && activeArea === a.name ? ' active' : ''),
-              'aria-current': activeTab === 'area' && activeArea === a.name ? 'page' : null,
+              class: 'nav-area' + (here ? ' active' : ''),
+              'aria-current': here ? 'page' : null,
               onclick: () => navTo('area', a.name) });
-            b.appendChild(el('span', { class: 'nav-text', text: a.name }));
+            b.appendChild(el('span', { class: 'nav-text', text: areaLabel(a.name) }));
             b.appendChild(el('span', { class: 'tab-count', text: String(a.table_count) }));
             bar.appendChild(b);
           });
@@ -4211,11 +4284,14 @@
           const t = byId[id];
           if (!t) return;
           const cnt = tabCount(t.id);
+          const here = cur === t.id;
           const b = el('button', {
             type: 'button',
-            class: (t.id === activeTab ? 'active ' : '') + (t.id === 'queued' ? 'tab-queued' + (totalQueued() ? ' has-queued' : '') : ''),
-            'aria-current': t.id === activeTab ? 'page' : null,
-            onclick: () => navTo(t.id),
+            class: (here ? 'active ' : '') + (t.id === 'queued' ? 'tab-queued' + (totalQueued() ? ' has-queued' : '') : '')
+              + (EMPTY_WHEN_ZERO.has(t.id) && cnt === 0 ? ' nav-empty' : ''),
+            'aria-current': here ? 'page' : null,
+            title: t.title || false,
+            onclick: () => t.id === 'ambiguities' ? openAmbiguities() : navTo(t.id),
           }, t.label);
           // Review's count is red while anything waits on it, a grey 0 when nothing does.
           if (cnt !== null) b.appendChild(el('span', { class: 'tab-count' + (t.id === 'review' && cnt > 0 ? ' alert' : ''), text: String(cnt) }));
@@ -4474,7 +4550,7 @@
     (function wireAreaFilter() {
       const sel = document.getElementById('area-select');
       sel.appendChild(el('option', { value: 'all' }, 'All areas'));
-      AREAS.forEach(a => sel.appendChild(el('option', { value: a }, a)));
+      AREAS.forEach(a => sel.appendChild(el('option', { value: a }, areaLabel(a))));
       sel.value = areaFilter;
       sel.addEventListener('change', () => {
         areaFilter = sel.value; selected.clear();

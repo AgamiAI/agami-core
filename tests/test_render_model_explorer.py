@@ -530,3 +530,160 @@ console.log(JSON.stringify({ tab: activeTab, filter: activeFilter, q: searchQ,
   hidden: card ? card.classList.contains('hidden') : null }));
 """
     assert _run_page(profile_dir, probe) == {"tab": "tables", "filter": "all", "q": "sales.orders", "hidden": False}
+
+
+# --- what a demo rehearsal on a 31-table model found: the sidebar, the review grouping, the labels ---
+
+
+@pytest.fixture
+def book(tmp_path):
+    """Area `order_book` (an underscore name): orders + customers, one proposed metric and one proposed
+    join waiting for review, no entities."""
+    root = tmp_path / "demo"
+    area = root / "subject_areas" / "order_book"
+    (root / "datasources" / "c").mkdir(parents=True)
+    (area / "tables").mkdir(parents=True)
+    (area / "metrics").mkdir(parents=True)
+    (root / "datasource.yaml").write_text(yaml.safe_dump({
+        "datasource": "demo", "version": 1,
+        "storage_connections": [{"name": "c", "ref": "datasources/c/storage.yaml"}],
+        "subject_areas": ["subject_areas/order_book"]}))
+    (root / "datasources" / "c" / "storage.yaml").write_text(
+        yaml.safe_dump({"name": "c", "storage_type": "PostgreSQL"}))
+    (area / "subject_area.yaml").write_text(yaml.safe_dump({
+        "name": "order_book",
+        "tables": [{"storage_connection": "c", "schema": "public", "table": "orders"},
+                   {"storage_connection": "c", "schema": "public", "table": "customers"}]}))
+    (area / "tables" / "orders.yaml").write_text(yaml.safe_dump({
+        "name": "orders", "schema": "public", "storage_connection": "c", "grain": ["id"], "description": "orders",
+        "columns": [{"name": "id", "type": "integer", "primary_key": True},
+                    {"name": "customer_id", "type": "integer"}]}))
+    (area / "tables" / "customers.yaml").write_text(yaml.safe_dump({
+        "name": "customers", "schema": "public", "storage_connection": "c", "grain": ["id"],
+        "description": "customers", "columns": [{"name": "id", "type": "integer", "primary_key": True}]}))
+    (area / "metrics" / "order_count.yaml").write_text(yaml.safe_dump({
+        "name": "order_count", "calculation": "count of orders", "bindings": {"PostgreSQL": "COUNT(*)"},
+        "source_tables": ["orders"], "primary_table": "orders", "confidence": "proposed",
+        "review_state": "unreviewed"}))
+    (area / "relationships.yaml").write_text(yaml.safe_dump({"relationships": [
+        {"from_table": "orders", "from_column": "customer_id", "to_table": "customers", "to_column": "id",
+         "relationship": "many_to_one", "confidence": "proposed", "review_state": "unreviewed"}]}))
+    return root
+
+
+SIDEBAR = r"""
+function navButtons() { return document.getElementById('tab-bar').walk([]).filter(n => n.tagName === 'BUTTON'); }
+function cls(n) { return (n.attrs.class || '').split(' '); }
+function current() {
+  return navButtons().filter(b => cls(b).includes('active') || b.attrs['aria-current'] === 'page')
+    .map(b => ({ text: b.textContent, active: cls(b).includes('active'), aria: b.attrs['aria-current'] || null }));
+}
+function entry(prefix) { return navButtons().find(b => b.textContent.startsWith(prefix)); }
+"""
+
+
+def _book_page(root: Path, probe: str, read_only: bool = False) -> object:
+    from test_model_explorer_bulk_reject import DOM, NODE
+
+    if NODE is None:
+        pytest.skip("node is not installed")
+    import subprocess
+
+    dom = DOM + ("document.body = { classList: { contains: c => c === 'agami-read-only' } };\n" if read_only else "")
+    html = render(title="t", profile="demo", manifest=build_manifest(root, "demo"))
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    proc = subprocess.run([NODE, "-"], input=dom + script + "\n" + SIDEBAR + probe,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_exactly_one_sidebar_entry_is_current_wherever_you_are(book):
+    _declare(book, AMBIGUITIES[1:])
+    out = _book_page(book, r"""
+const seen = {};
+for (const [name, go] of [['overview', () => navTo('datasource')], ['review', () => navTo('review')],
+    ['tables', () => navTo('tables')], ['area', () => navTo('area', 'order_book')],
+    ['ambiguities', () => openAmbiguities()], ['queued', () => navTo('queued')]]) { go(); renderAll(); seen[name] = current(); }
+console.log(JSON.stringify(seen));
+""")
+    for name, cur in out.items():
+        assert len(cur) == 1, (name, cur)
+        assert cur[0]["active"] and cur[0]["aria"] == "page", (name, cur)
+    assert out["overview"][0]["text"] == "Overview"
+    assert out["ambiguities"][0]["text"].startswith("Ambiguous questions")  # not Overview as well
+    assert out["area"][0]["text"].startswith("order book")
+
+
+def test_hovering_a_sidebar_entry_never_paints_the_current_entrys_fill():
+    css = TEMPLATE.read_text(encoding="utf-8")
+    hover = css.split(".sidebar .tab-bar button:hover {", 1)[1].split("}", 1)[0]
+    assert "background: transparent" in hover and "--nav-active" not in hover
+
+
+def test_review_puts_each_kind_under_its_own_header(book):
+    out = _book_page(book, r"""
+activeTab = 'review'; reviewSubTab = 'eyes'; reviewSubTabChosen = true; renderAll();
+const grid = document.getElementById('tab-content').walk([]).find(n => n.tagName === 'TABLE');
+const order = grid.walk([]).filter(n => n.tagName === 'TR' && (cls(n).includes('group-row') || cls(n).includes('row')))
+  .map(tr => cls(tr).includes('group-row') ? 'head:' + tr.textContent.split(/\d/)[0].trim() : 'row:' + tr.attrs['data-kind']);
+console.log(JSON.stringify(order));
+""")
+    assert out == ["head:Metrics", "row:metric", "head:Joins", "row:relationship"]
+
+
+def test_a_subject_area_reads_as_words_and_keeps_its_name_where_it_is_stored(book):
+    out = _book_page(book, r"""
+renderAll();
+const nav = entry('order book');
+const metricsArea = (() => { activeTab = 'metrics'; renderAll();
+  return document.getElementById('tab-content').walk([]).find(n => cls(n).includes('cell-area')); })();
+console.log(JSON.stringify({ label: areaLabel('sales_and__returns'), nav: nav.children[0].textContent,
+  title: nav.attrs.title, cell: metricsArea.textContent, cellTitle: metricsArea.attrs.title }));
+""")
+    assert out == {"label": "sales and returns", "nav": "order book", "title": "order_book",
+                   "cell": "order book", "cellTitle": "order_book"}
+    css = TEMPLATE.read_text(encoding="utf-8")
+    nav_text = css.split(".sidebar .tab-bar button .nav-text {", 1)[1].split("}", 1)[0]
+    assert "text-overflow: ellipsis" in nav_text and "white-space: nowrap" in nav_text  # truncates, titled
+
+
+def test_the_ambiguities_have_a_sidebar_entry_with_their_count(book):
+    _declare(book, AMBIGUITIES)
+    out = _book_page(book, r"""
+renderAll();
+const navLabels = navButtons().map(b => b.textContent);
+const e = entry('Ambiguous questions');
+console.log(JSON.stringify({ labels: navLabels, count: e.children[1].textContent, title: e.attrs.title, empty: cls(e).includes('nav-empty') }));
+""")
+    labels = out["labels"]
+    # under the Model group, after its other entries and before the subject areas
+    assert labels.index("Ambiguous questions2") == labels.index("Cross datasource0") + 1
+    assert out == {**out, "count": "2", "title": "Questions with more than one meaning", "empty": False}
+
+
+def test_an_empty_part_of_the_model_stays_in_the_sidebar_but_reads_quiet(book):
+    out = _book_page(book, r"""
+renderAll();
+const quiet = navButtons().filter(b => cls(b).includes('nav-empty')).map(b => b.textContent);
+activeTab = 'entities'; renderAll();
+const open = entry('Entities');
+console.log(JSON.stringify({ quiet, openIsQuietToo: cls(open).includes('nav-empty'), openActive: cls(open).includes('active') }));
+""")
+    # no entities, no examples, no cross-datasource joins, no ambiguities; Review, PII and Queued count
+    # what waits on a person, so their 0 is never drawn as emptiness
+    assert out["quiet"] == ["Entities0", "Examples0", "Cross datasource0", "Ambiguous questions0"]
+    assert out["openActive"]  # still reachable, and drawn current when open
+    css = TEMPLATE.read_text(encoding="utf-8")
+    assert ".sidebar .tab-bar button.nav-empty:not(.active) { color: var(--muted); }" in css
+
+
+def test_a_read_only_table_has_no_actions_column_to_take_room(book):
+    out = _book_page(book, r"""
+activeTab = 'metrics'; renderAll();
+const grid = document.getElementById('tab-content').walk([]).find(n => n.tagName === 'TABLE');
+const heads = grid.walk([]).filter(n => n.tagName === 'TH').map(n => n.textContent);
+const cells = grid.walk([]).filter(n => n.tagName === 'TD' && cls(n).includes('col-actions')).length;
+console.log(JSON.stringify({ heads, cells }));
+""", read_only=True)
+    assert "Actions" not in out["heads"] and out["cells"] == 0
