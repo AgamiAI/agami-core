@@ -387,6 +387,8 @@ def test_a_broken_resolver_refuses_the_call_and_still_records_it(base_url, recor
         body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
     assert ran == []
     assert body["status"] == "refused"
+    # An outage, not an access denial: recorded and told as one.
+    assert body["refusal"]["rule"] == mcp_http.RULE_ORG_RESOLUTION_FAILED
     assert "db.internal" not in json.dumps(body)
     (row,) = [r for r in recorded if r["name"] == "probe"]
     assert row["org_id"] == mcp_http.UNPLACED_ORG_ID
@@ -481,3 +483,35 @@ def test_concurrent_calls_naming_different_orgs_never_bleed(recorded):
     assert results["b"]["call_organization"]["org_id"] == "org-demo"
     # And each activity row carries its own call's org, not the other's.
     assert sorted(r["org_id"] for r in recorded) == ["org-acme", "org-demo"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [OrgRefused("org_required", "", ""), OrgRefused("", "d", "r"), OrgRefused(None, 1, "r")],
+    ids=["blank-text", "blank-rule", "not-text"],
+)
+def test_a_resolver_refusal_with_unusable_text_still_refuses_and_records(
+    base_url, recorded, refusal
+):
+    """A refusal that could not be built would escape before the activity row. Unusable resolver
+    text falls back to the generic sentences."""
+    app = _app({"probe": _probe(lambda a: json.dumps({}))}, _BrokenResolver(refusal))
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert body["refusal"]["rule"] == mcp_http.RULE_ORG_REQUIRED
+    assert [r["org_id"] for r in recorded if r["name"] == "probe"] == [mcp_http.UNPLACED_ORG_ID]
+
+
+def test_register_accepts_org_free(monkeypatch):
+    monkeypatch.setattr(tools, "TOOLS", dict(tools.TOOLS))
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    tools.register("lister", lambda a: "x", "d", schema, org_free=True)
+    tools.register("scoped", lambda a: "x", "d", dict(schema))
+    assert tools.TOOLS["lister"]["org_free"] is True
+    assert "org_free" not in tools.TOOLS["scoped"]
+    with pytest.raises(ValueError, match="org_free must be a bool"):
+        tools.register("bad", lambda a: "x", "d", dict(schema), org_free="yes")
+    out = tools.require_org_id({k: tools.TOOLS[k] for k in ("lister", "scoped")})
+    assert "org_id" not in out["lister"]["inputSchema"]["properties"]
+    assert "org_id" in out["scoped"]["inputSchema"]["properties"]

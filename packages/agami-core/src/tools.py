@@ -39,7 +39,10 @@ from contextvars import ContextVar, Token
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from ports import Org
 
 # ---------------------------------------------------------------------------
 # Paths & config resolution (mirrors execute_sql.py / file-layout.md exactly)
@@ -950,10 +953,10 @@ current_org_id = _current_org_id
 # the one handler runs in — never on the request — so two calls in flight on one connection each see
 # their own. None outside such a call: on a single-tenant deployment, on an `org_free` tool, and on
 # every path that is not an MCP tool call.
-_call_org_ctx: ContextVar[Any] = ContextVar("agami_call_org", default=None)
+_call_org_ctx: ContextVar[Org | None] = ContextVar("agami_call_org", default=None)
 
 
-def current_call_org() -> Any:
+def current_call_org() -> Org | None:
     """The `ports.Org` this tool call named and was placed in, or None when the call named none.
 
     Distinct from `current_org_id`, which always answers: that one falls back to the request's org and
@@ -6138,6 +6141,7 @@ def register(
     description: str,
     inputSchema: dict[str, Any],
     read_only: bool = False,
+    org_free: bool = False,
 ) -> None:
     """Add a tool to the shared TOOLS registry — the supported consumer extension point.
 
@@ -6145,14 +6149,21 @@ def register(
     Note create_app merges a consumer's extra tools over a *copy* of TOOLS; register() mutates the
     module global directly (the stdio path uses it), so its dup-guard is the safety net either way.
     `read_only` is the tool's own claim that it never mutates data (see `tool_annotations`); the
-    default keeps a client's confirmation prompt for it."""
+    default keeps a client's confirmation prompt for it. `org_free` marks a tool that concerns no
+    organization, so a multi-tenant server neither adds `org_id` to it nor places its calls (see
+    `require_org_id`)."""
     if name in TOOLS:
         raise ValueError(f"tool {name!r} is already registered")
     if not isinstance(read_only, bool):
         raise ValueError(f"tool {name!r} read_only must be a bool")
+    if not isinstance(org_free, bool):
+        raise ValueError(f"tool {name!r} org_free must be a bool")
     TOOLS[name] = {
         "handler": handler,
         "description": description,
         "inputSchema": inputSchema,
         "read_only": read_only,
     }
+    if org_free:
+        # Only when set, so a registered tool's entry is unchanged for every caller that never asks.
+        TOOLS[name]["org_free"] = True

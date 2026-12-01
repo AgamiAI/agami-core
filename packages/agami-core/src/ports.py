@@ -132,7 +132,12 @@ class CallOrgResolver(OrgResolver, Protocol):
     ``requested_org_id`` is the stripped ``org_id`` the call sent, or None when it sent none. Return
     the ``Org`` the call runs as; raise ``OrgRefused`` (or any ``PermissionError``) to refuse it.
     Never fall back to some other org when the requested one is unreachable. Called on the event loop,
-    so it must not block.
+    so it must not block: answer from data already in memory.
+
+    ``resolve_org`` still runs once per request, before any tool, and a ``PermissionError`` there is a
+    403 for the whole request. So it must return SOME ``Org`` for every principal a call could place —
+    a home org, or a placeholder that matches no data — and refuse only a principal in no tenant at all.
+    Its answer filters the tool list and is never the org an org-scoped call runs as.
     """
 
     def resolve_call_org(self, principal: object | None, requested_org_id: str | None) -> Org: ...

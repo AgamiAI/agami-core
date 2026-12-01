@@ -101,9 +101,12 @@ ORGANIZATION_FIELD = "call_organization"
 # other caller typed. Matches no organization, so no tenant's activity view lists it.
 UNPLACED_ORG_ID = "__unplaced__"
 
-# The two rules a per-call org refusal is recorded under when the resolver gives none of its own.
+# The rules a per-call org refusal is recorded under when the resolver gives none of its own.
 RULE_ORG_REQUIRED = "org_required"
 RULE_ORG_UNREACHABLE = "org_unreachable"
+# The resolver itself failed — raised something other than a refusal, or returned no Org. Kept apart
+# from `org_unreachable` so an outage is not recorded, or told to the model, as an access denial.
+RULE_ORG_RESOLUTION_FAILED = "org_resolution_failed"
 
 # "Do not touch the organization field" — the single-tenant case, where results stay byte-identical.
 _UNSTAMPED: Any = object()
@@ -480,15 +483,34 @@ def _audit_org(call_org: Any) -> dict[str, str]:
     return {"org_id": call_org.id if call_org is not None else UNPLACED_ORG_ID}
 
 
-def _org_refusal(exc: PermissionError, requested: str | None) -> str:
+def _usable_text(*values: object) -> bool:
+    return all(isinstance(v, str) and v.strip() for v in values)
+
+
+def _org_refusal(exc: PermissionError | None, requested: str | None) -> str:
     """The result for a tool call whose organization the resolver would not place, in the Envelope's
     refusal shape so the activity log reads it as a refusal and the model as a repair.
 
-    The resolver's own sentences when it gave them (`ports.OrgRefused`); otherwise a generic pair that
-    names nothing beyond the id the caller itself sent."""
+    The resolver's own sentences when it gave them (`ports.OrgRefused`) and they are usable text;
+    otherwise a generic pair that names nothing beyond the id the caller itself sent. `exc=None` means
+    the resolver failed rather than refused. Never raises: a refusal that could not be built would
+    escape before the activity row is written."""
     from guardrail import Refusal
 
-    if isinstance(exc, OrgRefused):
+    if exc is None:
+        body = {
+            "status": "refused",
+            "refusal": asdict(
+                Refusal(
+                    reason="undetermined",
+                    rule=RULE_ORG_RESOLUTION_FAILED,
+                    detail="the server could not work out which organization this call is for",
+                    remediation="Try the call again in a moment; if it keeps failing, tell the user.",
+                )
+            ),
+        }
+        return json.dumps(body, separators=REPLY_SEPARATORS)
+    if isinstance(exc, OrgRefused) and _usable_text(exc.rule, exc.detail, exc.remediation):
         rule, detail, remediation = exc.rule, exc.detail, exc.remediation
     elif requested is None:
         rule = RULE_ORG_REQUIRED
@@ -635,12 +657,12 @@ def build_server(
             # A resolver that breaks — its store down, a bug — refuses the call rather than escaping
             # before the activity row is written, and its own error text never reaches the caller.
             _log.exception("org resolver failed to place a tool call; refusing it")
-            return rest, None, _org_refusal(PermissionError("resolver failed"), requested)
+            return rest, None, _org_refusal(None, requested)
         # The resolver's contract is an Org; anything else — None, an empty id — would leave the handler
         # running as the request's org or the deployment's, which is the fallback this exists to stop.
         if not isinstance(org, Org) or not isinstance(org.id, str) or not org.id.strip():
             _log.error("org resolver returned %r, not an Org with an id; refusing the call", org)
-            return rest, None, _org_refusal(PermissionError("no org returned"), requested)
+            return rest, None, _org_refusal(None, requested)
         return rest, org, None
 
     @server.call_tool()
