@@ -515,3 +515,111 @@ def test_register_accepts_org_free(monkeypatch):
     out = tools.require_org_id({k: tools.TOOLS[k] for k in ("lister", "scoped")})
     assert "org_id" not in out["lister"]["inputSchema"]["properties"]
     assert "org_id" in out["scoped"]["inputSchema"]["properties"]
+
+
+# --- review fixes (#740) -------------------------------------------------------------------------------
+
+
+def test_a_call_resolved_to_the_reserved_unplaced_id_is_refused(base_url, recorded):
+    """`UNPLACED_ORG_ID` holds every refused call; a call run as it would be filed among them."""
+    ran = []
+    app = _app(
+        {"probe": _probe(lambda a: ran.append(1) or "{}")},
+        _BrokenResolver(Org(id=mcp_http.UNPLACED_ORG_ID)),
+    )
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert ran == []
+    assert body["refusal"]["rule"] == mcp_http.RULE_ORG_RESOLUTION_FAILED
+
+
+def test_a_request_resolved_to_the_reserved_unplaced_id_is_forbidden(base_url):
+    class _Reserved(_Resolver):
+        def resolve_org(self, ctx=None) -> Org:
+            return Org(id=mcp_http.UNPLACED_ORG_ID)
+
+    with TestClient(_app({"probe": _probe(lambda a: "{}")}, _Reserved())) as c:
+        r = c.post(
+            "/mcp",
+            headers=_headers("solo@example.com"),
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert r.status_code == 403
+
+
+def test_the_unplaced_bucket_is_never_listed_as_a_tenants_activity():
+    import model_store
+
+    class _NoQuery:
+        def query(self, *a, **k):
+            raise AssertionError("the reserved bucket must not be read as a tenant")
+
+    assert model_store.list_sessions(_NoQuery(), org_id=mcp_http.UNPLACED_ORG_ID) == []
+
+
+def test_a_per_call_resolver_with_the_subprocess_executor_is_refused_at_construction(base_url):
+    """The fork path does not carry the call's org, so SQL would run on the deployment's model."""
+    adapters = replace(
+        mcp_http.default_adapters(), auth_provider=_Auth(), org_resolver=_Resolver(), executor=None
+    )
+    with pytest.raises(ValueError, match="in-process executor"):
+        mcp_http.create_app(adapters=adapters)
+
+
+def test_a_tool_visible_only_outside_the_request_org_is_listed_then_callable(base_url):
+    """A caller-wide listing predicate (the contract `build_server` states) lets discovery find a
+    tool hidden in the request's org but usable in another the caller reaches; the call is still
+    asked as its own org."""
+    reach = {"both@example.com": ["org-acme", "org-demo"]}
+
+    def offered(name, org_id):
+        return name != "probe" or org_id == "org-demo"
+
+    def visible(name):
+        call_org = tools.current_call_org()
+        if call_org is not None:
+            return offered(name, call_org.id)
+        subject = mcp_http._actor_ctx.get()
+        return any(offered(name, org) for org in reach.get(subject, []))
+
+    probe = _probe(lambda a: json.dumps({"ran_as": tools.current_org_id()}))
+    with TestClient(_app({"probe": probe}, visibility=visible)) as c:
+        _handshake(c, "both@example.com")
+        listed = _rpc(c, "both@example.com", "tools/list", {}, 2)["result"]["tools"]
+        ok = _call(c, "both@example.com", "probe", {"org_id": "org-demo"}, rid=3)
+        hidden = _rpc(
+            c,
+            "both@example.com",
+            "tools/call",
+            {"name": "probe", "arguments": {"org_id": "org-acme"}},
+            4,
+        )
+    assert "probe" in [t["name"] for t in listed]
+    assert json.loads(_text(ok))["ran_as"] == "org-demo"
+    assert "Unknown tool" in json.dumps(hidden)
+
+
+def test_a_resolver_refusal_on_the_audit_rule_is_still_recorded(base_url, tmp_path, monkeypatch):
+    """Through the real recorder and store: `audit_unavailable` is the one rule it skips, so a resolver
+    using it would drop the refusal. It is recorded as a resolution failure instead."""
+    from guardrail import RULE_AUDIT_UNAVAILABLE
+    from store import Store
+
+    url = "sqlite://" + str(tmp_path / "calls.db")
+    monkeypatch.setenv("AGAMI_DB_URL", url)
+    s = Store.connect(url)
+    s.run_migrations()
+    s.close()
+    refusal = OrgRefused(RULE_AUDIT_UNAVAILABLE, "the audit log is down", "try later")
+    app = _app({"probe": _probe(lambda a: "{}")}, _BrokenResolver(refusal))
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert body["refusal"]["rule"] == mcp_http.RULE_ORG_RESOLUTION_FAILED
+    s = Store.connect(url)
+    rows = s.query("SELECT tool_name, org_id, error_kind FROM tool_calls")
+    s.close()
+    (row,) = [r for r in rows if r["tool_name"] == "probe"]
+    assert row["error_kind"] == mcp_http.RULE_ORG_RESOLUTION_FAILED
+    assert row["org_id"] == mcp_http.UNPLACED_ORG_ID

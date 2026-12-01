@@ -96,6 +96,13 @@ class OrgResolver(Protocol):
     def resolve_org(self, ctx: object | None = None) -> Org: ...
 
 
+# The activity-log org for a tool call refused placement: it ran as no org, so it is filed under none.
+# RESERVED: no tenant may carry this id, or that tenant's activity view would list other callers'
+# refused calls. A consumer that registers organizations must refuse it; core refuses to resolve a
+# request or a call to it, and never lists it as a tenant's activity.
+UNPLACED_ORG_ID = "__unplaced__"
+
+
 class OrgRefused(PermissionError):
     """A resolver's refusal to place ONE tool call, carrying what the caller is told.
 

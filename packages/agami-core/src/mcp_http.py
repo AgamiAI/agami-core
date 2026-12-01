@@ -39,7 +39,15 @@ from oss_adapters import (
     PresenceAuthProvider,
     SingleTenantOrgResolver,
 )
-from ports import Adapters, AuthProvider, CallOrgResolver, Org, OrgRefused, OrgResolver
+from ports import (
+    UNPLACED_ORG_ID,
+    Adapters,
+    AuthProvider,
+    CallOrgResolver,
+    Org,
+    OrgRefused,
+    OrgResolver,
+)
 from security_headers import SecurityHeaders
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -96,10 +104,9 @@ _principal_ctx: ContextVar[object | None] = ContextVar("agami_tool_principal", d
 # Not `organization`: `get_datasource_schema` already returns that key, holding the org's description.
 ORGANIZATION_FIELD = "call_organization"
 
-# The activity-log org for a call that was refused placement. It ran as no org, so it is filed under
-# none: under the request's org it would land in a log that org's admins read, carrying an id some
-# other caller typed. Matches no organization, so no tenant's activity view lists it.
-UNPLACED_ORG_ID = "__unplaced__"
+# `UNPLACED_ORG_ID` (from `ports`, re-exported here) is the activity-log org for a call refused
+# placement. Not the request's org: that would land the row in a log that org's admins read, carrying
+# an id some other caller typed. Reserved, so no tenant's activity view lists it.
 
 # The rules a per-call org refusal is recorded under when the resolver gives none of its own.
 RULE_ORG_REQUIRED = "org_required"
@@ -333,6 +340,11 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # the contract and reserves the seam — it does not add org-scoped behavior.
         try:
             request.state.org = self._resolver.resolve_org(request)
+            if getattr(request.state.org, "id", None) == UNPLACED_ORG_ID:
+                # The reserved activity bucket is never a tenant: serving a request as it would put
+                # other callers' refused calls in front of whoever holds it.
+                _log.error("org resolver returned the reserved %r; refusing", UNPLACED_ORG_ID)
+                raise PermissionError(UNPLACED_ORG_ID)
         except PermissionError:
             # A resolver may refuse a principal it cannot place. The refusal has to land as a clean 403,
             # not the 500 an uncaught raise would give (which leaks a traceback under debug). Authentication
@@ -495,7 +507,7 @@ def _org_refusal(exc: PermissionError | None, requested: str | None) -> str:
     otherwise a generic pair that names nothing beyond the id the caller itself sent. `exc=None` means
     the resolver failed rather than refused. Never raises: a refusal that could not be built would
     escape before the activity row is written."""
-    from guardrail import Refusal
+    from guardrail import RULE_AUDIT_UNAVAILABLE, Refusal
 
     if exc is None:
         body = {
@@ -510,6 +522,11 @@ def _org_refusal(exc: PermissionError | None, requested: str | None) -> str:
             ),
         }
         return json.dumps(body, separators=REPLY_SEPARATORS)
+    if isinstance(exc, OrgRefused) and exc.rule == RULE_AUDIT_UNAVAILABLE:
+        # Core's own rule, and the recorder skips a row carrying it (the audit sink is down, so there
+        # is nowhere to write). From a resolver it would silently drop a placement refusal, so it is
+        # recorded as what it is: the resolver could not place the call.
+        return _org_refusal(None, requested)
     if isinstance(exc, OrgRefused) and _usable_text(exc.rule, exc.detail, exc.remediation):
         rule, detail, remediation = exc.rule, exc.detail, exc.remediation
     elif requested is None:
@@ -564,6 +581,13 @@ def build_server(
     tool not marked `org_free` declares an optional `org_id`, and each call is placed in the org it
     names (see `_call_tool`). Any other resolver, or None, changes nothing — not a schema, not a result.
     Core reshaping its own surface here, like `require_thread_id`, not the subtractive hook above.
+
+    Under such a resolver `visibility` is asked in two places with two meanings. On a call it is asked
+    as that call's org (`tools.current_call_org()` is set). On `tools/list` no call org is set, and one
+    listing serves every conversation on the connector, each of which may name a different org — so
+    the predicate should answer for ANY org the caller can place a call in, or a tool callable in one
+    of them goes undiscovered. Core cannot enumerate a caller's orgs; the predicate can. Listing never
+    grants anything: every call is asked again as its own org.
     """
     import mcp.types as mt
     from mcp.server.lowlevel import Server
@@ -660,7 +684,13 @@ def build_server(
             return rest, None, _org_refusal(None, requested)
         # The resolver's contract is an Org; anything else — None, an empty id — would leave the handler
         # running as the request's org or the deployment's, which is the fallback this exists to stop.
-        if not isinstance(org, Org) or not isinstance(org.id, str) or not org.id.strip():
+        # `UNPLACED_ORG_ID` too: a call run as the reserved bucket would be filed beside every refused one.
+        if (
+            not isinstance(org, Org)
+            or not isinstance(org.id, str)
+            or not org.id.strip()
+            or org.id == UNPLACED_ORG_ID
+        ):
             _log.error("org resolver returned %r, not an Org with an id; refusing the call", org)
             return rest, None, _org_refusal(None, requested)
         return rest, org, None
@@ -827,6 +857,14 @@ def create_app(
     bootstrap_paths()
     adapters = adapters or default_adapters()
     auth_provider = adapters.auth_provider
+    if isinstance(adapters.org_resolver, CallOrgResolver) and adapters.executor is None:
+        # The subprocess path re-resolves the model and credentials from the environment, and the
+        # call's org does not cross the process boundary — so a call placed in one org would run on
+        # the deployment's model and credentials while its result and activity row named that org.
+        raise ValueError(
+            "a per-call org resolver (CallOrgResolver) needs an in-process executor: "
+            "adapters.executor=None runs SQL in a subprocess that does not carry the call's org"
+        )
     # AH-012: register the composition-root executor (None = the default subprocess path). Behind the
     # shared guard in `tool_execute_sql`; a hosted consumer injects a pooled/RBAC/tunnel executor here.
     set_injected_executor(adapters.executor)

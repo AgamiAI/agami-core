@@ -34,6 +34,8 @@ below corresponds to one such version.
   conversations about different organizations at once, so the organization has to come with each
   call and not from anything the server remembers between calls. The single-tenant server, the
   default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
