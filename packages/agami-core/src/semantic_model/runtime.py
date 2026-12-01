@@ -9364,16 +9364,98 @@ def _binding_shapes(candidates: list[MetricCandidate]) -> set:
     return {_shape(c.reduced) for c in candidates if c.reduced is not None}
 
 
-def _lookup(reduced: "exp.Expression", index: dict) -> list:
-    """The candidates declaring `reduced`, looking through one ROUND wrapper.
+# The casts that may be read as presentation of the number inside them, and only these. A decimal
+# keeps the value only when its scale keeps the fraction: a bare NUMERIC is NUMERIC(18, 0) on
+# Redshift and NUMBER(38, 0) on Snowflake, which turns a 0.37 rate into 0 — so a decimal must state a
+# scale of at least 1, except bare on Postgres (`::numeric`, unconstrained there and the usual way to
+# make ROUND take a rate) and BigQuery's BIGNUMERIC (scale 38). Double precision always; FLOAT only
+# where it is double (Snowflake always, T-SQL without a stated precision) — elsewhere it is single
+# precision, about seven digits, and moves a large total. Not an integer type, MONEY (rounds to the
+# currency's places), text, or an unsigned type (a negative value errors).
+_DECIMAL_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in (
+        "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256", "BIGDECIMAL")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_DOUBLE_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in ("DOUBLE", "DECFLOAT")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_FLOAT_IS_DOUBLE = frozenset({"snowflake", "tsql"})
+_BARE_DECIMAL_UNCONSTRAINED = frozenset({"postgres"})
+
+
+def _is_int_constant(node: Any) -> bool:
+    """An integer literal, possibly negative: `ROUND(x, 2)` and `ROUND(x, -3)`."""
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return isinstance(node, exp.Literal) and not node.is_string and node.this.isdigit()
+
+
+def _keeps_value(to: "exp.DataType", dialect: "str | None") -> bool:
+    """Whether a cast to `to` keeps a number's value, up to rounding past its sixth significant digit."""
+    params = to.expressions
+    if to.this in _DOUBLE_CAST_TYPES:
+        return True
+    if to.this == exp.DataType.Type.FLOAT:
+        return dialect == "snowflake" or (dialect == "tsql" and not params)
+    if to.this not in _DECIMAL_CAST_TYPES:
+        return False
+    if not params:
+        return dialect in _BARE_DECIMAL_UNCONSTRAINED or to.this == exp.DataType.Type.BIGDECIMAL
+    scale = params[1].this if len(params) > 1 else None
+    return isinstance(scale, exp.Literal) and scale.this.isdigit() and int(scale.this) >= 1
+
+
+def _presentation_operand(node: "exp.Expression",
+                          dialect: "str | None") -> "exp.Expression | None":
+    """The number `node` presents, when `node` only rounds it, casts it to a type that keeps its
+    value (`_keeps_value`), or parenthesises it — None for anything else.
+
+    Fail-closed by allowlist: ROUND with at most a constant number of places and no mode (T-SQL's
+    third argument truncates, Snowflake's picks a rounding rule), and a plain CAST with no format or
+    safe flag. TRY_CAST is not one: it answers NULL where the cast fails. Arithmetic, another
+    function, or a ROUND whose places come from a column is a different number, and stays unmatched.
+    """
+    if isinstance(node, exp.Paren):
+        return node.this
+    if isinstance(node, exp.Round):
+        extra = {k for k, v in node.args.items() if v} - {"this", "decimals", "casts_non_integer_decimals"}
+        places = node.args.get("decimals")
+        return node.this if not extra and (places is None or _is_int_constant(places)) else None
+    if type(node) is exp.Cast:
+        extra = {k for k, v in node.args.items() if v} - {"this", "to"}
+        to = node.args.get("to")
+        return node.this if not extra and isinstance(to, exp.DataType) \
+            and _keeps_value(to, dialect) else None
+    return None
+
+
+def _lookup(reduced: "exp.Expression", index: dict, dialect: "str | None",
+            peel: bool = True) -> list:
+    """The candidates declaring `reduced`, looking through rounding and numeric casts, as
+    (candidate, depth) pairs: depth 0 written as is, 1 under one wrapper, and so on.
 
     Rounding is presentation: `ROUND(<metric>, 1)` is still the metric, and a live run showed a
-    rounded rate reported as "not the agreed definition" beside the signed-off one it was.
+    rounded rate reported as "not the agreed definition" beside the signed-off one it was. So is a
+    cast to a decimal: Postgres has no ROUND(double precision, int), so a rate is written
+    `ROUND(<metric>::numeric, 3)`, and a receipt that lost the sign-off there lost it on the most
+    ordinary way of showing a rate. Every level is returned, outermost first: the caller keeps the
+    shallowest level that has an ELIGIBLE candidate, so a binding that fails its conditions or
+    tables never hides one inside it (`_presentation_operand` says which wrappers qualify).
+
+    `peel=False` looks through parentheses only. A number rounded or cast per group and then
+    aggregated is not the metric aggregated: rounding each team's total moves the sum of them.
     """
-    cands = index.get(reduced)
-    if not cands and isinstance(reduced, exp.Round):
-        cands = index.get(reduced.this)
-    return cands or []
+    out: list = []
+    node: "exp.Expression | None" = reduced
+    depth = 0
+    while node is not None:
+        out.extend((cand, depth) for cand in index.get(node) or ())
+        if peel:
+            node = _presentation_operand(node, dialect)
+            depth += 1
+        else:
+            node = node.this if isinstance(node, exp.Paren) else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -10288,7 +10370,10 @@ def _computing(sel: "exp.Select", expr: "exp.Expression", stepped: list, layers:
     column behind it, so the expression compared is the one actually computed; recognise the
     second-order shape; stop where neither holds."""
     if stepped:
-        agg = expr.this if isinstance(expr, exp.Round) else expr
+        # Presentation around the outer aggregate, by the rule `_lookup` uses for a plain metric.
+        agg = expr
+        while not isinstance(agg, exp.AggFunc) and agg is not None:
+            agg = _presentation_operand(agg, tr.dialect)
         col = agg.this if isinstance(agg, exp.AggFunc) else None
         while isinstance(col, (exp.Cast, exp.TryCast)):    # `AVG(g.n::numeric)`
             col = col.this
@@ -11213,8 +11298,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                          trace: "_Trace | None" = None,
                          join_status: "dict | None" = None,
                          second_order: tuple = (),
+                         peel: bool = True,
                          ) -> _ColumnMatch:
-    """One output column against every declared metric.
+    """One output column against every declared metric. `peel=False` for a per-group number an
+    outer aggregate is built from: presentation is looked through only at the final aggregate.
 
     The number is first followed to the SELECT that computes it (`_flow`), through every step on
     the way; what cannot be followed is `undetermined` with its reason. Then the branch ORDER is the
@@ -11262,7 +11349,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             inner = _match_output_column(
                 OutputColumn(oc.key, part.copy(), oc.scope, flow.sel), unread, by_binding,
                 visible, dialect, memo, by_binding_grouped, binding_shapes, trace=tr,
-                join_status=join_status, second_order=second_order)
+                join_status=join_status, second_order=second_order, peel=peel)
             if inner.status != MATCHED:
                 return inner._replace(aggregating=True)
             names.append(inner.match.metric.name)
@@ -11288,9 +11375,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
     for grouped, form, index in forms:
         key, own = _peeled(form.copy())
         own_found[grouped] = own
-        for cand in _lookup(key, index):
+        for cand, depth in _lookup(key, index, dialect, peel):
             if all(cand is not f[0] for f in found):
-                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped))
+                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped,
+                              depth))
     arm = tr.arm(sel)
     # What the number READS is its value with its own FILTER or CASE condition taken off: in
     # `SUM(a.x) FILTER (WHERE b.s = 'p')` the sum reads `a`, and `b` only decides which rows.
@@ -11332,7 +11420,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             # The value IS written as a binding, and only how its rows were joined kept it from
             # being compared. Which one, so a reader can say the figure could not be confirmed as
             # that measure rather than leave it nameless; never a match.
-            near = {(c.area, c.metric.name): c for c, _conds, _g in found
+            near = {(c.area, c.metric.name): c for c, _conds, _g, _d in found
                     if {_tkey(_bare(t)) for t in (c.metric.source_tables or [])} <= read_tables}
             single = next(iter(near.values())) if len(near) == 1 else None
             # Unless that one metric declares this very outer join (#42): then its null-extended
@@ -11348,7 +11436,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True)
         fitting: list = []
         unfit: list = []
-        for cand, conds, grouped in found:
+        for cand, conds, grouped, depth in found:
             sources = {_tkey(_bare(s)) for s in (cand.metric.source_tables or [])}
             if sources - read_tables:
                 # The metric is defined over a table this number never read: not its match,
@@ -11362,7 +11450,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if absent:
                 unfit.append((cand, absent, rows))
             else:
-                fitting.append((cand, frozenset(conds), rows, sources))
+                fitting.append((cand, frozenset(conds), rows, sources, depth))
+        # The outermost wrapper level with an eligible binding: `ROUND(<x>)` declared as its own
+        # metric is that metric, and only when it does not fit is `<x>` inside it considered.
+        fitting = [f for f in fitting if f[4] == min((g[4] for g in fitting), default=0)]
         if fitting:
             def _beats(g: tuple, f: tuple) -> bool:
                 # More conditions, or (with as many) a declared table set strictly containing a
@@ -11377,7 +11468,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if chosen is None:
                 return _ColumnMatch(UNDETERMINED, None, reason=_WHY_SEVERAL,
                                     aggregating=aggregating)
-            cand, conds, rows, sources = chosen
+            cand, conds, rows, sources, _depth = chosen
             extras: list = []
             linked: dict = {}
             seen: set = set()
@@ -11761,10 +11852,12 @@ def _match_built_on(oc: OutputColumn, flow: _Flow, unread: bool, by_binding: dic
     inner_expr = proj.this if isinstance(proj, exp.Alias) else proj
     if inner_expr is None:
         return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNATTRIBUTED, aggregating=True)
+    # Not looked through rounding or a cast: `CAST(SUM(amount) AS DECIMAL(12, 1))` per team, then
+    # summed, is not the total, since each team's share rounds on its own.
     inner = _match_output_column(
         OutputColumn(oc.key, inner_expr, oc.scope, step.body), unread, by_binding, visible,
         dialect, memo, by_binding_grouped, binding_shapes, trace=tr, join_status=join_status,
-        second_order=second_order)
+        second_order=second_order, peel=False)
     if inner.status != MATCHED:
         status = UNDETERMINED if inner.status == UNDETERMINED else UNMATCHED
         return _ColumnMatch(status, None, reason=inner.reason, aggregating=True)

@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.31] — 2026-12-01
+
 ### Changed
 
 - **The model explorer takes the admin console's look and its section names.** The page wears the
@@ -40,11 +42,35 @@ below corresponds to one such version.
 
 ### Added
 
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`call_organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
 
 ### Fixed
+
+- **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
+  differently, so the answer lost the fact that a person signed the metric off. Rounding to a
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
 
 - **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
   like personal data", adding columns flagged as personal data to ones only suspected from their

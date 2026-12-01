@@ -859,6 +859,11 @@ def list_sessions(
     every call appears, query or not (the non-query tools — list_datasources, get_datasource_schema, …
     — fold into the conversation alongside the execute_sql calls). Grouping + aggregation are done in
     Python (portable, no dialect-specific GROUP BY)."""
+    from ports import UNPLACED_ORG_ID
+
+    if org_id == UNPLACED_ORG_ID:
+        # Calls refused placement, from any caller: never one tenant's activity, whatever asks for it.
+        return []
     rows = store.query(
         f"SELECT {_TOOL_CALL_COLS} FROM tool_calls WHERE org_id = ? ORDER BY ts DESC LIMIT ?",
         (org_id, limit),
