@@ -12,8 +12,6 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
-## [0.9.31] — 2026-12-01
-
 ### Changed
 
 - **The model explorer takes the admin console's look and its section names.** The page wears the
@@ -30,6 +28,10 @@ below corresponds to one such version.
   shows when it applies, its options with the default marked, what agami does ("Asks the person
   first" or "Answers with the default and offers the others") and the metrics, tables or columns
   it concerns. The list is read-only. When none are declared, one quiet line says so.
+
+## [0.9.31] — 2026-12-01
+
+### Changed
 
 - **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
   Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
