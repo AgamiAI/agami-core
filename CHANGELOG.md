@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.31] — 2026-12-01
+
 ### Changed
 
 - **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
