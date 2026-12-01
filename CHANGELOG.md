@@ -12,6 +12,23 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **The activity log records which app made each call** (#737). The hosted server now keeps the
+  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into each access
+  token it issues, reading it from the registration every time a token is issued or refreshed, and
+  stamps it on every tool call's audit row in a new `client_app` column. Consumers read it as
+  `Principal.client`. The name is the app's own label, cleaned and capped at 100 characters, and
+  nothing grants access by it. A connection registered before this change keeps working but shows no
+  app name until the app registers again; no tool input changes, so no one has to reconnect.
+  Migration `029_oauth_client_name.sql` adds the two columns.
+  Token checks now run off the event loop: the server calls `AuthProvider.validate_token` on a
+  worker thread, from a small pool tool calls do not share, so a provider that reads a database on
+  every call delays only its own request instead of stalling the server, and slow queries cannot
+  stop a request from signing in. The port now says an implementation may block and must be
+  thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
+  resolver may own a connection only its opening thread can use, so it must answer from memory.
+
 ## [0.9.31] — 2026-12-01
 
 ### Changed

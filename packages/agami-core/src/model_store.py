@@ -714,9 +714,9 @@ class DbActivitySink:
             "execution_ms, success, error_kind, source, user_question, agent_query, thread_id, "
             "correlation_id, refusal_detail, refusal_remediation, audit_id, basis, "
             "conversation_id, client_model, datasource_source, example_id, example_use, "
-            "arguments, missed, miss_count, result_chars, result_tokens_est) "
+            "arguments, missed, miss_count, result_chars, result_tokens_est, client_app) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?)",
+            "?, ?, ?, ?, ?, ?)",
             (
                 uuid4().hex,
                 record.ts,
@@ -771,6 +771,8 @@ class DbActivitySink:
                 getattr(record, "miss_count", None),
                 getattr(record, "result_chars", None),
                 getattr(record, "result_tokens_est", None),
+                # The app that made the call (029, #737), `getattr`-guarded like the columns above.
+                getattr(record, "client_app", None),
             ),
         )
         self._store.commit()
@@ -792,7 +794,9 @@ _TOOL_CALL_COLS = (
     # and not the other is recorded faithfully and reaches no reader at all.
     "client_model, datasource_source, "
     # The example the client says it consulted (026, #376), so the activity view can show it.
-    "example_id, example_use"
+    "example_id, example_use, "
+    # The app that made the call (029, #737). NULL is "not recorded", never a guess.
+    "client_app"
 )
 
 

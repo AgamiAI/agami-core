@@ -32,7 +32,7 @@ from typing import Any
 import admin
 import onboarding
 import user_store
-from async_offload import run_blocking
+from async_offload import run_blocking, run_sign_in_check
 from execute_sql import BUILTIN_EXECUTOR
 from oss_adapters import (
     FileActivitySink,
@@ -47,6 +47,7 @@ from ports import (
     Org,
     OrgRefused,
     OrgResolver,
+    clean_client_name,
 )
 from security_headers import SecurityHeaders
 from starlette.applications import Starlette
@@ -119,6 +120,11 @@ RULE_ORG_RESOLUTION_FAILED = "org_resolution_failed"
 _UNSTAMPED: Any = object()
 
 
+# The calling app's display name (`Principal.client`, #737), set alongside the two above so the audit
+# write can stamp it on the tool-call row. None whenever the caller's auth knows no client.
+_client_ctx: ContextVar[str | None] = ContextVar("agami_tool_client", default=None)
+
+
 def current_session_id() -> str | None:
     """The session id for the request being served, or None.
 
@@ -148,6 +154,16 @@ def _principal_from_scope(scope: dict, auth: AuthProvider) -> object | None:
     return None
 
 
+async def _principal_for_request(scope: dict, auth: AuthProvider) -> object | None:
+    """`_principal_from_scope` for the request path: the principal the middleware already attached, or
+    the fallback re-validation run on a worker thread, since a provider may block (see `AuthProvider`).
+    The common case, a principal on the scope state, costs no thread hop."""
+    principal = (scope.get("state") or {}).get("principal")
+    if principal is not None:
+        return principal
+    return await run_sign_in_check(_principal_from_scope, scope, auth)
+
+
 def _actor_from_scope(scope: dict, auth: AuthProvider) -> str | None:
     """The authenticated user's subject for this /mcp request, or None. Thin wrapper over
     `_principal_from_scope` — `handle_mcp` resolves the principal once and reads both values off it, so this
@@ -164,6 +180,12 @@ def _normalized_session(principal: object | None) -> str | None:
     Same rule as `JwtAuthProvider.validate_token`'s read — non-string or blank is "no session"."""
     sid = getattr(principal, "session_id", None)
     return sid if isinstance(sid, str) and sid.strip() else None
+
+
+def _normalized_client(principal: object | None) -> str | None:
+    """A principal's client name, or None — cleaned here because a third-party provider's principal
+    may carry no `client`, a non-string one, or one it never cleaned (#737)."""
+    return clean_client_name(getattr(principal, "client", None))
 
 
 def _session_from_scope(scope: dict, auth: AuthProvider) -> str | None:
@@ -329,7 +351,10 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # bearer-presence locally.
         if not authz.lower().startswith("bearer "):
             return _unauthenticated(public_base_url(), request)
-        principal = self._auth.validate_token(authz[7:].strip())
+        # Off the event loop: the port allows a provider that blocks (a database lookup per call), and
+        # run on the loop it would stall every other request while it waits. Its exceptions re-raise
+        # here unchanged; a contextvar it sets stays in the worker, so it must return what it found.
+        principal = await run_sign_in_check(self._auth.validate_token, authz[7:].strip())
         if principal is None:
             return _unauthenticated(public_base_url(), request)
         # Carry the validated principal on the ASGI scope state so the /mcp endpoint can stamp the
@@ -339,6 +364,10 @@ class _AuthMiddleware(BaseHTTPMiddleware):
         # of context; nothing downstream consumes it yet (tools key on `datasource`), so this asserts
         # the contract and reserves the seam — it does not add org-scoped behavior.
         try:
+            # On the loop, unlike the token check. A resolver may keep a database connection of its own
+            # that only the thread which opened it may use (SQLite's default), and serve requests from a
+            # preload so that it does not block; on a worker thread its reload would raise and every
+            # request would get a 500. See `OrgResolver`.
             request.state.org = self._resolver.resolve_org(request)
             if getattr(request.state.org, "id", None) == UNPLACED_ORG_ID:
                 # The reserved activity bucket is never a tenant: serving a request as it would put
@@ -786,6 +815,8 @@ def build_server(
                 execution_ms=int((time.monotonic() - started) * 1000),
                 actor=_actor_ctx.get(),
                 raised=raised,
+                # The app that made the call (#737), off the principal like `actor`.
+                client_app=_client_ctx.get(),
                 # The classified outcome, when the handler produced one (ACE-098). Empty for every
                 # tool that does not speak the Envelope, which means "derive it the way you always
                 # have" — so those tools keep the body parse and nothing about them changes.
@@ -912,10 +943,11 @@ def create_app(
         # middleware attached to the scope state; the actor falls back to re-validating the bearer.
         # Resolve the caller ONCE: the subject and the session must describe the same principal, and on the
         # fallback path two lookups would mean validating the same bearer twice.
-        principal = _principal_from_scope(scope, auth_provider)
+        principal = await _principal_for_request(scope, auth_provider)
         token = _actor_ctx.set(getattr(principal, "subject", None))
         org_token = _current_org_ctx.set(_org_id_from_scope(scope))
         session_token = _session_ctx.set(_normalized_session(principal))
+        client_token = _client_ctx.set(_normalized_client(principal))
         principal_token = _principal_ctx.set(principal)
         try:
             await session_manager.handle_request(scope, receive, send)
@@ -923,6 +955,7 @@ def create_app(
             _actor_ctx.reset(token)
             _current_org_ctx.reset(org_token)
             _session_ctx.reset(session_token)
+            _client_ctx.reset(client_token)
             _principal_ctx.reset(principal_token)
 
     @contextlib.asynccontextmanager
