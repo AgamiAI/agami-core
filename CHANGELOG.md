@@ -12,17 +12,6 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
-### Changed
-
-- **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
-  Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
-  full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and
-  "Approve selected" and "Reject selected" queue the same changes as each row's own buttons. Every
-  metric and join says who approved it and when, or that agami approved it itself. A strip under the
-  header counts what is approved. The tabs now start with Review, and the page opens on Datasource
-  when nothing is waiting for review (it used to open on Tables). The Review count is red while
-  anything waits. A read-only page still hides every control that changes something.
-
 ### Added
 
 - **The activity log records which app made each call** (#737). The hosted server now keeps the
@@ -39,11 +28,51 @@ below corresponds to one such version.
   stop a request from signing in. The port now says an implementation may block and must be
   thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
   resolver may own a connection only its opening thread can use, so it must answer from memory.
+
+## [0.9.31] — 2026-12-01
+
+### Changed
+
+- **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
+  Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
+  full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and
+  "Approve selected" and "Reject selected" queue the same changes as each row's own buttons. Every
+  metric and join says who approved it and when, or that agami approved it itself. A strip under the
+  header counts what is approved. The tabs now start with Review, and the page opens on Datasource
+  when nothing is waiting for review (it used to open on Tables). The Review count is red while
+  anything waits. A read-only page still hides every control that changes something.
+
+### Added
+
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`call_organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
 
 ### Fixed
+
+- **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
+  differently, so the answer lost the fact that a person signed the metric off. Rounding to a
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
 
 - **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
   like personal data", adding columns flagged as personal data to ones only suspected from their
