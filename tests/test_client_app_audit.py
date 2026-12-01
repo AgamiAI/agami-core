@@ -141,11 +141,31 @@ PERSIAN_WITH_ZWNJ = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
         ("a\u2028b\u2029c\x85d", "abcd"),  # line/paragraph separators, NEL
         ("Cla\ud800ude", "Claude"),  # a lone surrogate no database could store
         ("x" * (CLIENT_NAME_MAX_CHARS - 1) + " y", "x" * (CLIENT_NAME_MAX_CHARS - 1)),
+        (" " * (CLIENT_NAME_MAX_CHARS * 3) + "Claude", "Claude"),  # leading space past the cap
+        ("\u200b" * (CLIENT_NAME_MAX_CHARS * 3) + "Claude", "Claude"),  # dropped chars past the cap
+        ("Claude" + " " * (CLIENT_NAME_MAX_CHARS * 3) + "x", "Claude"),
         (["Claude"], None),
     ],
 )
 def test_clean_client_name(raw, cleaned):
     assert clean_client_name(raw) == cleaned
+
+
+def test_clean_client_name_stops_scanning_at_the_cap(monkeypatch):
+    # Registration is unauthenticated and the cleaner runs on the event loop, so a huge name must not
+    # cost work in proportion to its length.
+    import ports
+
+    seen = []
+    real = ports._unsafe_in_a_name
+
+    def counting(ch):
+        seen.append(ch)
+        return real(ch)
+
+    monkeypatch.setattr(ports, "_unsafe_in_a_name", counting)
+    assert clean_client_name("y" * 1_000_000) == "y" * CLIENT_NAME_MAX_CHARS
+    assert len(seen) == CLIENT_NAME_MAX_CHARS
 
 
 def test_register_keeps_a_name_that_needs_a_joiner(env):

@@ -116,11 +116,21 @@ def clean_client_name(raw: object) -> str | None:
     overrides and isolates that could make one name read as another, the line and paragraph
     separators U+2028/U+2029, zero-width spaces, and lone surrogates. The joiners U+200C/U+200D stay.
     The rest is trimmed and capped. Blank after all that means "no name".
+
+    The scan stops once the cap is reached: this runs on the event loop for an unauthenticated
+    request, so its work must not grow with however long a name someone sends. Leading whitespace is
+    skipped as it goes, so the result is the same as filtering everything, trimming and then capping.
     """
     if not isinstance(raw, str):
         return None
-    kept = "".join(ch for ch in raw if not _unsafe_in_a_name(ch)).strip()
-    return kept[:CLIENT_NAME_MAX_CHARS].strip() or None
+    kept: list[str] = []
+    for ch in raw:
+        if _unsafe_in_a_name(ch) or (not kept and ch.isspace()):
+            continue
+        kept.append(ch)
+        if len(kept) == CLIENT_NAME_MAX_CHARS:
+            break
+    return "".join(kept).strip() or None
 
 
 # ---------------------------------------------------------------------------
