@@ -32,12 +32,15 @@ below corresponds to one such version.
 ### Fixed
 
 - **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
-  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(…))` was reported as computed
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
   differently, so the answer lost the fact that a person signed the metric off. Rounding to a
-  constant number of places, a cast to a decimal or floating type, and parentheses are now looked
-  through, nested in any order. Arithmetic, other functions, integer or text casts, `TRY_CAST`, and a
-  ROUND that truncates, picks a rounding mode or takes its places from a column still do not credit
-  the metric; the last two used to.
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to.
 
 - **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
   like personal data", adding columns flagged as personal data to ones only suspected from their

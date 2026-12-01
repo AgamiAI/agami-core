@@ -9364,13 +9364,23 @@ def _binding_shapes(candidates: list[MetricCandidate]) -> set:
     return {_shape(c.reduced) for c in candidates if c.reduced is not None}
 
 
-# The types a cast may name and still be read as presentation of the number inside it: decimals and
-# floating point. Not an integer type (it truncates on some engines and rounds on others), not MONEY
-# (rounds to the currency's places), not text, and not an unsigned type (a negative value errors).
-_PRESENTATION_CAST_TYPES = frozenset(
+# The casts that may be read as presentation of the number inside them, and only these. A decimal
+# keeps the value only when its scale keeps the fraction: a bare NUMERIC is NUMERIC(18, 0) on
+# Redshift and NUMBER(38, 0) on Snowflake, which turns a 0.37 rate into 0 — so a decimal must state a
+# scale of at least 1, except bare on Postgres (`::numeric`, unconstrained there and the usual way to
+# make ROUND take a rate) and BigQuery's BIGNUMERIC (scale 38). Double precision always; FLOAT only
+# where it is double (Snowflake always, T-SQL without a stated precision) — elsewhere it is single
+# precision, about seven digits, and moves a large total. Not an integer type, MONEY (rounds to the
+# currency's places), text, or an unsigned type (a negative value errors).
+_DECIMAL_CAST_TYPES = frozenset(
     getattr(exp.DataType.Type, name) for name in (
-        "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256", "BIGDECIMAL", "DECFLOAT",
-        "FLOAT", "DOUBLE") if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+        "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256", "BIGDECIMAL")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_DOUBLE_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in ("DOUBLE", "DECFLOAT")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_FLOAT_IS_DOUBLE = frozenset({"snowflake", "tsql"})
+_BARE_DECIMAL_UNCONSTRAINED = frozenset({"postgres"})
 
 
 def _is_int_constant(node: Any) -> bool:
@@ -9380,9 +9390,25 @@ def _is_int_constant(node: Any) -> bool:
     return isinstance(node, exp.Literal) and not node.is_string and node.this.isdigit()
 
 
-def _presentation_operand(node: "exp.Expression") -> "exp.Expression | None":
-    """The number `node` presents, when `node` only rounds it, casts it to a decimal or floating type,
-    or parenthesises it — None for anything else.
+def _keeps_value(to: "exp.DataType", dialect: "str | None") -> bool:
+    """Whether a cast to `to` keeps a number's value, up to rounding past its sixth significant digit."""
+    params = to.expressions
+    if to.this in _DOUBLE_CAST_TYPES:
+        return True
+    if to.this == exp.DataType.Type.FLOAT:
+        return dialect == "snowflake" or (dialect == "tsql" and not params)
+    if to.this not in _DECIMAL_CAST_TYPES:
+        return False
+    if not params:
+        return dialect in _BARE_DECIMAL_UNCONSTRAINED or to.this == exp.DataType.Type.BIGDECIMAL
+    scale = params[1].this if len(params) > 1 else None
+    return isinstance(scale, exp.Literal) and scale.this.isdigit() and int(scale.this) >= 1
+
+
+def _presentation_operand(node: "exp.Expression",
+                          dialect: "str | None") -> "exp.Expression | None":
+    """The number `node` presents, when `node` only rounds it, casts it to a type that keeps its
+    value (`_keeps_value`), or parenthesises it — None for anything else.
 
     Fail-closed by allowlist: ROUND with at most a constant number of places and no mode (T-SQL's
     third argument truncates, Snowflake's picks a rounding rule), and a plain CAST with no format or
@@ -9399,11 +9425,11 @@ def _presentation_operand(node: "exp.Expression") -> "exp.Expression | None":
         extra = {k for k, v in node.args.items() if v} - {"this", "to"}
         to = node.args.get("to")
         return node.this if not extra and isinstance(to, exp.DataType) \
-            and to.this in _PRESENTATION_CAST_TYPES else None
+            and _keeps_value(to, dialect) else None
     return None
 
 
-def _lookup(reduced: "exp.Expression", index: dict) -> list:
+def _lookup(reduced: "exp.Expression", index: dict, dialect: "str | None") -> list:
     """The candidates declaring `reduced`, looking through rounding and numeric casts.
 
     Rounding is presentation: `ROUND(<metric>, 1)` is still the metric, and a live run showed a
@@ -9418,7 +9444,7 @@ def _lookup(reduced: "exp.Expression", index: dict) -> list:
         cands = index.get(node)
         if cands:
             return cands
-        node = _presentation_operand(node)
+        node = _presentation_operand(node, dialect)
     return []
 
 
@@ -10334,7 +10360,10 @@ def _computing(sel: "exp.Select", expr: "exp.Expression", stepped: list, layers:
     column behind it, so the expression compared is the one actually computed; recognise the
     second-order shape; stop where neither holds."""
     if stepped:
-        agg = expr.this if isinstance(expr, exp.Round) else expr
+        # Presentation around the outer aggregate, by the rule `_lookup` uses for a plain metric.
+        agg = expr
+        while not isinstance(agg, exp.AggFunc) and agg is not None:
+            agg = _presentation_operand(agg, tr.dialect)
         col = agg.this if isinstance(agg, exp.AggFunc) else None
         while isinstance(col, (exp.Cast, exp.TryCast)):    # `AVG(g.n::numeric)`
             col = col.this
@@ -11334,7 +11363,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
     for grouped, form, index in forms:
         key, own = _peeled(form.copy())
         own_found[grouped] = own
-        for cand in _lookup(key, index):
+        for cand in _lookup(key, index, dialect):
             if all(cand is not f[0] for f in found):
                 found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped))
     arm = tr.arm(sel)
