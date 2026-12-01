@@ -35,7 +35,7 @@ SECOND_ORDER = {"avg_team_amount": {"base_metrics": ["total_amount"], "inner_gra
 ENGINES = ["PostgreSQL", "DuckDB", "SQLite", "Snowflake", "SQLServer"]
 
 
-def _org(tmp_path: Path, storage_type: str):
+def _org(tmp_path: Path, storage_type: str, extra: "dict | None" = None):
     root = tmp_path / storage_type
     (root / "subject_areas" / "s" / "tables").mkdir(parents=True)
     (root / "subject_areas" / "s" / "metrics").mkdir(parents=True)
@@ -55,7 +55,7 @@ def _org(tmp_path: Path, storage_type: str):
         "columns": [{"name": c, "type": t, **({"primary_key": True} if c == "id" else {})}
                     for c, t in cols],
     }))
-    for name, binding in METRICS.items():
+    for name, binding in {**METRICS, **(extra or {})}.items():
         (root / "subject_areas" / "s" / "metrics" / f"{name}.yaml").write_text(yaml.safe_dump({
             "name": name, "calculation": name, "description": name,
             "bindings": {storage_type: binding}, "source_tables": ["tickets"],
@@ -183,3 +183,44 @@ def test_a_second_order_metric_under_anything_else_is_not_credited(tmp_path, out
 def test_tsql_truncating_round_is_not_presentation_on_the_second_order_path():
     from sqlglot import parse_one
     assert rt._presentation_operand(parse_one("ROUND(AVG(t), 0, 1)", read="tsql"), "tsql") is None
+
+
+PER_TEAM = "WITH d AS (SELECT team, {} AS t FROM tickets GROUP BY team) SELECT {} AS n FROM d"
+
+
+@pytest.mark.parametrize("inner", ["CAST(SUM(amount) AS DECIMAL(12, 1))", "ROUND(SUM(amount), 1)",
+                                   "SUM(amount)::float8"])
+def test_a_per_group_number_rounded_before_it_is_aggregated_is_not_the_second_order_metric(
+        tmp_path, inner):
+    """Rounding each team's total, then averaging, moves the average: ten thousand teams of 0.04
+    each average 0 at one decimal place. Only presentation around the FINAL aggregate is looked
+    through, never one between the two."""
+    org = _org(tmp_path, "PostgreSQL")
+    item = _item(org, PER_TEAM.format(inner, "AVG(t)"))
+    assert item["status"] != rt.MATCHED, inner
+    assert item["name"] is None
+    # The same per-team number, shown rather than aggregated again, is still the metric per team.
+    shown = _item(org, f"SELECT team, {inner} AS n FROM tickets GROUP BY team")
+    assert (shown["status"], shown["name"]) == (rt.MATCHED, "total_amount"), inner
+    # And the cast moved outside the average is credited.
+    outer = _item(org, PER_TEAM.format("SUM(amount)", "CAST(AVG(t) AS DECIMAL(12, 1))"))
+    assert (outer["status"], outer["name"]) == (rt.MATCHED, "avg_team_amount")
+
+
+def test_an_ineligible_wrapped_binding_does_not_hide_the_metric_inside_it(tmp_path):
+    """A binding declared with the cast around it is found first, and fails its condition here: the
+    plain metric inside the cast is still the one the column computes."""
+    org = _org(tmp_path, "PostgreSQL",
+               {"paid_numeric": "CAST(SUM(amount) FILTER (WHERE status = 'paid') AS NUMERIC)"})
+    item = _item(org, "SELECT CAST(SUM(amount) AS NUMERIC) AS n FROM tickets")
+    assert (item["status"], item["name"]) == (rt.MATCHED, "total_amount")
+    # Where the wrapped binding does fit, it is the most complete match and wins.
+    paid = _item(org, "SELECT CAST(SUM(amount) FILTER (WHERE status = 'paid') AS NUMERIC) AS n "
+                      "FROM tickets")
+    assert (paid["status"], paid["name"]) == (rt.MATCHED, "paid_numeric")
+
+
+def test_a_binding_declared_with_its_rounding_wins_over_the_one_inside_it(tmp_path):
+    org = _org(tmp_path, "PostgreSQL", {"total_amount_rounded": "ROUND(SUM(amount), 2)"})
+    item = _item(org, "SELECT ROUND(SUM(amount), 2) AS n FROM tickets")
+    assert (item["status"], item["name"]) == (rt.MATCHED, "total_amount_rounded")

@@ -9429,23 +9429,33 @@ def _presentation_operand(node: "exp.Expression",
     return None
 
 
-def _lookup(reduced: "exp.Expression", index: dict, dialect: "str | None") -> list:
-    """The candidates declaring `reduced`, looking through rounding and numeric casts.
+def _lookup(reduced: "exp.Expression", index: dict, dialect: "str | None",
+            peel: bool = True) -> list:
+    """The candidates declaring `reduced`, looking through rounding and numeric casts, as
+    (candidate, depth) pairs: depth 0 written as is, 1 under one wrapper, and so on.
 
     Rounding is presentation: `ROUND(<metric>, 1)` is still the metric, and a live run showed a
     rounded rate reported as "not the agreed definition" beside the signed-off one it was. So is a
     cast to a decimal: Postgres has no ROUND(double precision, int), so a rate is written
     `ROUND(<metric>::numeric, 3)`, and a receipt that lost the sign-off there lost it on the most
-    ordinary way of showing a rate. Peeled one wrapper at a time, outermost first, so the most
-    complete match wins (`_presentation_operand` says which wrappers qualify).
+    ordinary way of showing a rate. Every level is returned, outermost first: the caller keeps the
+    shallowest level that has an ELIGIBLE candidate, so a binding that fails its conditions or
+    tables never hides one inside it (`_presentation_operand` says which wrappers qualify).
+
+    `peel=False` looks through parentheses only. A number rounded or cast per group and then
+    aggregated is not the metric aggregated: rounding each team's total moves the sum of them.
     """
+    out: list = []
     node: "exp.Expression | None" = reduced
+    depth = 0
     while node is not None:
-        cands = index.get(node)
-        if cands:
-            return cands
-        node = _presentation_operand(node, dialect)
-    return []
+        out.extend((cand, depth) for cand in index.get(node) or ())
+        if peel:
+            node = _presentation_operand(node, dialect)
+            depth += 1
+        else:
+            node = node.this if isinstance(node, exp.Paren) else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -11288,8 +11298,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                          trace: "_Trace | None" = None,
                          join_status: "dict | None" = None,
                          second_order: tuple = (),
+                         peel: bool = True,
                          ) -> _ColumnMatch:
-    """One output column against every declared metric.
+    """One output column against every declared metric. `peel=False` for a per-group number an
+    outer aggregate is built from: presentation is looked through only at the final aggregate.
 
     The number is first followed to the SELECT that computes it (`_flow`), through every step on
     the way; what cannot be followed is `undetermined` with its reason. Then the branch ORDER is the
@@ -11337,7 +11349,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             inner = _match_output_column(
                 OutputColumn(oc.key, part.copy(), oc.scope, flow.sel), unread, by_binding,
                 visible, dialect, memo, by_binding_grouped, binding_shapes, trace=tr,
-                join_status=join_status, second_order=second_order)
+                join_status=join_status, second_order=second_order, peel=peel)
             if inner.status != MATCHED:
                 return inner._replace(aggregating=True)
             names.append(inner.match.metric.name)
@@ -11363,9 +11375,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
     for grouped, form, index in forms:
         key, own = _peeled(form.copy())
         own_found[grouped] = own
-        for cand in _lookup(key, index, dialect):
+        for cand, depth in _lookup(key, index, dialect, peel):
             if all(cand is not f[0] for f in found):
-                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped))
+                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped,
+                              depth))
     arm = tr.arm(sel)
     # What the number READS is its value with its own FILTER or CASE condition taken off: in
     # `SUM(a.x) FILTER (WHERE b.s = 'p')` the sum reads `a`, and `b` only decides which rows.
@@ -11407,7 +11420,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             # The value IS written as a binding, and only how its rows were joined kept it from
             # being compared. Which one, so a reader can say the figure could not be confirmed as
             # that measure rather than leave it nameless; never a match.
-            near = {(c.area, c.metric.name): c for c, _conds, _g in found
+            near = {(c.area, c.metric.name): c for c, _conds, _g, _d in found
                     if {_tkey(_bare(t)) for t in (c.metric.source_tables or [])} <= read_tables}
             single = next(iter(near.values())) if len(near) == 1 else None
             # Unless that one metric declares this very outer join (#42): then its null-extended
@@ -11423,7 +11436,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True)
         fitting: list = []
         unfit: list = []
-        for cand, conds, grouped in found:
+        for cand, conds, grouped, depth in found:
             sources = {_tkey(_bare(s)) for s in (cand.metric.source_tables or [])}
             if sources - read_tables:
                 # The metric is defined over a table this number never read: not its match,
@@ -11437,7 +11450,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if absent:
                 unfit.append((cand, absent, rows))
             else:
-                fitting.append((cand, frozenset(conds), rows, sources))
+                fitting.append((cand, frozenset(conds), rows, sources, depth))
+        # The outermost wrapper level with an eligible binding: `ROUND(<x>)` declared as its own
+        # metric is that metric, and only when it does not fit is `<x>` inside it considered.
+        fitting = [f for f in fitting if f[4] == min((g[4] for g in fitting), default=0)]
         if fitting:
             def _beats(g: tuple, f: tuple) -> bool:
                 # More conditions, or (with as many) a declared table set strictly containing a
@@ -11452,7 +11468,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if chosen is None:
                 return _ColumnMatch(UNDETERMINED, None, reason=_WHY_SEVERAL,
                                     aggregating=aggregating)
-            cand, conds, rows, sources = chosen
+            cand, conds, rows, sources, _depth = chosen
             extras: list = []
             linked: dict = {}
             seen: set = set()
@@ -11836,10 +11852,12 @@ def _match_built_on(oc: OutputColumn, flow: _Flow, unread: bool, by_binding: dic
     inner_expr = proj.this if isinstance(proj, exp.Alias) else proj
     if inner_expr is None:
         return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNATTRIBUTED, aggregating=True)
+    # Not looked through rounding or a cast: `CAST(SUM(amount) AS DECIMAL(12, 1))` per team, then
+    # summed, is not the total, since each team's share rounds on its own.
     inner = _match_output_column(
         OutputColumn(oc.key, inner_expr, oc.scope, step.body), unread, by_binding, visible,
         dialect, memo, by_binding_grouped, binding_shapes, trace=tr, join_status=join_status,
-        second_order=second_order)
+        second_order=second_order, peel=False)
     if inner.status != MATCHED:
         status = UNDETERMINED if inner.status == UNDETERMINED else UNMATCHED
         return _ColumnMatch(status, None, reason=inner.reason, aggregating=True)

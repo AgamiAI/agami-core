@@ -40,7 +40,9 @@ below corresponds to one such version.
   (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
   functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
   rounding mode or takes its places from another expression still do not credit the metric; those
-  three ROUND forms used to.
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
 
 - **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
   like personal data", adding columns flagged as personal data to ones only suspected from their
