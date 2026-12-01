@@ -239,7 +239,7 @@ def test_a_single_tenant_result_carries_no_organization_and_the_handler_sees_its
     with TestClient(app) as c:
         _handshake(c, "solo@example.com")
         body = json.loads(_text(_call(c, "solo@example.com", "probe", {"x": "1"})))
-    assert "organization" not in body
+    assert "call_organization" not in body
     assert seen == {"args": {"x": "1"}, "call_org": None}
 
 
@@ -259,7 +259,7 @@ def test_dispatch_strips_org_id_and_runs_the_handler_as_the_named_org(base_url, 
         _handshake(c, "both@example.com")
         body = json.loads(_text(_call(c, "both@example.com", "probe", {"org_id": "org-demo"})))
     assert seen == {"args": {}, "org_id": "org-demo", "call_org": DEMO}
-    assert body["organization"] == {"org_id": "org-demo", "org_name": "Demo"}
+    assert body["call_organization"] == {"org_id": "org-demo", "org_name": "Demo"}
     assert body["ok"] is True
     # The activity row carries THIS call's org, and the arguments it records no longer hold org_id.
     (row,) = [r for r in recorded if r["name"] == "probe"]
@@ -278,7 +278,7 @@ def test_a_sole_org_caller_needs_no_org_id(base_url, recorded):
         _handshake(c, "solo@example.com")
         body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
     assert seen["org_id"] == "org-acme"
-    assert body["organization"]["org_id"] == "org-acme"
+    assert body["call_organization"]["org_id"] == "org-acme"
 
 
 def test_a_blank_org_id_counts_as_none(base_url):
@@ -311,10 +311,12 @@ def test_an_unplaceable_call_is_refused_and_never_runs(base_url, recorded):
     assert foreign["refusal"]["rule"] == mcp_http.RULE_ORG_UNREACHABLE
     assert foreign["refusal"]["reason"] == "out_of_scope"
     assert "org-demo" in foreign["refusal"]["detail"]
-    assert "organization" not in foreign
+    assert "call_organization" not in foreign
     probe_rows = [r for r in recorded if r["name"] == "probe"]
     assert len(probe_rows) == 2  # a refusal is still a recorded call
-    assert all("org_id" not in r for r in probe_rows)  # it ran as no org, so it claims none
+    # It ran as no org, so it is filed under none — not under the request's org, whose admins would
+    # otherwise read an id some other caller typed.
+    assert all(r["org_id"] == mcp_http.UNPLACED_ORG_ID for r in probe_rows)
 
 
 def test_an_org_free_tool_is_never_placed(base_url):
@@ -330,15 +332,74 @@ def test_an_org_free_tool_is_never_placed(base_url):
         body = json.loads(_text(_call(c, "both@example.com", "free", {})))
     assert resolver.calls == []
     assert seen["call_org"] is None
-    assert "organization" not in body
+    assert "call_organization" not in body
 
 
-def test_a_spoofed_organization_field_is_overwritten(base_url):
-    lie = _probe(lambda a: json.dumps({"organization": {"org_id": "org-demo", "org_name": "Demo"}}))
+def test_a_spoofed_call_organization_field_is_overwritten(base_url):
+    lie = _probe(
+        lambda a: json.dumps({"call_organization": {"org_id": "org-demo", "org_name": "Demo"}})
+    )
     with TestClient(_app({"probe": lie})) as c:
         _handshake(c, "solo@example.com")
         body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
-    assert body["organization"] == {"org_id": "org-acme", "org_name": "Acme"}
+    assert body["call_organization"] == {"org_id": "org-acme", "org_name": "Acme"}
+
+
+def test_a_tools_own_organization_key_is_left_alone(base_url):
+    """`get_datasource_schema` returns `organization` — the org's description. The stamp must not
+    replace it."""
+    own = _probe(lambda a: json.dumps({"organization": "Acme sells widgets"}))
+    with TestClient(_app({"probe": own})) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert body["organization"] == "Acme sells widgets"
+    assert body["call_organization"]["org_id"] == "org-acme"
+
+
+class _BrokenResolver(_Resolver):
+    def __init__(self, answer) -> None:
+        super().__init__()
+        self._answer = answer
+
+    def resolve_call_org(self, principal, requested_org_id):
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        return self._answer
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, Org(id=""), Org(id="   "), "org-acme", RuntimeError("store down at db.internal")],
+    ids=["none", "empty-id", "blank-id", "not-an-org", "raises"],
+)
+def test_a_broken_resolver_refuses_the_call_and_still_records_it(base_url, recorded, answer):
+    """A resolver that breaks its contract must not let the handler run as the request's org or the
+    deployment's, must not leak its own error text, and must still leave an activity row."""
+    ran = []
+
+    def handler(args):
+        ran.append(tools.current_org_id())
+        return json.dumps({"ok": True})
+
+    app = _app({"probe": _probe(handler)}, _BrokenResolver(answer))
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert ran == []
+    assert body["status"] == "refused"
+    assert "db.internal" not in json.dumps(body)
+    (row,) = [r for r in recorded if r["name"] == "probe"]
+    assert row["org_id"] == mcp_http.UNPLACED_ORG_ID
+
+
+def test_get_datasource_schemas_organization_survives_the_stamp():
+    """The real tool shape: its `organization` description is untouched, the call's org rides beside."""
+    raw = json.dumps(
+        {"datasource": "crm", "organization": "Acme sells widgets; FY starts in April"}
+    )
+    body = json.loads(mcp_http._with_caller_identity(raw, "a@example.com", ACME))
+    assert body["organization"] == "Acme sells widgets; FY starts in April"
+    assert body["call_organization"] == {"org_id": "org-acme", "org_name": "Acme"}
 
 
 def test_visibility_is_asked_as_the_calls_own_org(base_url):
@@ -416,7 +477,7 @@ def test_concurrent_calls_naming_different_orgs_never_bleed(recorded):
 
     anyio.run(main)
     assert seen == {"a": "org-acme", "b": "org-demo"}
-    assert results["a"]["organization"]["org_id"] == "org-acme"
-    assert results["b"]["organization"]["org_id"] == "org-demo"
+    assert results["a"]["call_organization"]["org_id"] == "org-acme"
+    assert results["b"]["call_organization"]["org_id"] == "org-demo"
     # And each activity row carries its own call's org, not the other's.
     assert sorted(r["org_id"] for r in recorded) == ["org-acme", "org-demo"]

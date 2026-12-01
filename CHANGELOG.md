@@ -30,7 +30,7 @@ below corresponds to one such version.
   `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
   resolver which organization the call is for, and runs that call, and only that call, as it. A call
   the resolver cannot place is refused and does not run. The organization is named in the tool's
-  result (`organization`) and on its activity-log row. One connection can carry several
+  result (`call_organization`) and on its activity-log row. One connection can carry several
   conversations about different organizations at once, so the organization has to come with each
   call and not from anything the server remembers between calls. The single-tenant server, the
   default, is unchanged: no new input and no new result field.

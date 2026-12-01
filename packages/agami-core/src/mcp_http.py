@@ -93,7 +93,13 @@ _principal_ctx: ContextVar[object | None] = ContextVar("agami_tool_principal", d
 
 # The result field naming the organization a tool call ran as, on a multi-tenant deployment. Reserved
 # and server-injected, like `caller_identity`: always overwritten, never taken from the tool's own body.
-ORGANIZATION_FIELD = "organization"
+# Not `organization`: `get_datasource_schema` already returns that key, holding the org's description.
+ORGANIZATION_FIELD = "call_organization"
+
+# The activity-log org for a call that was refused placement. It ran as no org, so it is filed under
+# none: under the request's org it would land in a log that org's admins read, carrying an id some
+# other caller typed. Matches no organization, so no tenant's activity view lists it.
+UNPLACED_ORG_ID = "__unplaced__"
 
 # The two rules a per-call org refusal is recorded under when the resolver gives none of its own.
 RULE_ORG_REQUIRED = "org_required"
@@ -466,6 +472,14 @@ def _with_caller_identity(result_text: str, actor: str | None, org: Any = _UNSTA
     return json.dumps(body, separators=REPLY_SEPARATORS) + suffix
 
 
+def _audit_org(call_org: Any) -> dict[str, str]:
+    """The `record_tool_call` org override: none on a single-tenant or `org_free` call, the call's org
+    when it was placed, and `UNPLACED_ORG_ID` when it was refused."""
+    if call_org is _UNSTAMPED:
+        return {}
+    return {"org_id": call_org.id if call_org is not None else UNPLACED_ORG_ID}
+
+
 def _org_refusal(exc: PermissionError, requested: str | None) -> str:
     """The result for a tool call whose organization the resolver would not place, in the Envelope's
     refusal shape so the activity log reads it as a refusal and the model as a repair.
@@ -617,6 +631,16 @@ def build_server(
             org = call_resolver.resolve_call_org(_principal_ctx.get(), requested)
         except PermissionError as exc:
             return rest, None, _org_refusal(exc, requested)
+        except Exception:
+            # A resolver that breaks — its store down, a bug — refuses the call rather than escaping
+            # before the activity row is written, and its own error text never reaches the caller.
+            _log.exception("org resolver failed to place a tool call; refusing it")
+            return rest, None, _org_refusal(PermissionError("resolver failed"), requested)
+        # The resolver's contract is an Org; anything else — None, an empty id — would leave the handler
+        # running as the request's org or the deployment's, which is the fallback this exists to stop.
+        if not isinstance(org, Org) or not isinstance(org.id, str) or not org.id.strip():
+            _log.error("org resolver returned %r, not an Org with an id; refusing the call", org)
+            return rest, None, _org_refusal(PermissionError("no org returned"), requested)
         return rest, org, None
 
     @server.call_tool()
@@ -715,8 +739,9 @@ def build_server(
                 # have" — so those tools keep the body parse and nothing about them changes.
                 **typed_outcome_overrides(handler_ctx),
                 # The org this call ran as, stated rather than re-read: `record_tool_call` runs in a copy
-                # of the REQUEST's context, which holds the request's org and not this call's.
-                **({"org_id": call_org.id} if call_org not in (_UNSTAMPED, None) else {}),
+                # of the REQUEST's context, which holds the request's org and not this call's. A call
+                # refused placement ran as none, and is filed under `UNPLACED_ORG_ID`.
+                **_audit_org(call_org),
             )
 
     return server
