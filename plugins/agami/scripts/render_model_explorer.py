@@ -33,7 +33,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import _interp  # noqa: F401 — re-exec under agami's configured interpreter if PyYAML is missing
 import _scratch_out
@@ -157,6 +157,40 @@ def has_pending_review(manifest: dict) -> bool:
     return False
 
 
+def ambiguity_areas(org: Any) -> dict[str, list[str]]:
+    """Each ambiguity's name → the subject areas it shows on: the areas whose schema reply, served by
+    core, reaches it. Asked of core itself (tools._add_ambiguities, with an area scope and nothing
+    opened, so every entry the area reaches comes back as a signpost) rather than restated here,
+    because the rule weighs column-group restrictions, schemas and cross-area metrics, and a copy
+    drifts on each. One tied to nothing belongs to the whole datasource and shows on no area page."""
+    import tools
+
+    all_metrics = tools._all_metrics(org)
+    out: dict[str, list[str]] = {}
+    for sa in org.subject_areas:
+        scope = tools.Scope(level="area", area=sa.name, tables=())
+        reply: dict[str, Any] = {}
+        tools._add_ambiguities(reply, org, scope, tools._scoped_metrics(org, all_metrics, scope))
+        for s in reply.get("ambiguity_signposts", []):
+            out.setdefault(s["name"], []).append(sa.name)
+    return out
+
+
+def ambiguities_for_page(org: Any, served: Callable[[], Any]) -> list[dict]:
+    """The datasource's declared ambiguities (#473), as the page shows them, read-only: each option's
+    `how` (shown on the overview only), what it is tied to, and the areas it shows on. `served` is the
+    model as the server loads it, without rejected entries: the page's `org` keeps them so they can be
+    toggled, and a rejected metric or table must not make an ambiguity look as if it reaches an area."""
+    declared = getattr(org, "ambiguities", None) or []
+    areas = ambiguity_areas(served()) if declared else {}
+    return [{
+        "name": a.name, "when": a.when, "behaviour": a.behaviour,
+        "options": [{"label": o.label, "how": o.how, "default": o.default} for o in a.options],
+        "metrics": list(a.metrics), "tables": list(a.applies_to), "columns": list(a.columns),
+        "column_groups": list(a.column_groups), "areas": areas.get(a.name, []),
+    } for a in declared]
+
+
 def build_manifest(profile_dir: Path, profile: str) -> dict:
     """Build the explorer manifest from the semantic model. Subject areas map to
     the explorer's top-level groups ("schemas"), tables → tables, columns → fields.
@@ -251,6 +285,8 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                               if t.performance_hints else None),
                 "review_state": t.review_state, "origin": "", "excluded": t_excluded,
                 "yaml_path": f"subject_areas/{sa.name}/tables/{t.name}.yaml",
+                # the SELECT a table defined by SQL rather than stored stands for ("Defining SQL")
+                "defining_sql": (t.sql or "") if t.source_type == "sql" else "",
                 "grain": t.grain, "unique_keys": t.unique_keys, "caveats": t.caveats, "default_filters": t.default_filters,
                 "synonyms": [], "area": sa.name, "db_schema": t.schema_name or "",
                 # ordered group names for the wide-table grouped field view (empty on
@@ -351,6 +387,16 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
 
     manifest = {
         "profile": profile,
+        "datasource_name": org.datasource,
+        "description": org.description or "",
+        # name and type only, as the admin explorer shows them: a connection's config holds hosts
+        # and credential references, which have no place on a page.
+        "storage_connections": [{"name": c.name, "storage_type": c.storage_type}
+                                for c in (org.storage_connections or [])],
+        "ambiguities": ambiguities_for_page(org, lambda: _L.load_datasource(profile_dir)),
+        # the overview's Fiscal year figure, drawn only once a person has stated it: core's own rule,
+        # under which a month other than January on file counts as stated even without the flag
+        "fiscal_year_start_month": None if org.fiscal_year_start_unasked() else org.fiscal_year_start_month,
         "datasource_md": datasource_md,
         # model-derived domain summary (read-only in the UI; not part of the editable file)
         "derived_context_md": derived_context_md,
@@ -366,6 +412,7 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
             "relationships": len(rels_out), "examples": len(examples_out), "named_filters": 0,
             "cross_relationships": len(cross_out),
             "cross_datasource_relationships": len(xds_out),
+            "ambiguities": len(getattr(org, "ambiguities", None) or []),
             # the model was validated on write (the loader only succeeds on a valid tree),
             # so a successful render implies a structurally-valid model.
             "validated": True,
@@ -437,7 +484,7 @@ def main() -> int:
                    choices=["auto", "datasource", "tables", "pii", "metrics", "entities",
                             "joins", "cross_datasource", "examples", "review", "queued"],
                    help="Tab the dashboard opens on. 'auto' (default) opens on Review when "
-                        "anything needs sign-off, else Datasource; 'review' forces the sign-off queue; "
+                        "anything needs sign-off, else the Overview ('datasource'); 'review' forces the sign-off queue; "
                         "'pii' the personal-data columns.")
     p.add_argument("--section", choices=sorted(REVIEW_SECTIONS),
                    help="With --initial-tab review: open on this kind of item, so a review card "
@@ -471,7 +518,7 @@ def main() -> int:
         return 1
 
     manifest = build_manifest(profile_dir, args.profile)
-    # 'auto' default: lead with the sign-off queue when anything waits on it, else the Datasource tab,
+    # 'auto' default: lead with the sign-off queue when anything waits on it, else the Overview (the 'datasource' tab),
     # which says what the model is about before its parts.
     initial = args.initial_tab
     if initial == "auto":

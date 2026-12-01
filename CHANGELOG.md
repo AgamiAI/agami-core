@@ -29,6 +29,23 @@ below corresponds to one such version.
   thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
   resolver may own a connection only its opening thread can use, so it must answer from memory.
 
+### Changed
+
+- **The model explorer takes the admin console's look and its section names.** The page wears the
+  warm "Paper" palette with Geist type where it is installed, rounded buttons and white cards, and
+  its tabs move into a sidebar under the logo. Each subject area gets a page of its own there. The
+  Datasource tab is now the Overview, with the admin console's sections in its order: Subject areas,
+  What your company calls things (the glossary, still editable), Metrics across every area,
+  Questions with more than one meaning, and Storage connections. After those come your own note
+  (datasource.md, still editable) and what agami worked out from your schema. An area's page lists
+  its Tables, Metrics, the questions with more than one meaning that reach it, Entities and Joins.
+  A table's card adds Always filtered by, Columns, Defining SQL and Joins. Review, editing and
+  saving work as before.
+- **The model explorer shows the questions you declared as having more than one meaning.** Each one
+  shows when it applies, its options with the default marked, what agami does ("Asks the person
+  first" or "Answers with the default and offers the others") and the metrics, tables or columns
+  it concerns. The list is read-only. When none are declared, one quiet line says so.
+
 ## [0.9.31] — 2026-12-01
 
 ### Changed
