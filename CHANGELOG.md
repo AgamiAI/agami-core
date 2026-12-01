@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.32] — 2026-12-01
+
 ### Added
 
 - **The activity log records which app made each call** (#737). The hosted server now keeps the
