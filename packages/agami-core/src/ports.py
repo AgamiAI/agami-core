@@ -22,6 +22,7 @@ consumer needs.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -64,10 +65,72 @@ class Principal:
     paths have no such notion: presence auth, a hand-minted bearer, and a username/password check all
     leave it None, and a consumer must read it as "no session", never as an error. It is an identity, not
     a liveness signal — see `oauth_server._session_id`.
+
+    `client` is the display name of the calling app or agent (#737) — what the app called itself when
+    it registered, e.g. "Claude". Recorded on each tool call's audit row so an administrator can tell
+    one app from another. **Self-declared, like a User-Agent**: a label for display, never an
+    authorization input, and nothing may branch on it. None when the auth path knows no client (every
+    provider but the OAuth one today, and any token minted before the claim existed). A provider that
+    fills it should pass the value through `clean_client_name` first.
     """
 
     subject: str
     session_id: str | None = None
+    client: str | None = None
+
+
+#: The longest client name kept. Far beyond any honest app name; the cap bounds what an
+#: unauthenticated registration can make every later audit row carry.
+CLIENT_NAME_MAX_CHARS = 100
+
+
+# Removed from a client name by code point, not by Unicode category, so the result does not change
+# with the Python version's Unicode tables and nothing legitimate goes with them: the zero-width
+# non-joiner and joiner (U+200C/U+200D) stay, because Persian words and emoji sequences such as
+# "👩\u200d💻" need them.
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f"  # Arabic letter mark, left-to-right and right-to-left marks
+    "\u202a\u202b\u202c\u202d\u202e"  # embeddings and overrides
+    "\u2066\u2067\u2068\u2069"  # isolates
+)
+# Line breaks that are not control characters: U+2028/U+2029 end a line for `str.splitlines` and
+# for JavaScript. The zero-width space, word joiner and byte-order mark are invisible, so a name made
+# of them would display as blank.
+_LINE_BREAKS_AND_INVISIBLES = frozenset("\u2028\u2029\u200b\u2060\ufeff")
+
+
+def _unsafe_in_a_name(ch: str) -> bool:
+    if unicodedata.category(ch) == "Cc":  # C0 and C1 controls: a fixed set in every Unicode version
+        return True
+    if "\ud800" <= ch <= "\udfff":  # a lone surrogate from JSON: no database can encode it
+        return True
+    return ch in _BIDI_CONTROLS or ch in _LINE_BREAKS_AND_INVISIBLES
+
+
+def clean_client_name(raw: object) -> str | None:
+    """A client-declared app name made safe to store and display, or None when nothing is left.
+
+    The name arrives from an unauthenticated registration, so it is untrusted text: anything that is
+    not a string is dropped, and so are the characters that could forge or disguise a line of the
+    activity log — control characters (newlines among them), the bidirectional marks, embeddings,
+    overrides and isolates that could make one name read as another, the line and paragraph
+    separators U+2028/U+2029, zero-width spaces, and lone surrogates. The joiners U+200C/U+200D stay.
+    The rest is trimmed and capped. Blank after all that means "no name".
+
+    The scan stops once the cap is reached: this runs on the event loop for an unauthenticated
+    request, so its work must not grow with however long a name someone sends. Leading whitespace is
+    skipped as it goes, so the result is the same as filtering everything, trimming and then capping.
+    """
+    if not isinstance(raw, str):
+        return None
+    kept: list[str] = []
+    for ch in raw:
+        if _unsafe_in_a_name(ch) or (not kept and ch.isspace()):
+            continue
+        kept.append(ch)
+        if len(kept) == CLIENT_NAME_MAX_CHARS:
+            break
+    return "".join(kept).strip() or None
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +154,12 @@ class OrgResolver(Protocol):
 
     OSS default = single-tenant (returns the one configured org). An implementation that *can* fail to
     place a caller raises ``PermissionError`` to refuse — the server turns that into a 403, so a
-    resolver never has to choose between a wrong default and a 500."""
+    resolver never has to choose between a wrong default and a 500.
+
+    Unlike ``AuthProvider``, the HTTP server calls ``resolve_org`` on the event loop, once per request
+    and never from two threads, so an implementation may hold a connection that only its opening thread
+    can use. It must not block for long: answer from memory and refresh rarely, or every other request
+    waits."""
 
     def resolve_org(self, ctx: object | None = None) -> Org: ...
 
@@ -154,7 +222,13 @@ class CallOrgResolver(OrgResolver, Protocol):
 class AuthProvider(Protocol):
     """Validate a bearer token → ``Principal`` (or ``None`` if invalid).
 
-    OSS default = presence only (enough for a token-gated server); real providers come later."""
+    OSS default = presence only (enough for a token-gated server); real providers come later.
+
+    An implementation **may block** — a database lookup on every call is fine. The HTTP server calls
+    ``validate_token`` on a worker thread, off the event loop, so a slow check delays only its own
+    request. It must therefore be **thread-safe**: concurrent requests call it at the same time from
+    different threads. It runs in a copy of the request's context, so a contextvar it sets is not seen
+    by the caller; return everything the request needs on the ``Principal``."""
 
     def validate_token(self, token: str) -> Principal | None: ...
 
