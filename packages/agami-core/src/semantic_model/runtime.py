@@ -9364,16 +9364,62 @@ def _binding_shapes(candidates: list[MetricCandidate]) -> set:
     return {_shape(c.reduced) for c in candidates if c.reduced is not None}
 
 
+# The types a cast may name and still be read as presentation of the number inside it: decimals and
+# floating point. Not an integer type (it truncates on some engines and rounds on others), not MONEY
+# (rounds to the currency's places), not text, and not an unsigned type (a negative value errors).
+_PRESENTATION_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in (
+        "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256", "BIGDECIMAL", "DECFLOAT",
+        "FLOAT", "DOUBLE") if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+
+
+def _is_int_constant(node: Any) -> bool:
+    """An integer literal, possibly negative: `ROUND(x, 2)` and `ROUND(x, -3)`."""
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return isinstance(node, exp.Literal) and not node.is_string and node.this.isdigit()
+
+
+def _presentation_operand(node: "exp.Expression") -> "exp.Expression | None":
+    """The number `node` presents, when `node` only rounds it, casts it to a decimal or floating type,
+    or parenthesises it — None for anything else.
+
+    Fail-closed by allowlist: ROUND with at most a constant number of places and no mode (T-SQL's
+    third argument truncates, Snowflake's picks a rounding rule), and a plain CAST with no format or
+    safe flag. TRY_CAST is not one: it answers NULL where the cast fails. Arithmetic, another
+    function, or a ROUND whose places come from a column is a different number, and stays unmatched.
+    """
+    if isinstance(node, exp.Paren):
+        return node.this
+    if isinstance(node, exp.Round):
+        extra = {k for k, v in node.args.items() if v} - {"this", "decimals", "casts_non_integer_decimals"}
+        places = node.args.get("decimals")
+        return node.this if not extra and (places is None or _is_int_constant(places)) else None
+    if type(node) is exp.Cast:
+        extra = {k for k, v in node.args.items() if v} - {"this", "to"}
+        to = node.args.get("to")
+        return node.this if not extra and isinstance(to, exp.DataType) \
+            and to.this in _PRESENTATION_CAST_TYPES else None
+    return None
+
+
 def _lookup(reduced: "exp.Expression", index: dict) -> list:
-    """The candidates declaring `reduced`, looking through one ROUND wrapper.
+    """The candidates declaring `reduced`, looking through rounding and numeric casts.
 
     Rounding is presentation: `ROUND(<metric>, 1)` is still the metric, and a live run showed a
-    rounded rate reported as "not the agreed definition" beside the signed-off one it was.
+    rounded rate reported as "not the agreed definition" beside the signed-off one it was. So is a
+    cast to a decimal: Postgres has no ROUND(double precision, int), so a rate is written
+    `ROUND(<metric>::numeric, 3)`, and a receipt that lost the sign-off there lost it on the most
+    ordinary way of showing a rate. Peeled one wrapper at a time, outermost first, so the most
+    complete match wins (`_presentation_operand` says which wrappers qualify).
     """
-    cands = index.get(reduced)
-    if not cands and isinstance(reduced, exp.Round):
-        cands = index.get(reduced.this)
-    return cands or []
+    node: "exp.Expression | None" = reduced
+    while node is not None:
+        cands = index.get(node)
+        if cands:
+            return cands
+        node = _presentation_operand(node)
+    return []
 
 
 # ---------------------------------------------------------------------------
