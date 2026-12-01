@@ -96,6 +96,48 @@ class OrgResolver(Protocol):
     def resolve_org(self, ctx: object | None = None) -> Org: ...
 
 
+class OrgRefused(PermissionError):
+    """A resolver's refusal to place ONE tool call, carrying what the caller is told.
+
+    `rule` names the refusal on the activity log; `detail` says what was wrong and `remediation` what to
+    do. All three are sentences the caller reads, so they name nothing the caller could not already
+    see — never an org the caller does not reach. A plain `PermissionError` is accepted too and gets a
+    generic message.
+    """
+
+    def __init__(self, rule: str, detail: str, remediation: str) -> None:
+        super().__init__(detail)
+        self.rule = rule
+        self.detail = detail
+        self.remediation = remediation
+
+
+@runtime_checkable
+class CallOrgResolver(OrgResolver, Protocol):
+    """An ``OrgResolver`` that places EACH TOOL CALL in an organization the call names — multi-tenancy.
+
+    Optional: a resolver that has this method is what makes a deployment multi-tenant in core's eyes.
+    Then every tool except those marked ``org_free`` declares an ``org_id`` input, core takes it out
+    of the arguments before the handler runs, and asks this method which org the call runs as. The
+    answer scopes that one call — ``tools.current_org_id()`` reads it inside the handler — and is
+    stamped on the call's result and its activity row. A resolver without it (the OSS single-tenant
+    default) leaves every schema and every call exactly as before.
+
+    Why per call and not per request or per session: one client authorization can carry several
+    conversations at once, each about a different organization, so anything the server remembers
+    between calls — a selection, a session binding — is shared by all of them, last write wins. The
+    call is the only unit that belongs to one conversation.
+
+    ``principal`` is what the auth provider validated for this request (None if nothing was).
+    ``requested_org_id`` is the stripped ``org_id`` the call sent, or None when it sent none. Return
+    the ``Org`` the call runs as; raise ``OrgRefused`` (or any ``PermissionError``) to refuse it.
+    Never fall back to some other org when the requested one is unreachable. Called on the event loop,
+    so it must not block.
+    """
+
+    def resolve_call_org(self, principal: object | None, requested_org_id: str | None) -> Org: ...
+
+
 @runtime_checkable
 class AuthProvider(Protocol):
     """Validate a bearer token → ``Principal`` (or ``None`` if invalid).

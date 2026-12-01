@@ -25,6 +25,15 @@ below corresponds to one such version.
 
 ### Added
 
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.

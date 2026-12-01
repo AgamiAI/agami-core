@@ -25,6 +25,7 @@ import os
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,7 @@ from oss_adapters import (
     PresenceAuthProvider,
     SingleTenantOrgResolver,
 )
-from ports import Adapters, AuthProvider, Org, OrgResolver
+from ports import Adapters, AuthProvider, CallOrgResolver, Org, OrgRefused, OrgResolver
 from security_headers import SecurityHeaders
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -50,13 +51,17 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp
 from store import Store
 from tools import (
+    ORG_ID_PROPERTY,
     REPLY_SEPARATORS,
     SERVER_NAME,
     TOOLS,
+    _call_org_ctx,
     _current_org_ctx,
     bootstrap_paths,
     has_statement_limits_provider,
+    is_org_free,
     record_tool_call,
+    require_org_id,
     require_thread_id,
     reset_typed_outcome,
     resolved_org_id,
@@ -81,6 +86,21 @@ _actor_ctx: ContextVar[str | None] = ContextVar("agami_tool_actor", default=None
 # Set alongside `_actor_ctx` and for the same reason. None whenever the caller's auth has no session
 # notion (presence auth, a hand-minted bearer): consumers must read that as "no session", not an error.
 _session_ctx: ContextVar[str | None] = ContextVar("agami_tool_session", default=None)
+
+# The validated principal itself, for a multi-tenant resolver placing one tool call (`ports.CallOrgResolver`).
+# Set alongside `_actor_ctx` and for the same reason; read on the event loop in `_call_tool`.
+_principal_ctx: ContextVar[object | None] = ContextVar("agami_tool_principal", default=None)
+
+# The result field naming the organization a tool call ran as, on a multi-tenant deployment. Reserved
+# and server-injected, like `caller_identity`: always overwritten, never taken from the tool's own body.
+ORGANIZATION_FIELD = "organization"
+
+# The two rules a per-call org refusal is recorded under when the resolver gives none of its own.
+RULE_ORG_REQUIRED = "org_required"
+RULE_ORG_UNREACHABLE = "org_unreachable"
+
+# "Do not touch the organization field" — the single-tenant case, where results stay byte-identical.
+_UNSTAMPED: Any = object()
 
 
 def current_session_id() -> str | None:
@@ -365,7 +385,7 @@ async def _auth_server(request: Request) -> JSONResponse:
     )
 
 
-def _with_caller_identity(result_text: str, actor: str | None) -> str:
+def _with_caller_identity(result_text: str, actor: str | None, org: Any = _UNSTAMPED) -> str:
     """Stamp the authenticated caller's identity onto a tool result that is a JSON object, so the
     model resolving "my"/"me" in the next turn has somewhere to read who is asking (ACE-118) — the
     audit log was the only consumer of `_actor_ctx` before this.
@@ -406,6 +426,13 @@ def _with_caller_identity(result_text: str, actor: str | None) -> str:
     nothing to SET the field to, but a tool-supplied `caller_identity` still has to be REMOVED —
     returning the body unchanged would let that same spoofed key through precisely when there is no
     real identity to contradict it, which is the worst case for it to survive (Copilot review).
+
+    **`org` names the organization the call ran as**, on a multi-tenant deployment, under
+    `ORGANIZATION_FIELD` as `{org_id, org_name}` — the keys `list_organizations` uses — so the model
+    can say in its answer whose data it is, and a person can see it. One connector carries several
+    conversations, each about a different organization, so the answer has to say which one this was.
+    Same reserved-field rule as `caller_identity`: an `Org` overwrites, None strips a tool-supplied
+    value, and the default leaves the field alone, which is the single-tenant case.
     """
     try:
         body = json.loads(result_text)
@@ -418,19 +445,62 @@ def _with_caller_identity(result_text: str, actor: str | None) -> str:
             return result_text
     if not isinstance(body, dict):
         return result_text
+    changed = False
     if actor is None:
-        if "caller_identity" not in body:
-            return result_text
-        body = {k: v for k, v in body.items() if k != "caller_identity"}
+        if "caller_identity" in body:
+            body = {k: v for k, v in body.items() if k != "caller_identity"}
+            changed = True
     else:
         body["caller_identity"] = actor
+        changed = True
+    if org is not _UNSTAMPED:
+        if org is None:
+            if ORGANIZATION_FIELD in body:
+                body = {k: v for k, v in body.items() if k != ORGANIZATION_FIELD}
+                changed = True
+        else:
+            body[ORGANIZATION_FIELD] = {"org_id": org.id, "org_name": org.name}
+            changed = True
+    if not changed:
+        return result_text
     return json.dumps(body, separators=REPLY_SEPARATORS) + suffix
+
+
+def _org_refusal(exc: PermissionError, requested: str | None) -> str:
+    """The result for a tool call whose organization the resolver would not place, in the Envelope's
+    refusal shape so the activity log reads it as a refusal and the model as a repair.
+
+    The resolver's own sentences when it gave them (`ports.OrgRefused`); otherwise a generic pair that
+    names nothing beyond the id the caller itself sent."""
+    from guardrail import Refusal
+
+    if isinstance(exc, OrgRefused):
+        rule, detail, remediation = exc.rule, exc.detail, exc.remediation
+    elif requested is None:
+        rule = RULE_ORG_REQUIRED
+        detail = "this call named no organization, and it could not be placed in one"
+        remediation = "Call list_organizations and pass one of its org_id values as org_id."
+    else:
+        rule = RULE_ORG_UNREACHABLE
+        detail = f"this call named organization {requested[:64]!r}, which you cannot reach"
+        remediation = "Call list_organizations and pass one of its org_id values as org_id."
+    # `undetermined` for a call that named none — which org it was for was never determined — and
+    # `out_of_scope` for one that named an org outside the caller's reach.
+    reason = "undetermined" if requested is None else "out_of_scope"
+    body = {
+        "status": "refused",
+        "refusal": asdict(
+            Refusal(reason=reason, rule=rule, detail=detail, remediation=remediation)
+        ),
+    }
+    return json.dumps(body, separators=REPLY_SEPARATORS)
 
 
 def build_server(
     registry: dict | None = None,
     extra_instructions: str | None = None,
     visibility: Callable[[str], bool] | None = None,
+    org_resolver: OrgResolver | None = None,
 ):
     """A low-level MCP Server whose tool surface IS the given registry — list_tools / call_tool read
     from it, so HTTP advertises exactly what stdio does (no duplicate defs). Defaults to the shared
@@ -453,6 +523,11 @@ def build_server(
     SUBTRACTIVE ONLY. It filters the one shared registry; it never adds, renames, or reshapes a tool. A
     surviving tool's description and inputSchema pass through untouched, so a consumer cannot fork the
     surface into a private variant under cover of "visibility".
+
+    `org_resolver` makes the server multi-tenant PER CALL when it is a `ports.CallOrgResolver`: every
+    tool not marked `org_free` declares an optional `org_id`, and each call is placed in the org it
+    names (see `_call_tool`). Any other resolver, or None, changes nothing — not a schema, not a result.
+    Core reshaping its own surface here, like `require_thread_id`, not the subtractive hook above.
     """
     import mcp.types as mt
     from mcp.server.lowlevel import Server
@@ -467,6 +542,9 @@ def build_server(
     # it after would mean a hidden tool still had its schema rewritten, which is work for nothing.
     if thread_id_is_required():
         registry = require_thread_id(registry)
+    call_resolver = org_resolver if isinstance(org_resolver, CallOrgResolver) else None
+    if call_resolver is not None:
+        registry = require_org_id(registry)
 
     def _visible(name: str) -> bool:
         """Applied at BOTH seams. Listing alone would leave an unlisted tool callable by name, which is
@@ -523,20 +601,50 @@ def build_server(
             return _described(names)
         return await run_blocking(_described, names)
 
+    def _place_call(meta: dict, arguments: dict) -> tuple[dict, Any, str | None]:
+        """(arguments without `org_id`, the call's org or `_UNSTAMPED`, a refusal body or None).
+
+        Single-tenant, or an `org_free` tool: the arguments untouched and nothing to stamp. Otherwise
+        `org_id` is taken out BEFORE anything beneath sees it — the handler never receives an input it
+        did not declare — and the resolver places the call. Runs on the loop: the resolver's contract
+        is that this does not block."""
+        if call_resolver is None or is_org_free(meta):
+            return arguments, _UNSTAMPED, None
+        sent = arguments.get(ORG_ID_PROPERTY)
+        rest = {k: v for k, v in arguments.items() if k != ORG_ID_PROPERTY}
+        requested = sent.strip() if isinstance(sent, str) and sent.strip() else None
+        try:
+            org = call_resolver.resolve_call_org(_principal_ctx.get(), requested)
+        except PermissionError as exc:
+            return rest, None, _org_refusal(exc, requested)
+        return rest, org, None
+
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict) -> list:
         meta = registry.get(name)
+        if meta is None:
+            raise ValueError(f"Unknown tool: {name}")
+        handler_ctx = contextvars.copy_context()
+        arguments, call_org, org_refusal = _place_call(meta, arguments or {})
+        if call_org is not _UNSTAMPED and call_org is not None:
+            # Into the context THIS call's handler runs in, never the request's: two calls in flight on
+            # one connection, each naming a different org, must each see only their own.
+            handler_ctx.run(_current_org_ctx.set, call_org.id)
+            handler_ctx.run(_call_org_ctx.set, call_org)
         # A hidden tool answers as an ABSENT one, not as a refused one: the same `Unknown tool` a typo
         # gets. Distinguishing them would turn the list into an oracle — a caller could enumerate what
         # exists but is withheld, which is the fact hiding it was meant to keep.
-        if meta is None or not _visible(name):
+        #
+        # Asked in the call's own context, so a predicate that reads the org reads the one this call
+        # runs as. A call the resolver refused is asked under the request's org, and a tool hidden
+        # there is still absent — so the org refusal below never confirms that a hidden tool exists.
+        if not handler_ctx.run(_visible, name):
             raise ValueError(f"Unknown tool: {name}")
         # Record every tool call to the admin activity log — timed, attributed to the authenticated
         # actor, never allowed to break the tool (logging is best-effort + double-guarded).
         started = time.monotonic()
         result_text = None
         raised = False
-        handler_ctx = contextvars.copy_context()
         # Cleared inside the context we own, before the handler can run. `copy_context()`
         # copies whatever is current, so a verdict published by an earlier call would be
         # inherited here and read back as THIS tool's outcome — and a tool that never
@@ -567,7 +675,11 @@ def build_server(
             actor = _actor_ctx.get()
 
             def _run_and_stamp() -> str:
-                return _with_caller_identity(meta["handler"](arguments or {}), actor)
+                # A refused placement never reaches the handler: it is the call's whole result.
+                text = org_refusal if org_refusal is not None else meta["handler"](arguments)
+                if call_org is _UNSTAMPED:
+                    return _with_caller_identity(text, actor)
+                return _with_caller_identity(text, actor, call_org)
 
             result_text = await run_blocking(handler_ctx.run, _run_and_stamp)
             return [mt.TextContent(type="text", text=result_text)]
@@ -602,6 +714,9 @@ def build_server(
                 # tool that does not speak the Envelope, which means "derive it the way you always
                 # have" — so those tools keep the body parse and nothing about them changes.
                 **typed_outcome_overrides(handler_ctx),
+                # The org this call ran as, stated rather than re-read: `record_tool_call` runs in a copy
+                # of the REQUEST's context, which holds the request's org and not this call's.
+                **({"org_id": call_org.id} if call_org not in (_UNSTAMPED, None) else {}),
             )
 
     return server
@@ -686,6 +801,10 @@ def create_app(
         # failure than refusing at construction.
         if "read_only" in meta and not isinstance(meta["read_only"], bool):
             raise ValueError(f"extra tool {tool_name!r} read_only must be a bool")
+        # Same reason, and a worse failure if ignored: a string "true" would leave a tool the consumer
+        # meant to exempt declaring `org_id` and refused for every multi-org caller who omits it.
+        if "org_free" in meta and not isinstance(meta["org_free"], bool):
+            raise ValueError(f"extra tool {tool_name!r} org_free must be a bool")
     # Merge the consumer's extra tools over a COPY of TOOLS — the module global is never mutated.
     registry = {**TOOLS, **(extra_tools or {})}
     session_manager = StreamableHTTPSessionManager(
@@ -696,6 +815,7 @@ def create_app(
             registry,
             extra_instructions=extra_instructions,
             visibility=getattr(adapters, "tool_visibility", None),
+            org_resolver=adapters.org_resolver,
         ),
         json_response=True,
         stateless=True,
@@ -711,12 +831,14 @@ def create_app(
         token = _actor_ctx.set(getattr(principal, "subject", None))
         org_token = _current_org_ctx.set(_org_id_from_scope(scope))
         session_token = _session_ctx.set(_normalized_session(principal))
+        principal_token = _principal_ctx.set(principal)
         try:
             await session_manager.handle_request(scope, receive, send)
         finally:
             _actor_ctx.reset(token)
             _current_org_ctx.reset(org_token)
             _session_ctx.reset(session_token)
+            _principal_ctx.reset(principal_token)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):

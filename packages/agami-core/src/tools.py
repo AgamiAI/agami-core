@@ -945,6 +945,22 @@ def _current_org_id() -> str:
 # store), and the request never reaches the handler — only this contextvar does.
 current_org_id = _current_org_id
 
+# The organization THIS TOOL CALL named and the resolver placed it in, under a multi-tenant resolver
+# (`ports.CallOrgResolver`). The transport sets it, together with `_current_org_ctx`, inside the context
+# the one handler runs in — never on the request — so two calls in flight on one connection each see
+# their own. None outside such a call: on a single-tenant deployment, on an `org_free` tool, and on
+# every path that is not an MCP tool call.
+_call_org_ctx: ContextVar[Any] = ContextVar("agami_call_org", default=None)
+
+
+def current_call_org() -> Any:
+    """The `ports.Org` this tool call named and was placed in, or None when the call named none.
+
+    Distinct from `current_org_id`, which always answers: that one falls back to the request's org and
+    then the deployment's. A consumer that must not guess — a check that would otherwise read a
+    remembered selection — asks this instead, and treats None as "not inside a per-call org"."""
+    return _call_org_ctx.get()
+
 
 def _credential_org_id() -> str:
     """The org that selects WAREHOUSE CREDENTIALS — deliberately NOT always the row-scoping org.
@@ -5461,6 +5477,62 @@ def require_thread_id(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str
                 **schema,
                 "properties": {**properties, "thread_id": {"pattern": r"\S", **prop}},
                 "required": required if "thread_id" in required else [*required, "thread_id"],
+            },
+        }
+    return out
+
+
+#: The input every org-scoped tool declares under a multi-tenant resolver, and the key core takes out of
+#: a call's arguments before its handler runs.
+ORG_ID_PROPERTY = "org_id"
+_ORG_ID_PROP = {
+    "type": "string",
+    "description": "The organization this call is for: an org_id from list_organizations. Send it on "
+    "every call; it may be left out only when list_organizations returns exactly one organization.",
+}
+
+
+def is_org_free(meta: dict[str, Any]) -> bool:
+    """Whether a tool concerns no organization, so it neither declares nor is scoped by `org_id`.
+
+    Opt-in by the literal `True`, like `read_only`: a tool is org-scoped unless its author said
+    otherwise, so a new tool that forgot to say is placed in an org rather than run in none."""
+    return meta.get("org_free") is True
+
+
+def require_org_id(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Return `registry` with an optional `org_id` input on every tool that is not `org_free`.
+
+    Applied by the transport only under a multi-tenant resolver (`ports.CallOrgResolver`); a
+    single-tenant deployment never calls this, so its schemas stay byte-identical.
+
+    **Optional, not required.** The MCP SDK validates arguments against the listed schema before
+    dispatch, and a client keeps the definitions it fetched until the person reconnects. Required
+    would answer every call from such a client with "Input validation error" — including callers who
+    reach one organization and have nothing to choose. Optional lets the resolver decide: one
+    reachable org needs no `org_id`; several, and a call naming none is refused with a remediation.
+
+    Copy-on-write, like `require_thread_id`: `TOOLS` is never mutated. A tool that already declares
+    its own `org_id` and is not `org_free` is refused at construction — the transport would take that
+    argument away from it, so the tool would silently stop receiving it.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for name, meta in registry.items():
+        if is_org_free(meta):
+            out[name] = meta
+            continue
+        schema = meta.get("inputSchema") or {}
+        properties = schema.get("properties") or {}
+        if ORG_ID_PROPERTY in properties:
+            raise ValueError(
+                f"tool {name!r} declares its own {ORG_ID_PROPERTY!r}; under a multi-tenant resolver core "
+                f"owns that input. Mark the tool org_free if its org_id means something else."
+            )
+        out[name] = {
+            **meta,
+            "inputSchema": {
+                **schema,
+                "properties": {**properties, ORG_ID_PROPERTY: dict(_ORG_ID_PROP)},
             },
         }
     return out

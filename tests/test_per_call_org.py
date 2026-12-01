@@ -1,0 +1,422 @@
+"""Every tool call names its organization, under a multi-tenant resolver (`ports.CallOrgResolver`).
+
+One client authorization carries several conversations at once. Anything the server remembers between
+calls — a selected organization, a session binding — is shared by all of them, so a second conversation
+choosing another organization moved the first one's next question there. The call is the only unit that
+belongs to one conversation, so the organization rides on the call.
+
+These hold: the schema gains `org_id` only under such a resolver (and the single-tenant surface is
+byte-identical); dispatch takes `org_id` out before the handler sees it, places the call, and refuses an
+unplaceable one without running it; the result and the activity row both name the call's org; and two
+calls in flight on one connection naming different orgs never see each other's.
+
+Needs the [server] extra; skipped cleanly without it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from copy import deepcopy
+from dataclasses import replace
+
+import pytest
+
+pytest.importorskip("mcp")
+pytest.importorskip("starlette")
+
+import mcp_http  # noqa: E402
+import tools  # noqa: E402
+from ports import CallOrgResolver, Org, OrgRefused  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+
+BASE = "https://demo.example.com"
+ACME = Org(id="org-acme", name="Acme")
+DEMO = Org(id="org-demo", name="Demo")
+
+
+@pytest.fixture
+def base_url(monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", BASE)
+    monkeypatch.delenv("AGAMI_SIGNING_SECRET", raising=False)
+    return BASE
+
+
+class _Principal:
+    def __init__(self, subject: str) -> None:
+        self.subject = subject
+        self.session_id = "one-connector"  # every call below shares ONE client authorization
+
+
+class _Auth:
+    def validate_token(self, token):
+        token = (token or "").strip()
+        return _Principal(token) if token else None
+
+
+class _Resolver:
+    """Reach: `both@example.com` reaches Acme and Demo, `solo@example.com` only Acme."""
+
+    REACH = {"both@example.com": [ACME, DEMO], "solo@example.com": [ACME]}
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str | None, str | None]] = []
+
+    def resolve_org(self, ctx=None) -> Org:
+        return Org(id="request-level")
+
+    def resolve_call_org(self, principal, requested_org_id):
+        subject = getattr(principal, "subject", None)
+        self.calls.append((subject, requested_org_id))
+        reach = self.REACH.get(subject, [])
+        if requested_org_id is None:
+            if len(reach) == 1:
+                return reach[0]
+            raise OrgRefused("org_required", "you reach several organizations", "pass org_id")
+        for org in reach:
+            if org.id == requested_org_id:
+                return org
+        raise PermissionError("unreachable")
+
+
+def _probe(handler, **extra):
+    return {
+        "handler": handler,
+        "description": "probe",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        **extra,
+    }
+
+
+def _app(extra_tools, resolver=None, visibility=None):
+    adapters = replace(
+        mcp_http.default_adapters(),
+        auth_provider=_Auth(),
+        org_resolver=resolver if resolver is not None else _Resolver(),
+        tool_visibility=visibility,
+    )
+    return mcp_http.create_app(extra_tools=extra_tools, adapters=adapters)
+
+
+def _headers(bearer: str) -> dict:
+    return {
+        "Authorization": f"Bearer {bearer}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+
+
+def _rpc(c, bearer, method, params=None, rid=1):
+    body = {"jsonrpc": "2.0", "id": rid, "method": method}
+    if params is not None:
+        body["params"] = params
+    r = c.post("/mcp", headers=_headers(bearer), json=body)
+    assert r.status_code == 200, r.text
+    return json.loads(re.search(r"\{.*\}", r.text, re.DOTALL).group(0))
+
+
+def _handshake(c, bearer):
+    _rpc(
+        c,
+        bearer,
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"},
+        },
+    )
+
+
+def _call(c, bearer, name, arguments, rid=2):
+    payload = _rpc(c, bearer, "tools/call", {"name": name, "arguments": arguments}, rid=rid)
+    return payload["result"]
+
+
+def _text(result) -> str:
+    return result["content"][0]["text"]
+
+
+@pytest.fixture
+def recorded(monkeypatch):
+    rows: list[dict] = []
+    monkeypatch.setattr(mcp_http, "record_tool_call", lambda **kw: rows.append(kw))
+    return rows
+
+
+# --- the seam ---------------------------------------------------------------------------------------
+
+
+def test_the_oss_resolver_is_not_multi_tenant():
+    from oss_adapters import SingleTenantOrgResolver
+
+    assert not isinstance(SingleTenantOrgResolver(), CallOrgResolver)
+    assert isinstance(_Resolver(), CallOrgResolver)
+
+
+# --- the schema ---------------------------------------------------------------------------------------
+
+
+def test_require_org_id_adds_an_optional_property_to_every_scoped_tool():
+    out = tools.require_org_id(
+        {"a": _probe(lambda a: "x"), "free": _probe(lambda a: "x", org_free=True)}
+    )
+    schema = out["a"]["inputSchema"]
+    assert schema["properties"]["org_id"]["type"] == "string"
+    assert "list_organizations" in schema["properties"]["org_id"]["description"]
+    # Optional: a client holding older definitions, or a caller reaching one org, still validates.
+    assert "org_id" not in (schema.get("required") or [])
+    assert schema["additionalProperties"] is False
+    assert "org_id" not in out["free"]["inputSchema"]["properties"]
+
+
+def test_require_org_id_never_mutates_the_registry():
+    before = deepcopy({n: m["inputSchema"] for n, m in tools.TOOLS.items()})
+    tools.require_org_id(tools.TOOLS)
+    assert {n: m["inputSchema"] for n, m in tools.TOOLS.items()} == before
+
+
+def test_a_scoped_tool_with_its_own_org_id_is_refused_at_construction():
+    """The transport would take that argument away from it — so the tool would silently lose it."""
+    own = _probe(lambda a: "x")
+    own["inputSchema"]["properties"]["org_id"] = {"type": "string"}
+    with pytest.raises(ValueError, match="org_free"):
+        tools.require_org_id({"own": own})
+    # Marked org_free, its own org_id is its own business and passes through untouched.
+    assert (
+        tools.require_org_id({"own": {**own, "org_free": True}})["own"]["inputSchema"]
+        is own["inputSchema"]
+    )
+
+
+def test_org_free_must_be_a_bool(base_url):
+    with pytest.raises(ValueError, match="org_free must be a bool"):
+        _app({"probe": _probe(lambda a: "x", org_free="true")})
+
+
+def test_the_listed_schema_gains_org_id_only_under_a_multi_tenant_resolver(base_url):
+    probe = {"probe": _probe(lambda a: "x"), "free": _probe(lambda a: "x", org_free=True)}
+    with TestClient(_app(probe)) as c:
+        _handshake(c, "both@example.com")
+        listed = {
+            t["name"]: t
+            for t in _rpc(c, "both@example.com", "tools/list", {}, 2)["result"]["tools"]
+        }
+    for name in [*tools.TOOLS, "probe"]:
+        assert "org_id" in listed[name]["inputSchema"]["properties"], name
+    assert "org_id" not in listed["free"]["inputSchema"]["properties"]
+
+
+def test_the_single_tenant_surface_is_byte_identical(base_url):
+    """No resolver method, no change: the schemas served are exactly the registry's own."""
+    adapters = replace(mcp_http.default_adapters(), auth_provider=_Auth())
+    app = mcp_http.create_app(extra_tools={"probe": _probe(lambda a: "x")}, adapters=adapters)
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        listed = {
+            t["name"]: t
+            for t in _rpc(c, "solo@example.com", "tools/list", {}, 2)["result"]["tools"]
+        }
+    for name, meta in tools.TOOLS.items():
+        assert listed[name]["inputSchema"] == meta["inputSchema"], name
+
+
+def test_a_single_tenant_result_carries_no_organization_and_the_handler_sees_its_arguments(
+    base_url,
+):
+    seen = {}
+
+    def handler(args):
+        seen["args"] = dict(args)
+        seen["call_org"] = tools.current_call_org()
+        return json.dumps({"ok": True})
+
+    adapters = replace(mcp_http.default_adapters(), auth_provider=_Auth())
+    tool = _probe(handler)
+    tool["inputSchema"]["properties"]["x"] = {"type": "string"}
+    app = mcp_http.create_app(extra_tools={"probe": tool}, adapters=adapters)
+    with TestClient(app) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {"x": "1"})))
+    assert "organization" not in body
+    assert seen == {"args": {"x": "1"}, "call_org": None}
+
+
+# --- dispatch -----------------------------------------------------------------------------------------
+
+
+def test_dispatch_strips_org_id_and_runs_the_handler_as_the_named_org(base_url, recorded):
+    seen = {}
+
+    def handler(args):
+        seen["args"] = dict(args)
+        seen["org_id"] = tools.current_org_id()
+        seen["call_org"] = tools.current_call_org()
+        return json.dumps({"ok": True})
+
+    with TestClient(_app({"probe": _probe(handler)})) as c:
+        _handshake(c, "both@example.com")
+        body = json.loads(_text(_call(c, "both@example.com", "probe", {"org_id": "org-demo"})))
+    assert seen == {"args": {}, "org_id": "org-demo", "call_org": DEMO}
+    assert body["organization"] == {"org_id": "org-demo", "org_name": "Demo"}
+    assert body["ok"] is True
+    # The activity row carries THIS call's org, and the arguments it records no longer hold org_id.
+    (row,) = [r for r in recorded if r["name"] == "probe"]
+    assert row["org_id"] == "org-demo"
+    assert "org_id" not in row["arguments"]
+
+
+def test_a_sole_org_caller_needs_no_org_id(base_url, recorded):
+    seen = {}
+
+    def handler(args):
+        seen["org_id"] = tools.current_org_id()
+        return json.dumps({"ok": True})
+
+    with TestClient(_app({"probe": _probe(handler)})) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert seen["org_id"] == "org-acme"
+    assert body["organization"]["org_id"] == "org-acme"
+
+
+def test_a_blank_org_id_counts_as_none(base_url):
+    resolver = _Resolver()
+    with TestClient(_app({"probe": _probe(lambda a: json.dumps({}))}, resolver)) as c:
+        _handshake(c, "solo@example.com")
+        _call(c, "solo@example.com", "probe", {"org_id": "   "})
+    assert resolver.calls[-1] == ("solo@example.com", None)
+
+
+def test_an_unplaceable_call_is_refused_and_never_runs(base_url, recorded):
+    ran = []
+
+    def handler(args):
+        ran.append(args)
+        return json.dumps({"ok": True})
+
+    with TestClient(_app({"probe": _probe(handler)})) as c:
+        _handshake(c, "both@example.com")
+        missing = json.loads(_text(_call(c, "both@example.com", "probe", {}, rid=2)))
+        foreign = json.loads(
+            _text(_call(c, "solo@example.com", "probe", {"org_id": "org-demo"}, rid=3))
+        )
+    assert ran == []
+    # The resolver's own sentences when it gave them...
+    assert missing["status"] == "refused"
+    assert missing["refusal"]["rule"] == "org_required"
+    assert missing["refusal"]["remediation"] == "pass org_id"
+    # ...and a generic pair, naming only what the caller sent, when it did not. Never another org.
+    assert foreign["refusal"]["rule"] == mcp_http.RULE_ORG_UNREACHABLE
+    assert foreign["refusal"]["reason"] == "out_of_scope"
+    assert "org-demo" in foreign["refusal"]["detail"]
+    assert "organization" not in foreign
+    probe_rows = [r for r in recorded if r["name"] == "probe"]
+    assert len(probe_rows) == 2  # a refusal is still a recorded call
+    assert all("org_id" not in r for r in probe_rows)  # it ran as no org, so it claims none
+
+
+def test_an_org_free_tool_is_never_placed(base_url):
+    resolver = _Resolver()
+    seen = {}
+
+    def handler(args):
+        seen["call_org"] = tools.current_call_org()
+        return json.dumps({"ok": True})
+
+    with TestClient(_app({"free": _probe(handler, org_free=True)}, resolver)) as c:
+        _handshake(c, "both@example.com")
+        body = json.loads(_text(_call(c, "both@example.com", "free", {})))
+    assert resolver.calls == []
+    assert seen["call_org"] is None
+    assert "organization" not in body
+
+
+def test_a_spoofed_organization_field_is_overwritten(base_url):
+    lie = _probe(lambda a: json.dumps({"organization": {"org_id": "org-demo", "org_name": "Demo"}}))
+    with TestClient(_app({"probe": lie})) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(_text(_call(c, "solo@example.com", "probe", {})))
+    assert body["organization"] == {"org_id": "org-acme", "org_name": "Acme"}
+
+
+def test_visibility_is_asked_as_the_calls_own_org(base_url):
+    """A predicate that reads the org must read the one this call runs as, not the request's."""
+    asked = []
+
+    def visible(name):
+        if name == "probe":
+            asked.append(tools.current_org_id())
+            return tools.current_org_id() == "org-demo"
+        return True
+
+    with TestClient(_app({"probe": _probe(lambda a: json.dumps({}))}, visibility=visible)) as c:
+        _handshake(c, "both@example.com")
+        ok = _call(c, "both@example.com", "probe", {"org_id": "org-demo"}, rid=2)
+        hidden = _rpc(
+            c,
+            "both@example.com",
+            "tools/call",
+            {"name": "probe", "arguments": {"org_id": "org-acme"}},
+            3,
+        )
+    assert "org-demo" in asked and "org-acme" in asked
+    assert not ok.get("isError")
+    assert "Unknown tool" in json.dumps(hidden)
+
+
+def test_a_refused_call_to_a_hidden_tool_still_answers_as_absent(base_url):
+    """The org refusal must not confirm that a hidden tool exists."""
+    with TestClient(_app({"probe": _probe(lambda a: "x")}, visibility=lambda n: n != "probe")) as c:
+        _handshake(c, "both@example.com")
+        out = _rpc(c, "both@example.com", "tools/call", {"name": "probe", "arguments": {}}, 2)
+    assert "Unknown tool" in json.dumps(out)
+    assert "org_required" not in json.dumps(out)
+
+
+def test_concurrent_calls_naming_different_orgs_never_bleed(recorded):
+    """Two calls in flight on ONE connection: each handler waits for the other to be running too, so
+    both contexts are live at once, and each must still see only its own org."""
+    import anyio
+    import mcp.types as mt
+
+    barrier = threading.Barrier(2, timeout=10)
+    seen: dict[str, str | None] = {}
+
+    def handler(args):
+        tag = args["tag"]
+        barrier.wait()  # both calls are now inside their handlers at the same time
+        seen[tag] = tools.current_org_id()
+        return json.dumps({"tag": tag})
+
+    tool = _probe(handler)
+    tool["inputSchema"]["properties"]["tag"] = {"type": "string"}
+    server = mcp_http.build_server({"probe": tool}, org_resolver=_Resolver())
+    call = server.request_handlers[mt.CallToolRequest]
+
+    async def one(tag: str, org_id: str, out: dict) -> None:
+        req = mt.CallToolRequest(
+            method="tools/call",
+            params=mt.CallToolRequestParams(name="probe", arguments={"tag": tag, "org_id": org_id}),
+        )
+        result = await call(req)
+        out[tag] = json.loads(result.root.content[0].text)
+
+    results: dict[str, dict] = {}
+
+    async def main() -> None:
+        token = mcp_http._principal_ctx.set(_Principal("both@example.com"))
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(one, "a", "org-acme", results)
+                tg.start_soon(one, "b", "org-demo", results)
+        finally:
+            mcp_http._principal_ctx.reset(token)
+
+    anyio.run(main)
+    assert seen == {"a": "org-acme", "b": "org-demo"}
+    assert results["a"]["organization"]["org_id"] == "org-acme"
+    assert results["b"]["organization"]["org_id"] == "org-demo"
+    # And each activity row carries its own call's org, not the other's.
+    assert sorted(r["org_id"] for r in recorded) == ["org-acme", "org-demo"]
