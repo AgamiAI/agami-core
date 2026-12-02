@@ -61,6 +61,7 @@ from guardrail import (
     RECEIPT_GOVERNANCE_DISABLED,
     RECEIPT_NO_MODEL,
     RULE_AUDIT_UNAVAILABLE,
+    RULE_STORE_UNAVAILABLE,
     Envelope,
     Failure,
     Receipt,
@@ -4486,6 +4487,31 @@ def _record_execution(
         # Keyed on the RULE rather than on a flag threaded down from the gate: the rule is the fact,
         # a flag would be a second way to say it, and the two could disagree.
         return
+    if refusal is not None and refusal.rule == RULE_STORE_UNAVAILABLE:
+        # The store failed while the model was read, so this write is likely to fail the same way.
+        # Attempted, because the store may be back by now and the refusal is worth keeping; not
+        # load-bearing, because nothing ran — the rule principle 7 enforces is "no answer without a
+        # record", and a refusal is not an answer. Raising here would turn the "busy, try again"
+        # refusal into an error at the serializer, as `audit_unavailable` would without its skip.
+        try:
+            _write_query_record(env, sql=sql, profile=profile, args=args, row_count=row_count)
+        except Exception as exc:
+            _LOG.warning("query-execution audit write for store_unavailable failed: %s",
+                         type(exc).__name__)
+        return
+    _write_query_record(env, sql=sql, profile=profile, args=args, row_count=row_count)
+
+
+def _write_query_record(
+    env: Envelope,
+    *,
+    sql: str | None,
+    profile: str | None,
+    args: dict[str, Any] | None,
+    row_count: int,
+) -> None:
+    """The body of `_record_execution`: build the row from the Envelope and write it."""
+    refusal = env.refusal
     stored_sql, sql_truncated = _bounded_audit_sql(sql or "")
     # The RAW driver text, for the operator only — the caller's `failure.message` is the classified
     # value-free sentence and stays that way. Present only when the chokepoint ran in THIS process:
@@ -5442,7 +5468,14 @@ def _record_tool_call(rec: dict[str, Any]) -> None:
             DbActivitySink(store).record_tool_call(ToolCallRecord(**rec))
         finally:
             store.close()
-    except Exception:
+    except Exception as exc:
+        # `store_unavailable` is best-effort here for the reason `_record_execution` gives: the
+        # store already failed this call, nothing ran, and raising from the transport's `finally`
+        # would replace the "busy, try again" refusal with a transport error.
+        if rec.get("error_kind") == RULE_STORE_UNAVAILABLE:
+            _LOG.warning("tool-call audit write for store_unavailable failed: %s",
+                         type(exc).__name__)
+            return
         if _audit_is_load_bearing():
             raise
         _LOG.warning("tool-call audit write failed; the answer is unaffected", exc_info=True)

@@ -67,6 +67,10 @@ def test_the_instructions_forbid_mental_arithmetic_on_the_table():
         ("_leading__double_", "Leading double"),
         ("total", "total"),
         ("COUNT(*)", "COUNT(*)"),
+        ("SUM(amount_usd)", "SUM(amount_usd)"),
+        ("'not_paid'", "'not_paid'"),
+        ("o.claim_count", "o.claim_count"),
+        ("2024_total", "2024_total"),
         ("___", "___"),
     ],
 )

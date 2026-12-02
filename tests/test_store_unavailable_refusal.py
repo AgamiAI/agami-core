@@ -147,3 +147,72 @@ def test_a_database_never_migrated_is_not_called_busy(tmp_path, monkeypatch):
 
     assert verdict.rule == guardrail.RULE_MODEL_UNAVAILABLE
     assert len(calls) == 1
+
+
+def test_a_store_that_stays_down_still_returns_the_refusal_through_the_tool(tmp_path, monkeypatch):
+    """Copilot on #744: the audit preflight passes, then the store fails for both model reads and
+    for the audit writes after them. The caller must get `store_unavailable`, not an error from the
+    query row (`_record_execution`) or the tool-call row the transport writes (`record_tool_call`)."""
+    import json
+
+    import tools
+
+    # A path that cannot be opened: sqlite raises "unable to open database file" on every connect.
+    monkeypatch.setenv("AGAMI_DB_URL", "sqlite://" + str(tmp_path / "missing" / "app.db"))
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path / "no_disk"))
+    monkeypatch.setattr(execute_sql, "_STORE_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(execute_sql, "_audit_store_reachable", lambda: True)
+
+    class _Never:
+        def execute(self, *a, **k):
+            raise AssertionError("the statement ran with no model")
+
+    tools.set_injected_executor(_Never())
+    try:
+        body = tools.tool_execute_sql({"sql": "SELECT id FROM orders", "datasource": "acme"})
+        tools.record_tool_call(
+            name="execute_sql",
+            arguments={"sql": "SELECT id FROM orders"},
+            result_text=body,
+            execution_ms=1,
+            actor=None,
+        )
+    finally:
+        tools.set_injected_executor(None)
+
+    parsed = json.loads(body)
+    assert parsed["status"] == "refused"
+    assert parsed["refusal"]["rule"] == guardrail.RULE_STORE_UNAVAILABLE
+
+
+def test_a_store_unavailable_refusal_is_recorded_when_the_store_is_back(hosted, monkeypatch):
+    """Best-effort is still an attempt: a store that recovered keeps the refusal's row."""
+    import tools
+
+    env = guardrail.Envelope(
+        status="refused",
+        refusal=guardrail.refuse(guardrail.RULE_STORE_UNAVAILABLE, detail="d", remediation="r"),
+        audit_id="b" * 32,
+    )
+    tools._emit(env, sql="SELECT id FROM orders", execution_ms=None, profile="acme")
+
+    store = Store.from_env()
+    try:
+        rows = store.query("SELECT rule FROM query_executions")
+    finally:
+        store.close()
+    assert [r["rule"] for r in rows] == [guardrail.RULE_STORE_UNAVAILABLE]
+
+
+def test_any_other_refusal_still_fails_loudly_when_its_row_cannot_be_written(tmp_path, monkeypatch):
+    """The exemption is one rule wide: a served `read_only` refusal whose row is lost still raises."""
+    import tools
+
+    monkeypatch.setenv("AGAMI_DB_URL", "sqlite://" + str(tmp_path / "missing" / "app.db"))
+    env = guardrail.Envelope(
+        status="refused",
+        refusal=guardrail.refuse(guardrail.RULE_READ_ONLY, detail="d", remediation="r"),
+        audit_id="c" * 32,
+    )
+    with pytest.raises(Exception):
+        tools._emit(env, sql="DROP TABLE orders", execution_ms=None, profile="acme")

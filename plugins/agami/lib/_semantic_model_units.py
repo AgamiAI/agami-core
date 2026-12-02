@@ -325,13 +325,17 @@ def format_rows(headers: list[str], rows: list[list], units: Optional[dict] = No
     return [[_fmt(i, c) for i, c in enumerate(r)] for r in rows]
 
 
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def humanize_header(header: str) -> str:
     """A SQL alias as a person reads it: `claim_count` → `Claim count`.
 
-    Only snake_case is rewritten, and only the first letter is raised: an alias with no underscore
-    may be an expression (`COUNT(*)`) or a deliberate spelling, and lowering the rest would turn
+    Only an identifier-shaped snake_case name is rewritten, and only its first letter is raised.
+    An unaliased expression (`SUM(amount_usd)`) or literal (`'not_paid'`) is shown as written:
+    rewriting inside it would misquote what the query computed. Lowering the rest would turn
     `ARR_by_region` into `Arr by region`."""
-    if "_" not in header:
+    if "_" not in header or not _IDENTIFIER.fullmatch(header):
         return header
     words = " ".join(w for w in header.split("_") if w)
     return words[:1].upper() + words[1:] if words else header
