@@ -34,6 +34,7 @@ PKG_SRC = REPO_ROOT / "packages" / "agami-core" / "src"
 if str(PKG_SRC) not in sys.path:
     sys.path.insert(0, str(PKG_SRC))
 
+import store as store_mod  # noqa: E402
 from store import Store  # noqa: E402
 
 URL = "postgresql://someone@example.test/db"
@@ -100,8 +101,9 @@ def fake_psycopg2(monkeypatch):
     module.InterfaceError = _InterfaceError
     module.OperationalError = _OperationalError
 
-    def connect(url):
+    def connect(url, **kwargs):
         conn = _Conn()
+        conn.connect_kwargs = kwargs
         opened.append(conn)
         return conn
 
@@ -144,7 +146,7 @@ def test_the_statement_reaches_the_new_connection_not_the_dead_one(fake_psycopg2
 def test_a_reconnect_is_attempted_once_not_in_a_loop(fake_psycopg2, monkeypatch):
     """A provider that is genuinely down must surface as an error, not spin."""
     module = sys.modules["psycopg2"]
-    monkeypatch.setattr(module, "connect", lambda url: _Conn(dead=True))
+    monkeypatch.setattr(module, "connect", lambda url, **kw: _Conn(dead=True))
     store = _store(_Conn(dead=True))
 
     with pytest.raises(_InterfaceError):
@@ -157,7 +159,7 @@ def test_a_connection_that_cannot_be_reopened_raises_the_original_failure(
     """The database being unreachable is a real error and must not be disguised as anything else."""
     module = sys.modules["psycopg2"]
 
-    def refuse(url):
+    def refuse(url, **kwargs):
         raise _OperationalError("could not connect to server")
 
     monkeypatch.setattr(module, "connect", refuse)
@@ -364,3 +366,33 @@ def test_releasing_the_lock_allows_reconnecting_again(fake_psycopg2):
 
     store.execute("SELECT 1")
     assert len(fake_psycopg2) == 1
+
+
+# --- a connect that cannot hang (launch review I1) -------------------------------------------------
+
+
+def test_a_postgres_connect_carries_a_timeout(fake_psycopg2):
+    """Without one, a burst that fills the server's connection slots leaves every request waiting on
+    a socket rather than failing in time to be retried."""
+    Store.connect(URL)
+
+    assert fake_psycopg2[0].connect_kwargs == {"connect_timeout": store_mod.PG_CONNECT_TIMEOUT_S}
+
+
+def test_a_reconnect_carries_the_timeout_too(fake_psycopg2):
+    store = _store(_Conn(dead=True))
+    store.query("SELECT 1 AS ok")
+
+    assert fake_psycopg2[0].connect_kwargs == {"connect_timeout": store_mod.PG_CONNECT_TIMEOUT_S}
+
+
+def test_a_timeout_in_the_url_is_the_operators_and_is_kept(fake_psycopg2):
+    Store.connect(URL + "?connect_timeout=3")
+
+    assert fake_psycopg2[0].connect_kwargs == {}
+
+
+def test_connect_timeout_inside_a_password_is_not_mistaken_for_the_setting(fake_psycopg2):
+    Store.connect("postgresql://someone:connect_timeout@example.test/db")
+
+    assert fake_psycopg2[0].connect_kwargs == {"connect_timeout": store_mod.PG_CONNECT_TIMEOUT_S}

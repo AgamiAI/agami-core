@@ -117,6 +117,12 @@ RULE_STALE_MODEL = "stale_model"
 # `get_prompt_examples`; an id it returned is the one thing a client cannot supply without calling
 # it. Decided from two store reads and no model, so PRE_MODEL; declared locally like the two above.
 RULE_EXAMPLE_REQUIRED = "example_required"
+# The store that holds the semantic model could not be reached, after one retry (launch review I2).
+# Kept apart from `model_unavailable`, which means "no model is deployed for this datasource": a
+# database outage reported as that sent people to deploy a model that was already there, when the
+# fix was to wait. Decided before any model is read, so PRE_MODEL; declared locally like the three
+# above.
+RULE_STORE_UNAVAILABLE = "store_unavailable"
 
 PRE_MODEL_RULES: frozenset[str] = frozenset(
     {
@@ -126,6 +132,7 @@ PRE_MODEL_RULES: frozenset[str] = frozenset(
         RULE_DATASOURCE_REQUIRED,
         RULE_STALE_MODEL,
         RULE_EXAMPLE_REQUIRED,
+        RULE_STORE_UNAVAILABLE,
     }
 )
 """The rules decided BEFORE any semantic model is consulted, and the home for the next one.
@@ -185,6 +192,8 @@ REASON_FOR_RULE: dict[str, RefusalReason] = {
     # As above: the statement was not asked about, because the call did not show it was written with
     # the datasource's examples in view.
     RULE_EXAMPLE_REQUIRED: "undetermined",
+    # Nothing about the statement was asked: the model could not be read to ask it.
+    RULE_STORE_UNAVAILABLE: "undetermined",
 }
 
 

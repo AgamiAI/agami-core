@@ -773,3 +773,15 @@ def test_an_explicit_profile_still_wins_over_the_served_model(env):
     _seed(env, "SALES_DATA")
     assert tools.resolve_profile("CHOSEN") == "CHOSEN"
     tools._sole_served_datasource.cache_clear()
+
+
+def test_the_listing_states_how_many_datasources_there_are(env):
+    """Launch review D-E: a client counted the list by eye and said 17 beside 16. The server says."""
+    import json
+
+    import tools
+
+    _seed(env, "SALES_DATA")
+    _seed(env, "FINANCE_DATA")
+    result = json.loads(tools.tool_list_datasources({}))
+    assert result["count"] == len(result["datasources"]) == 2
