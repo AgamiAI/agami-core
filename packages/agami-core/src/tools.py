@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -214,6 +215,10 @@ _SHARED_INSTRUCTIONS = (
     "`result_affected` is true and an `unmatched` output column are each a real gap between what "
     "the org means and what the answer counted — name the "
     "number affected and why, and re-run when the question wanted the other reading.\n"
+    # Launch review C5: the numbers were right and the comparison drawn from them was wrong, because
+    # the model ranked and subtracted by reading the table.
+    "Comparisons: any ranking, ratio, gap or difference you state in an answer must come from a "
+    "column the query computed, never from mental arithmetic on the returned table.\n"
     "Caller identity: when a tool result includes `caller_identity`, that is the verified asker — "
     "resolve any self-referential term in the question ('my', 'me', 'I', 'mine') against it, never "
     "against a stored example's SQL, even one you are otherwise mirroring closely.\n"
@@ -1251,12 +1256,16 @@ def tool_list_datasources(_args: dict[str, Any]) -> str:
             # the literal 'default' when several are served and none is named, and reporting that
             # would read as a real account (#253); the data tools refuse that omission already.
             listed = any(d["datasource"] == active for d in out)
+            # `count` so a client states how many datasources there are from the server rather than
+            # by counting the list by eye (launch review D-E: "17 datasources" beside 16 listed).
             return json.dumps(
-                {"datasources": out, "active_datasource": active if listed else None}, separators=REPLY_SEPARATORS
+                {"datasources": out, "count": len(out), "active_datasource": active if listed else None},
+                separators=REPLY_SEPARATORS,
             )
         return json.dumps(
             {
                 "datasources": [],
+                "count": 0,
                 "note": "No models deployed to this server yet. Load one with the deploy's model "
                 "loader (model_deploy scans <artifacts_dir>/*/datasource.yaml).",
             },
@@ -1293,11 +1302,14 @@ def tool_list_datasources(_args: dict[str, Any]) -> str:
         return json.dumps(
             {
                 "datasources": [],
+                "count": 0,
                 "note": "No profiles found in your credentials file. Run the agami-connect skill first.",
             },
             separators=REPLY_SEPARATORS,
         )
-    return json.dumps({"datasources": out, "active_datasource": active}, separators=REPLY_SEPARATORS)
+    return json.dumps(
+        {"datasources": out, "count": len(out), "active_datasource": active}, separators=REPLY_SEPARATORS
+    )
 
 
 def _dialect_fields(engine: "str | None") -> dict[str, Any]:
@@ -3738,7 +3750,11 @@ def _finalize_execution(
     try:
         from semantic_model import units  # stdlib-only; safe even without model deps
 
-        markdown = units.format_table(columns, data_rows, unit_map, _resolve_labels(profile, sql))
+        # Readable headers in the table a person sees (launch review D-A); `columns` below keeps
+        # the raw aliases, which is what anything reading the rows by name needs.
+        markdown = units.format_table(
+            columns, data_rows, unit_map, _resolve_labels(profile, sql), humanize_headers=True
+        )
     except Exception:
         markdown = None
 
@@ -3885,7 +3901,39 @@ def _point_to_declaring_datasource(env: Envelope, sql: str | None, profile: str 
     return _replace(env, refusal=_replace(refusal, remediation=remediation))
 
 
-def _log_refusal(env: Envelope, profile: str | None) -> None:
+# Which surface the in-flight call came through, for the refusal log line: `mcp_http` sets "mcp" for
+# a /mcp request. Unset means some other caller — a consumer running the tools in-process (a web
+# chat, say) can set its own name here.
+_call_surface_ctx: ContextVar[str | None] = ContextVar("agami_call_surface", default=None)
+
+# The rules whose `detail` names what the statement reached for, echoed from the caller's own SQL
+# and already sanitized and capped by the gate (`runtime._echo_identifiers`).
+_RULES_NAMING_AN_IDENTIFIER = frozenset({"column_scope", "table_scope"})
+
+
+def _refusal_offending(refusal: Any) -> str | None:
+    """The table(s) or column(s) a scope refusal names, or None for every other rule.
+
+    Taken from the detail's first sentence — `query references column(s) not in the semantic
+    model: a.x, b.y — only …` — so it carries the caller's own identifiers and nothing the model
+    declares."""
+    if refusal.rule not in _RULES_NAMING_AN_IDENTIFIER:
+        return None
+    _, sep, rest = refusal.detail.partition(": ")
+    if not sep:
+        return None
+    return rest.split(" — ", 1)[0][:LOG_DATASOURCE_MAX_CHARS] or None
+
+
+def _sql_fingerprint(sql: str | None) -> str:
+    """A short SHA-256 prefix of the statement: enough to tell whether two refusals are the same SQL
+    and to find it in the audit row, without the statement itself reaching the log."""
+    if not sql:
+        return "-"
+    return hashlib.sha256(sql.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _log_refusal(env: Envelope, profile: str | None, sql: str | None = None) -> None:
     """One server-log line per refused statement, beside the audit rows `_record_execution` writes.
 
     The audit rows are the record; this is what an operator watching the server's own log sees
@@ -3905,15 +3953,23 @@ def _log_refusal(env: Envelope, profile: str | None) -> None:
     `datasource` is the one caller-written field, and a read-only refusal is reached before anything
     checks that the name exists — so it is cut to a bound and written as a repr. Bare, a newline in it
     started a second line of exactly this shape, naming whatever rule and organization the caller
-    chose."""
+    chose.
+
+    Launch review (Part 2) added three fields: the surface the call came through, the identifiers a
+    scope refusal names (the caller's own, already echoed back to it in `detail`, bounded and as a
+    repr), and a SHA-256 prefix of the statement — never the statement."""
     if env.status != "refused" or env.refusal is None:
         return
     _LOG.warning(
-        "execute_sql refused: rule=%s datasource=%r org_id=%s audit_id=%s",
+        "execute_sql refused: rule=%s datasource=%r org_id=%s audit_id=%s surface=%s "
+        "offending=%r sql_sha256=%s",
         env.refusal.rule,
         (profile or "")[:LOG_DATASOURCE_MAX_CHARS],
         _current_org_id(),
         env.audit_id or "-",
+        _call_surface_ctx.get() or "-",
+        _refusal_offending(env.refusal),
+        _sql_fingerprint(sql),
     )
 
 
@@ -4001,7 +4057,7 @@ def _emit(
     # Logged BEFORE the audit write: on a served deployment that write is load-bearing and re-raises
     # when it fails (`_record_query`), and a refusal whose row could not be written is exactly the one
     # an operator most needs to see in the server log.
-    _log_refusal(env, profile)
+    _log_refusal(env, profile, sql)
     _record_execution(env, sql=sql, profile=profile, args=args, row_count=row_count)
     # Publish the TYPED outcome for the tool-call recorder (ACE-098). It runs later, in the
     # transport's `finally`, where the Envelope no longer exists and only this serialized string
@@ -5496,8 +5552,12 @@ def require_thread_id(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str
 ORG_ID_PROPERTY = "org_id"
 _ORG_ID_PROP = {
     "type": "string",
+    # Optional in the schema on purpose (a one-org caller may leave it out), so the description is the
+    # only thing telling the model what happens when it does: a refusal, not a guessed org.
     "description": "The organization this call is for: an org_id from list_organizations. Send it on "
-    "every call; it may be left out only when list_organizations returns exactly one organization.",
+    "every call; it may be left out only when list_organizations returns exactly one organization. "
+    "When you can reach more than one organization, a call without org_id is refused. If you do not "
+    "know the id, call list_organizations first.",
 }
 
 

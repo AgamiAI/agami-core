@@ -65,6 +65,7 @@ from tools import (
     SERVER_NAME,
     TOOLS,
     _call_org_ctx,
+    _call_surface_ctx,
     _current_org_ctx,
     bootstrap_paths,
     has_statement_limits_provider,
@@ -123,6 +124,136 @@ _UNSTAMPED: Any = object()
 # The calling app's display name (`Principal.client`, #737), set alongside the two above so the audit
 # write can stamp it on the tool-call row. None whenever the caller's auth knows no client.
 _client_ctx: ContextVar[str | None] = ContextVar("agami_tool_client", default=None)
+
+# The first token of the request's User-Agent (`openai-mcp/1.0.0`, `Claude-User`), cleaned like a
+# client name. For the server log only: it is what tells one app's stale connections from another's
+# when the registration carried no name.
+_user_agent_ctx: ContextVar[str | None] = ContextVar("agami_tool_user_agent", default=None)
+
+# Tools an older connector may still call because the app kept the tool list it read when the
+# connector was added (launch review B2). Answering these with "Unknown tool" sent ChatGPT to the web
+# for numbers; the plain instruction below is the only thing that fixes such a connection. Never
+# served as a tool: `select_organization` stored one org for every chat, which is the bug its removal
+# fixed.
+_REMOVED_TOOLS = frozenset({"select_organization"})
+STALE_CONNECTION_MESSAGE = (
+    "This Agami connection is out of date. Remove Agami from your apps and add it again (signing in "
+    "again is not enough), then start a new chat."
+)
+
+# How much of a caller-sent name or header a log line keeps.
+_LOG_FIELD_MAX = 64
+
+
+def _user_agent_family(scope: dict) -> str | None:
+    """The User-Agent's product token, or None. Untrusted, so cleaned and capped like a client name."""
+    for key, value in scope.get("headers", []):
+        if key == b"user-agent":
+            token = value.decode("latin-1").strip().split(" ", 1)[0]
+            cleaned = clean_client_name(token)
+            return cleaned[:_LOG_FIELD_MAX] if cleaned else None
+    return None
+
+
+def _log_client() -> str:
+    """Who made the call, for a log line: the registered app name, else the User-Agent family."""
+    return _client_ctx.get() or _user_agent_ctx.get() or "-"
+
+
+def _log_token(value: object) -> str:
+    """A rule or kind for a log line. Ours in practice, but a consumer tool's body can say anything,
+    so only identifier characters survive and a newline cannot start a forged line."""
+    text = "".join(ch for ch in str(value) if ch.isalnum() or ch in "_-.")
+    return text[:_LOG_FIELD_MAX] or "-"
+
+
+def _call_outcome(result_text: str | None) -> str:
+    """`ok`, `refused:<rule>` or `failed:<kind>` for the per-call log line.
+
+    The typed outcome when the handler published one (execute_sql); otherwise the body, read the way
+    `record_tool_call` reads it. Run in the handler's own context on the worker thread, so the typed
+    outcome is visible and the parse is not on the event loop."""
+    from execute_sql import _last_outcome
+
+    typed = _last_outcome.get()
+    if typed is not None:
+        status, rule, kind, _rows = typed
+        if status == "ok":
+            return "ok"
+        if status == "refused":
+            return f"refused:{_log_token(rule or 'refused')}"
+        return f"failed:{_log_token(kind or status)}"
+    try:
+        body = json.loads(result_text) if result_text else None
+    except Exception:
+        return "ok"
+    if not isinstance(body, dict):
+        return "ok"
+    refusal, failure, error = body.get("refusal"), body.get("failure"), body.get("error")
+    if body.get("status") == "refused" and isinstance(refusal, dict):
+        return f"refused:{_log_token(refusal.get('rule') or 'refused')}"
+    if body.get("status") == "failed" and isinstance(failure, dict):
+        return f"failed:{_log_token(failure.get('kind') or 'error')}"
+    if isinstance(error, dict):
+        return f"failed:{_log_token(error.get('kind') or 'error')}"
+    return "ok"
+
+
+def _log_tool_call(name: str, org: str, outcome: str, latency_ms: int) -> None:
+    """One INFO line per connector tool call (launch review, Part 2). Ids and the outcome only —
+    never arguments, SQL or rows; the activity row holds the call itself."""
+    _log.info(
+        "mcp tool call: tool=%r org=%s client=%r outcome=%s latency_ms=%d",
+        name[:_LOG_FIELD_MAX],
+        org,
+        _log_client(),
+        outcome,
+        latency_ms,
+    )
+
+
+# What a /mcp 4xx from the SDK's transport was about, from the start of its JSON-RPC error message.
+# Classified rather than copied: a validation error's text can quote the request it rejected.
+_REJECTION_REASONS = (
+    ("Bad Request: Unsupported protocol version", "unsupported_protocol_version"),
+    ("Bad Request: Missing session ID", "missing_session_id"),
+    ("Bad Request: No valid session ID", "unknown_session"),
+    ("Not Found: Invalid or expired session ID", "unknown_session"),
+    ("Parse error", "parse_error"),
+    ("Validation error", "invalid_message"),
+    ("Bad Request: Session already exists", "session_already_exists"),
+)
+
+
+def _rejection_reason(body: bytes) -> str:
+    try:
+        message = json.loads(body).get("error", {}).get("message", "")
+    except Exception:
+        return "other"
+    if not isinstance(message, str):
+        return "other"
+    for prefix, reason in _REJECTION_REASONS:
+        if message.startswith(prefix):
+            return reason
+    return "other"
+
+
+def _log_rejected_request(scope: dict, status: int, body: bytes) -> None:
+    """Why a /mcp request was rejected before any tool ran (launch review P3). The protocol-version
+    header is the client's own value and names nothing secret; the session id is only said to be
+    present or absent, and the bearer is never read here."""
+    headers = dict(scope.get("headers", []))
+    version = headers.get(b"mcp-protocol-version")
+    _log.warning(
+        "mcp request rejected: status=%d reason=%s method=%s protocol_version=%r "
+        "session_id_sent=%s client=%r",
+        status,
+        _rejection_reason(body),
+        scope.get("method", "-"),
+        version.decode("latin-1")[:_LOG_FIELD_MAX] if version is not None else None,
+        b"mcp-session-id" in headers,
+        _log_client(),
+    )
 
 
 def current_session_id() -> str | None:
@@ -690,7 +821,7 @@ def build_server(
             return _described(names)
         return await run_blocking(_described, names)
 
-    def _place_call(meta: dict, arguments: dict) -> tuple[dict, Any, str | None]:
+    def _place_call(name: str, meta: dict, arguments: dict) -> tuple[dict, Any, str | None]:
         """(arguments without `org_id`, the call's org or `_UNSTAMPED`, a refusal body or None).
 
         Single-tenant, or an `org_free` tool: the arguments untouched and nothing to stamp. Otherwise
@@ -705,7 +836,17 @@ def build_server(
         try:
             org = call_resolver.resolve_call_org(_principal_ctx.get(), requested)
         except PermissionError as exc:
-            return rest, None, _org_refusal(exc, requested)
+            refusal = _org_refusal(exc, requested)
+            # The one trace of a refused placement outside the activity table (launch review S2,
+            # B2): `org_required` was never logged, so how often clients omit `org_id` was unknown.
+            _log.warning(
+                "tool call refused placement: tool=%r rule=%s org_id_sent=%s client=%r",
+                name[:_LOG_FIELD_MAX],
+                _log_token(json.loads(refusal)["refusal"]["rule"]),
+                requested is not None,
+                _log_client(),
+            )
+            return rest, None, refusal
         except Exception:
             # A resolver that breaks — its store down, a bug — refuses the call rather than escaping
             # before the activity row is written, and its own error text never reaches the caller.
@@ -728,9 +869,21 @@ def build_server(
     async def _call_tool(name: str, arguments: dict) -> list:
         meta = registry.get(name)
         if meta is None:
+            _log_tool_call(name, _current_org_ctx.get() or "-", "unknown_tool", 0)
+            if name in _REMOVED_TOOLS:
+                _log.warning(
+                    "call to removed tool %r: the connector holds an old tool list and must be "
+                    "removed and added again (client=%r user_agent=%r)",
+                    name,
+                    _client_ctx.get(),
+                    _user_agent_ctx.get(),
+                )
+                # Raised, like every unknown tool, so the SDK returns it as a tool error. Only the
+                # text differs, and only for a name this server once served.
+                raise ValueError(STALE_CONNECTION_MESSAGE)
             raise ValueError(f"Unknown tool: {name}")
         handler_ctx = contextvars.copy_context()
-        arguments, call_org, org_refusal = _place_call(meta, arguments or {})
+        arguments, call_org, org_refusal = _place_call(name, meta, arguments or {})
         if call_org is not _UNSTAMPED and call_org is not None:
             # Into the context THIS call's handler runs in, never the request's: two calls in flight on
             # one connection, each naming a different org, must each see only their own.
@@ -744,12 +897,15 @@ def build_server(
         # runs as. A call the resolver refused is asked under the request's org, and a tool hidden
         # there is still absent — so the org refusal below never confirms that a hidden tool exists.
         if not handler_ctx.run(_visible, name):
+            _log_tool_call(name, _current_org_ctx.get() or "-", "unknown_tool", 0)
             raise ValueError(f"Unknown tool: {name}")
         # Record every tool call to the admin activity log — timed, attributed to the authenticated
         # actor, never allowed to break the tool (logging is best-effort + double-guarded).
         started = time.monotonic()
         result_text = None
         raised = False
+        # Filled on the worker by `_run_and_stamp`, where the handler's typed outcome is readable.
+        outcome = ["exception"]
         # Cleared inside the context we own, before the handler can run. `copy_context()`
         # copies whatever is current, so a verdict published by an earlier call would be
         # inherited here and read back as THIS tool's outcome — and a tool that never
@@ -782,6 +938,7 @@ def build_server(
             def _run_and_stamp() -> str:
                 # A refused placement never reaches the handler: it is the call's whole result.
                 text = org_refusal if org_refusal is not None else meta["handler"](arguments)
+                outcome[0] = _call_outcome(text)
                 if call_org is _UNSTAMPED:
                     return _with_caller_identity(text, actor)
                 return _with_caller_identity(text, actor, call_org)
@@ -795,6 +952,15 @@ def build_server(
             # The per-call audit write opens a fresh Store + INSERT + close; run it off the event loop so
             # it doesn't add DB latency to every tool call on the loop (ACE-048). `_actor_ctx.get()` is read
             # here (on the loop) and passed in.
+            #
+            # The log line goes first: the audit write may raise, and a call whose row was lost is
+            # the one an operator most needs to see.
+            execution_ms = int((time.monotonic() - started) * 1000)
+            if call_org is _UNSTAMPED:
+                log_org = _current_org_ctx.get() or "-"
+            else:
+                log_org = call_org.id if call_org is not None else "unplaced"
+            _log_tool_call(name, log_org, outcome[0], execution_ms)
             #
             # NOT wrapped (ACE-097). This `try` held an `except Exception: pass`, the second of the
             # two swallows that made a lost audit row invisible: it caught whatever
@@ -812,7 +978,7 @@ def build_server(
                 name=name,
                 arguments=arguments,
                 result_text=result_text,
-                execution_ms=int((time.monotonic() - started) * 1000),
+                execution_ms=execution_ms,
                 actor=_actor_ctx.get(),
                 raised=raised,
                 # The app that made the call (#737), off the principal like `actor`.
@@ -948,15 +1114,36 @@ def create_app(
         org_token = _current_org_ctx.set(_org_id_from_scope(scope))
         session_token = _session_ctx.set(_normalized_session(principal))
         client_token = _client_ctx.set(_normalized_client(principal))
+        user_agent_token = _user_agent_ctx.set(_user_agent_family(scope))
         principal_token = _principal_ctx.set(principal)
+        surface_token = _call_surface_ctx.set("mcp")
+        # The SDK's transport rejects a bad protocol version or session with a 4xx and logs nothing,
+        # so the status and the first body chunk are watched on the way out (launch review P3).
+        response: dict[str, Any] = {}
+
+        async def _send(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                response["status"] = message.get("status", 0)
+            elif (
+                message["type"] == "http.response.body"
+                and response.get("status") in (400, 404)
+                and "body" not in response
+            ):
+                response["body"] = message.get("body", b"")
+            await send(message)
+
         try:
-            await session_manager.handle_request(scope, receive, send)
+            await session_manager.handle_request(scope, receive, _send)
+            if response.get("status") in (400, 404):
+                _log_rejected_request(scope, response["status"], response.get("body", b""))
         finally:
             _actor_ctx.reset(token)
             _current_org_ctx.reset(org_token)
             _session_ctx.reset(session_token)
             _client_ctx.reset(client_token)
+            _user_agent_ctx.reset(user_agent_token)
             _principal_ctx.reset(principal_token)
+            _call_surface_ctx.reset(surface_token)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):

@@ -12,6 +12,51 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.33] — 2026-12-02
+
+### Added
+
+- **Every connector tool call writes one INFO line** to the server log: the tool, the organization
+  it ran as, the calling app (its registered name, else the User-Agent's product token), the outcome
+  (`ok`, `refused:<rule>`, `failed:<kind>`, `unknown_tool`, `exception`) and the latency. Never the
+  arguments, the statement or any row.
+- **A /mcp request the transport rejects is logged with its reason** (WARNING, on a 400 or 404):
+  an unsupported protocol version, a missing or unknown session, a body that would not parse. The
+  protocol-version header is logged; the session id only as present or absent; the bearer never.
+- **The execute_sql refusal line carries more**: the surface the call came through (`mcp` for a
+  /mcp call, settable by an in-process consumer), the table or column a scope refusal names, and the
+  first 12 hex digits of the statement's SHA-256. Never the statement itself.
+- **list_datasources returns `count`**, so a client says how many datasources there are from the
+  server rather than by counting the list.
+
+### Changed
+
+- **A call to the removed `select_organization` tool now says what to do**: "This Agami connection is
+  out of date. Remove Agami from your apps and add it again (signing in again is not enough), then
+  start a new chat." It used to get the bare "Unknown tool", and a stale ChatGPT connection then
+  searched the web for its numbers. Logged at WARNING with the app's name and User-Agent. The tool is
+  not brought back: it kept one organization for every chat.
+- **A call refused because it named no organization (`org_required`) logs one WARNING line.**
+- **The `org_id` description says a call without it is refused** when the person can reach more
+  than one organization, and to call list_organizations first when the id is unknown. Still
+  optional in the schema, so no connector has to reconnect.
+- **The connector's instructions say any ranking, ratio, gap or difference in an answer must come
+  from a column the query computed**, not from arithmetic on the returned table.
+- **The markdown table execute_sql returns has readable headers** (`claim_count` → `Claim count`).
+  The `columns` and `rows` fields keep the raw aliases. `units.format_table` takes
+  `humanize_headers=True` for this; it is off by default, so the skill's tables are unchanged.
+- **Postgres store connections time out after 10 seconds** (`store.PG_CONNECT_TIMEOUT_S`) instead
+  of waiting on the network indefinitely. A `connect_timeout` in the URL still wins.
+
+### Fixed
+
+- **A database failure while reading the model is no longer reported as "no semantic model could be
+  resolved."** The read is retried once; if the store still fails, execute_sql refuses with the new
+  rule `store_unavailable` ("The service is busy — try again in a moment.") and the exception's class
+  is logged at WARNING, never its text. `model_unavailable` keeps its meaning: no model is deployed
+  for this datasource. A model that loads but will not rebuild, or a database never migrated, is
+  still `model_unavailable`.
+
 ## [0.9.32] — 2026-12-01
 
 ### Added

@@ -81,6 +81,24 @@ def _is_read(sql: str) -> bool:
     return after == "" or not (after.isalnum() or after == "_")
 
 
+# Seconds a Postgres connect may take before it fails. Without one a connect blocks for as long as
+# the network lets it, so under a burst that exhausts the server's slots every request waits on a
+# socket instead of failing and being retried (launch review I1). A `connect_timeout` in the URL wins.
+PG_CONNECT_TIMEOUT_S = 10
+
+
+def _pg_connect(url: str) -> Any:
+    """`psycopg2.connect` with a connect timeout, unless the URL already sets its own."""
+    from urllib.parse import parse_qs, urlsplit
+
+    import psycopg2  # in the [server] extra; only needed for the Postgres backend
+
+    # The parsed query, not a substring: a password or database name may contain the word.
+    if "connect_timeout" in parse_qs(urlsplit(url).query):
+        return psycopg2.connect(url)
+    return psycopg2.connect(url, connect_timeout=PG_CONNECT_TIMEOUT_S)
+
+
 class Store:
     """A DB-API connection + its dialect, with portable execute/query helpers.
 
@@ -114,9 +132,7 @@ class Store:
             conn.execute("PRAGMA foreign_keys = ON")
             return cls(conn, "sqlite")
         if url.startswith(("postgresql://", "postgres://")):
-            import psycopg2  # in the [server] extra; only needed for the Postgres backend
-
-            return cls(psycopg2.connect(url), "postgres", url=url)
+            return cls(_pg_connect(url), "postgres", url=url)
         raise ValueError(
             f"Unsupported AGAMI_DB_URL scheme: {url.split('://', 1)[0]!r} "
             "(expected sqlite:// or postgresql://)"
@@ -200,10 +216,8 @@ class Store:
         """
         if self._mid_transaction or self._session_state_held or not self._url:
             return False
-        import psycopg2
-
         try:
-            self.conn = psycopg2.connect(self._url)
+            self.conn = _pg_connect(self._url)
         except Exception:  # noqa: BLE001
             return False
         return True

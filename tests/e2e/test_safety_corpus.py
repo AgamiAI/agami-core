@@ -199,6 +199,8 @@ _RULES_NO_VECTOR_CAN_PRODUCE = frozenset(
         guardrail.RULE_DATASOURCE_REQUIRED,
         guardrail.RULE_STALE_MODEL,
         guardrail.RULE_EXAMPLE_REQUIRED,
+        # A database failure, not a statement: tests/test_store_unavailable_refusal.py drives it.
+        guardrail.RULE_STORE_UNAVAILABLE,
     }
 )
 
