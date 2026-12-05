@@ -23,14 +23,14 @@ import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 import jwt
 import ui
-from async_offload import run_blocking
-from ports import Principal, clean_client_name
+from async_offload import run_blocking, run_sign_in_check
+from ports import Principal, RefreshRefused, clean_client_name
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from store import Store
@@ -722,7 +722,7 @@ async def token(request: Request) -> Response:
         if grant == "authorization_code":
             return _grant_authorization_code(store, form)
         if grant == "refresh_token":
-            return _grant_refresh_token(store, form)
+            return await _grant_refresh_token(store, form)
         return _oauth_error(
             "unsupported_grant_type", "only authorization_code and refresh_token are supported"
         )
@@ -771,12 +771,25 @@ def _grant_authorization_code(store: Store, form: dict[str, str]) -> Response:
     )
 
 
-def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
+async def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
     """Renew an access token from a refresh token (RFC 6749 §6), replacing the presented token with a
     successor. How that successor is persisted is set by `AGAMI_REFRESH_TOKEN_MODE` (ACE-050):
     'overwrite' (default) updates the row in place (one row per session); 'rotate' revokes-old +
     issues-new and keeps OAuth 2.1 reuse detection (a replay of a revoked token burns the family).
-    Validation (lookup, revoked/expiry/client checks) is identical for both."""
+    Validation (lookup, revoked/expiry/client checks) is identical for both, and so is the consumer's
+    refresh check, asked between validation and renewal (`set_refresh_check`)."""
+    checked = _check_refresh_token(store, form)
+    if isinstance(checked, Response):
+        return checked
+    refused = await _ask_refresh_check(store, checked)
+    if refused is not None:
+        return refused
+    return _renew_refresh_token(store, checked)
+
+
+def _check_refresh_token(store: Store, form: dict[str, str]) -> Response | dict:
+    """The presented token's row once it is known, live, unexpired and the caller's, or the error to
+    answer. Changes nothing, except burning the family when a revoked token is replayed."""
     presented = form.get("refresh_token", "")
     if not presented:
         return _oauth_error("invalid_request", "refresh_token is required")
@@ -797,7 +810,7 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         # stolen) and is being replayed *after* that rotation committed. Burn the whole family so a
         # thief and the victim both lose it. NOTE this is a different case from a truly-concurrent
         # double-use (two requests that both read revoked=0): that loser never reaches here — it's
-        # caught by the atomic rowcount guard below and gets a plain invalid_grant, no family kill. A
+        # caught by the atomic rowcount guard in `_renew_refresh_token` and gets a plain invalid_grant, no family kill. A
         # client that loses a rotation response and retries the old token DOES land here — one re-login
         # is the accepted cost of theft detection (see ACE-033 Decisions; OAuth 2.1 reuse detection).
         store.execute(
@@ -817,6 +830,12 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
     stored_client = row["client_id"] or ""
     if client_id and stored_client and client_id != stored_client:
         return _oauth_error("invalid_grant", "client mismatch")
+    return row
+
+
+def _renew_refresh_token(store: Store, row: dict) -> Response:
+    """Replace the validated `row` with a successor and answer the new token pair."""
+    stored_client = row["client_id"] or ""
     # Read before either mode rewrites or revokes the presented token, so a failed lookup leaves it
     # usable (see _token_response).
     client = _client_claim(store, stored_client)
@@ -860,6 +879,63 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         family=row["family"],
         client=client,
     )
+
+
+# The composition-root refresh check. None (the default) means a valid refresh token renews with no
+# further question, exactly as before the seam existed. Process-global like `tools._INJECTED_EXECUTOR`:
+# the check is a composition-root singleton, while the answer it gives is per grant.
+_REFRESH_CHECK: Callable[[str], None] | None = None
+
+
+def set_refresh_check(check: Callable[[str], None] | None) -> None:
+    """Register (or clear) the check every refresh-token grant asks before it renews.
+
+    `check(username)` runs after core has validated the presented refresh token (known, unrevoked,
+    unexpired, the caller's) and before it rotates or issues anything. Returning means allow. Raising
+    `ports.RefreshRefused` means refuse: the grant answers `invalid_grant`, which sends the client
+    back through sign-in, and the presented token's family is revoked. Any other exception is a fault,
+    not a decision: the grant answers 500 `server_error`, issues nothing and revokes nothing, so the
+    client can retry with the same token.
+
+    It runs on a worker thread (the sign-in pool, `async_offload.run_sign_in_check`), so it may make a
+    blocking network call. **It must fail open:** a provider that times out, errors or cannot be
+    reached says nothing about the person, and treating that as a refusal would sign everyone out
+    whenever the provider has a bad minute. Raise `RefreshRefused` only on a definite answer that the
+    person no longer qualifies, and let a transient failure return (allow). Called by
+    `mcp_http.create_app` from `adapters.refresh_check`; an embedder with no HTTP app may call it
+    directly."""
+    global _REFRESH_CHECK
+    if check is not None and not callable(check):
+        # Fail at registration, like `tools.set_statement_limits_provider`: a malformed adapter should
+        # stop the app being built, not surface as a 500 on every renewal.
+        raise TypeError("refresh check must be callable: (username) -> None")
+    _REFRESH_CHECK = check
+
+
+async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
+    """None to proceed with the renewal, or the error to answer because the registered check refused
+    the grant or failed. With no check registered this returns at once, without awaiting anything."""
+    check = _REFRESH_CHECK
+    if check is None:
+        return None
+    try:
+        await run_sign_in_check(check, row["username"])
+    except RefreshRefused as exc:
+        # The whole family, not just this row: the refusal is about the person, so no token in this
+        # lineage should renew again. Other lineages (other apps) are asked on their own renewal.
+        store.execute(
+            "UPDATE oauth_refresh_token SET revoked = 1 WHERE family = ?", (row["family"],)
+        )
+        store.commit()
+        # The reason is the consumer's and may name a group or a provider; it stays in the log.
+        _log.info("refresh refused by the refresh check: %s", exc)
+        return _oauth_error("invalid_grant", "sign in again to continue")
+    except Exception:
+        # Not a refusal, so not a reason to revoke anything; and not an allow, so a broken check
+        # cannot quietly renew everyone. The client keeps its token and may retry.
+        _log.exception("refresh check failed")
+        return _oauth_error("server_error", "could not renew the session", status=500)
+    return None
 
 
 def revoke_refresh_tokens_for(store: Store, username: str, *, commit: bool = True) -> int:

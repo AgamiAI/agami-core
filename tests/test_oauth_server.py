@@ -8,12 +8,14 @@ endpoints are reachable without a bearer while /mcp still 401s.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import re
 import secrets
 import sys
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -30,6 +32,8 @@ if str(PKG_SRC) not in sys.path:
 
 import jwt  # noqa: E402
 import mcp_http  # noqa: E402
+import oauth_server  # noqa: E402
+import ports  # noqa: E402
 import user_store  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 from store import Store  # noqa: E402
@@ -1137,3 +1141,148 @@ def test_a_malformed_redirect_is_refused_never_a_500(env, tester, monkeypatch, u
         follow_redirects=False,
     )
     assert a.status_code == 400 and a.json()["error"] == "invalid_request"
+
+
+# ---------------------------------------------------------------------------
+# The consumer's refresh check (`Adapters.refresh_check`): asked on every refresh-token grant after
+# core has validated the token and before it issues anything. With none registered the grant is
+# exactly what the tests above pin.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def refresh_check_app(env):
+    """Build an app with a given refresh check, and leave none registered afterwards: the check is
+    process-global, like the other composition-root adapters."""
+
+    def build(check):
+        return TestClient(
+            mcp_http.create_app(adapters=replace(mcp_http.default_adapters(), refresh_check=check))
+        )
+
+    yield build
+    oauth_server.set_refresh_check(None)
+
+
+def _refresh_raw(client: TestClient, refresh_token: str):
+    return client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": "cid"},
+    )
+
+
+def _refresh_rows() -> list[dict]:
+    s = Store.from_env()
+    try:
+        return s.query("SELECT token_hash, family, revoked FROM oauth_refresh_token")
+    finally:
+        s.close()
+
+
+def test_refresh_check_that_allows_renews_and_is_asked_with_the_username(refresh_check_app):
+    asked = []
+
+    def check(username):
+        # Off the event loop: the check may make a blocking call to an identity provider.
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        asked.append(username)
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    assert asked == []  # the code exchange is a sign-in, not a renewal
+    second = _refresh(c, first["refresh_token"])
+    claims = jwt.decode(second["access_token"], SECRET, algorithms=["HS256"], issuer=BASE)
+    assert claims["sub"] == "admin" and asked == ["admin"]
+    _refresh(c, second["refresh_token"])
+    assert asked == ["admin", "admin"]
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "rotate"])
+def test_refresh_check_that_refuses_issues_nothing_and_ends_the_lineage(
+    refresh_check_app, monkeypatch, mode
+):
+    monkeypatch.setenv("AGAMI_REFRESH_TOKEN_MODE", mode)
+    refusing = {"on": False}
+
+    def check(username):
+        if refusing["on"]:
+            raise ports.RefreshRefused("removed from the required group")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    refusing["on"] = True
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400
+    body = r.json()
+    assert body["error"] == "invalid_grant"
+    assert "access_token" not in body and "refresh_token" not in body
+    # The consumer's reason stays in the log, never in the body.
+    assert "group" not in r.text
+    after = _refresh_rows()
+    # Nothing rotated or minted: the same rows, now revoked.
+    assert [row["token_hash"] for row in after] == [row["token_hash"] for row in before]
+    assert all(row["revoked"] == 1 for row in after)
+    # Revoked, so the token stays dead even once the check would allow again.
+    refusing["on"] = False
+    again = _refresh_raw(c, first["refresh_token"])
+    assert again.status_code == 400 and again.json()["error"] == "invalid_grant"
+
+
+def test_refresh_check_refusal_leaves_other_lineages_alone(refresh_check_app):
+    refused = set()
+
+    def check(username):
+        if refused:
+            raise ports.RefreshRefused("no")
+
+    c = refresh_check_app(check)
+    first, other = _token_pair(c), _token_pair(c)
+    refused.add("admin")
+    assert _refresh_raw(c, first["refresh_token"]).json()["error"] == "invalid_grant"
+    refused.clear()
+    # A different authorization of the same person is asked on its own renewal, not burned by this.
+    assert _refresh(c, other["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_that_fails_is_a_server_error_not_an_allow(refresh_check_app):
+    broken = {"on": True}
+
+    def check(username):
+        if broken["on"]:
+            raise RuntimeError("provider client misconfigured")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json() and "misconfigured" not in r.text
+    # Nothing changed, so the client's retry with the same token works once the check does.
+    assert _refresh_rows() == before
+    broken["on"] = False
+    assert _refresh(c, first["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_is_not_asked_for_a_token_core_already_refuses(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    r = _refresh_raw(c, "not-a-real-token")
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert asked == []
+
+
+def test_set_refresh_check_refuses_a_non_callable(env):
+    with pytest.raises(TypeError, match="callable"):
+        oauth_server.set_refresh_check("not a function")
+
+
+def test_an_app_built_without_a_refresh_check_clears_an_earlier_one(refresh_check_app):
+    def refuse(username):
+        raise ports.RefreshRefused("no")
+
+    refresh_check_app(refuse)
+    c = TestClient(mcp_http.build_app())  # no adapters: the default, no check
+    first = _token_pair(c)
+    assert _refresh(c, first["refresh_token"])["refresh_token"]

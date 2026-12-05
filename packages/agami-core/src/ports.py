@@ -268,6 +268,16 @@ class Executor(Protocol):
     def execute(self, vetted_sql: str, creds: dict[str, str], *, profile: str) -> ExecResult: ...
 
 
+class RefreshRefused(Exception):
+    """Raised by an ``Adapters.refresh_check`` to refuse a refresh-token grant: the person should no
+    longer be renewed (for instance, their identity provider says they lost access).
+
+    The token endpoint answers ``invalid_grant``, which sends the client back through sign-in, and
+    revokes the presented token's lineage. The message is for the server log only; it never reaches
+    the client. Any other exception from the check is a server error, not a refusal (see
+    ``oauth_server.set_refresh_check``)."""
+
+
 # ---------------------------------------------------------------------------
 # Composition-root container — the adapters passed as one argument
 # ---------------------------------------------------------------------------
@@ -311,3 +321,10 @@ class Adapters:
     # `tools.set_statement_limits_provider` for the contract and `tools.pinned_statement_limits` for how
     # one call's answer is held identical on both sides of the fork.
     statement_limits: Callable[[str], Mapping[str, Any] | None] | None = None
+    # `refresh_check(username) -> None` is asked on every refresh-token grant, after core has validated
+    # the presented token and before it issues anything; it refuses by raising `RefreshRefused`. None
+    # (the default) is today's behaviour: a valid refresh token renews with no further question. It
+    # exists so a consumer whose sign-in depends on something an identity provider can withdraw (a
+    # directory group, say) can re-ask on renewal rather than only at the next interactive sign-in. See
+    # `oauth_server.set_refresh_check` for the contract, including why it must fail open.
+    refresh_check: Callable[[str], None] | None = None
