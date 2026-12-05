@@ -30,7 +30,7 @@ from uuid import uuid4
 
 import jwt
 import ui
-from async_offload import run_blocking, run_sign_in_check
+from async_offload import run_blocking, run_refresh_check
 from ports import Principal, RefreshRefused, clean_client_name
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -890,15 +890,20 @@ def set_refresh_check(check: Callable[[str], None] | None) -> None:
     """Register (or clear) the check every refresh-token grant asks before it renews.
 
     `check(username)` runs after core has validated the presented refresh token (known, unrevoked,
-    unexpired, the caller's) and before it rotates or issues anything. Returning means allow. Raising
+    unexpired, the caller's) and before it rotates or issues anything. Returning None means allow;
+    returning anything else is a fault (below), so a check that answers `False` cannot be read as a
+    yes. Raising
     `ports.RefreshRefused` means refuse: the grant answers `invalid_grant`, which sends the client
     back through sign-in, and the presented token's family is revoked. Any other exception is a fault,
     not a decision: the grant answers 500 `server_error`, issues nothing and revokes nothing, so the
     client can retry with the same token.
 
-    It must be a plain synchronous function: it runs on a worker thread (the sign-in pool,
-    `async_offload.run_sign_in_check`), so it may make a blocking network call, and an `async def`
-    is refused here because nothing on that thread would await it. **It must fail open:** a provider that times out, errors or cannot be
+    It must be a plain synchronous function: it runs on a worker thread from a small pool of its own
+    (`async_offload.run_refresh_check`), so it may make a blocking network call without holding the
+    threads token validation runs on, and an `async def` or async generator is refused here because
+    nothing on that thread would iterate or await it. Core reads no database row while it runs, so a
+    slow check holds no transaction open, and the renewal re-checks the token after it returns: a
+    token revoked meanwhile is still refused. **It must fail open:** a provider that times out, errors or cannot be
     reached says nothing about the person, and treating that as a refusal would sign everyone out
     whenever the provider has a bad minute. Raise `RefreshRefused` only on a definite answer that the
     person no longer qualifies, and let a transient failure return (allow). Called by
@@ -919,13 +924,12 @@ def set_refresh_check(check: Callable[[str], None] | None) -> None:
 
 
 def _is_async_callable(fn: object) -> bool:
-    """Whether calling `fn` yields a coroutine: an `async def`, an object with an async `__call__`,
-    or a `functools.partial` around either."""
+    """Whether calling `fn` yields a coroutine or an async generator: an `async def`, an object with
+    such a `__call__`, or a `functools.partial` around either."""
     while isinstance(fn, functools.partial):
         fn = fn.func
-    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
-        getattr(fn, "__call__", None)
-    )
+    call = getattr(fn, "__call__", None)
+    return any(inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f) for f in (fn, call))
 
 
 async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
@@ -934,14 +938,20 @@ async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
     check = _REFRESH_CHECK
     if check is None:
         return None
+    # Postgres opened a transaction for the validating SELECT, and it would sit idle-in-transaction
+    # for as long as the provider takes. Nothing was written, so ending it loses nothing; the renewal
+    # starts a fresh one and its `revoked = 0` guard re-checks the token after the gap.
+    store.commit()
     try:
-        result = await run_sign_in_check(check, row["username"])
-        if inspect.isawaitable(result):
-            # Registration refuses async checks, but a sync wrapper can still hand back a coroutine.
-            # Its body never ran, so this is no answer at all: a fault, never an allow.
+        result = await run_refresh_check(check, row["username"])
+        if result is not None:
+            # Only None is an allow. A sync wrapper can still hand back a coroutine whose body never
+            # ran, and a `return False` meant no: either way this is no answer, so a fault.
             if inspect.iscoroutine(result):
                 result.close()
-            raise TypeError("refresh check returned an awaitable; it must be synchronous")
+            raise TypeError(
+                f"refresh check returned {type(result).__name__}; it must return None or raise"
+            )
     except RefreshRefused as exc:
         # The whole family, not just this row: the refusal is about the person, so no token in this
         # lineage should renew again. Other lineages (other apps) are asked on their own renewal.
@@ -950,7 +960,9 @@ async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
         )
         store.commit()
         # The reason is the consumer's and may name a group or a provider; it stays in the log.
-        _log.info("refresh refused by the refresh check: %s", exc)
+        # The family is the session's lineage id, which correlates this line with the grant's other
+        # log lines without naming the person.
+        _log.info("refresh refused by the refresh check (family %s): %s", row["family"], exc)
         return _oauth_error("invalid_grant", "sign in again to continue")
     except Exception:
         # Not a refusal, so not a reason to revoke anything; and not an allow, so a broken check

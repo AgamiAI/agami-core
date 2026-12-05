@@ -1326,3 +1326,158 @@ def test_an_app_built_without_a_refresh_check_clears_an_earlier_one(refresh_chec
     c = TestClient(mcp_http.build_app())  # no adapters: the default, no check
     first = _token_pair(c)
     assert _refresh(c, first["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_that_returns_a_value_is_a_server_error_not_an_allow(refresh_check_app):
+    c = refresh_check_app(lambda username: False)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json()
+    # `False` reads like a no, so it must not renew; but it is no refusal either, so nothing is revoked.
+    assert _refresh_rows() == before
+
+
+def test_set_refresh_check_refuses_an_async_generator(env):
+    async def check(username):
+        yield
+
+    class Check:
+        async def __call__(self, username):
+            yield
+
+    for candidate in (check, functools.partial(check), Check()):
+        with pytest.raises(TypeError, match="synchronous"):
+            oauth_server.set_refresh_check(candidate)
+
+
+def test_refresh_check_does_not_wait_on_the_sign_in_threads(refresh_check_app):
+    """Every sign-in thread busy, as when a burst of /mcp requests is validating tokens: the refresh
+    check still runs, because it has threads of its own. The reverse direction is pinned in
+    test_async_offload."""
+    import anyio
+    import async_offload
+
+    asked = []
+    oauth_server.set_refresh_check(asked.append)
+
+    class _Store:
+        def commit(self):
+            pass
+
+    async def ask():
+        sign_in = async_offload._sign_in_threads()
+        holders = [object() for _ in range(int(sign_in.total_tokens))]
+        for holder in holders:
+            sign_in.acquire_on_behalf_of_nowait(holder)
+        try:
+            with anyio.fail_after(5):
+                return await oauth_server._ask_refresh_check(
+                    _Store(), {"username": "admin", "family": "fam"}
+                )
+        finally:
+            for holder in holders:
+                sign_in.release_on_behalf_of(holder)
+
+    assert anyio.run(ask) is None
+    assert asked == ["admin"]
+
+
+def test_refresh_check_runs_with_no_transaction_held(refresh_check_app, monkeypatch):
+    """On Postgres the validating SELECT opens a transaction; a slow provider must not keep it open,
+    so the grant ends it before asking."""
+    events = []
+    real_commit, real_query = Store.commit, Store.query
+
+    def commit(self):
+        events.append("commit")
+        real_commit(self)
+
+    def query(self, sql, params=()):
+        events.append("query")
+        return real_query(self, sql, params)
+
+    monkeypatch.setattr(Store, "commit", commit)
+    monkeypatch.setattr(Store, "query", query)
+    c = refresh_check_app(lambda username: events.append("check"))
+    first = _token_pair(c)
+    events.clear()
+    _refresh(c, first["refresh_token"])
+    before_check = events[: events.index("check")]
+    assert "query" in before_check and before_check[-1] == "commit"
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "rotate"])
+def test_a_token_revoked_while_the_check_runs_is_still_refused(
+    refresh_check_app, monkeypatch, mode
+):
+    """The check runs between validation and renewal, with no transaction held: an administrator
+    revoking the person in that gap must still win, through the renewal's own `revoked = 0` guard."""
+    monkeypatch.setenv("AGAMI_REFRESH_TOKEN_MODE", mode)
+    revoking = {"on": False}
+
+    def check(username):
+        if revoking["on"]:
+            s = Store.from_env()
+            try:
+                oauth_server.revoke_refresh_tokens_for(s, username)
+            finally:
+                s.close()
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    revoking["on"] = True
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "access_token" not in r.json() and "refresh_token" not in r.json()
+    after = _refresh_rows()
+    # Nothing rewritten or minted: the same rows, revoked by the administrator rather than renewed.
+    assert [row["token_hash"] for row in after] == [row["token_hash"] for row in before]
+    assert all(row["revoked"] == 1 for row in after)
+
+
+def test_refresh_check_is_not_asked_for_a_revoked_token(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    first = _token_pair(c)
+    s = Store.from_env()
+    try:
+        oauth_server.revoke_refresh_tokens_for(s, "admin")
+    finally:
+        s.close()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert asked == []
+
+
+def test_refresh_check_is_not_asked_for_an_expired_token(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    first = _token_pair(c)
+    s = Store.from_env()
+    try:
+        s.execute("UPDATE oauth_refresh_token SET expires_at = ?", ("2000-01-01T00:00:00+00:00",))
+        s.commit()
+    finally:
+        s.close()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "expired" in r.text
+    assert asked == []
+
+
+def test_refresh_refusal_log_names_the_family_not_the_person(refresh_check_app, caplog):
+    def check(username):
+        raise ports.RefreshRefused("removed from the required group")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    family = _refresh_rows()[0]["family"]
+    with caplog.at_level("INFO", logger="oauth_server"):
+        _refresh_raw(c, first["refresh_token"])
+    lines = [rec.getMessage() for rec in caplog.records if "refresh refused" in rec.getMessage()]
+    assert len(lines) == 1
+    assert family in lines[0]
+    assert "admin" not in lines[0] and first["refresh_token"] not in lines[0]
