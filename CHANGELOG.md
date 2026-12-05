@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.34] — 2026-12-05
+
 ### Added
 
 - **`oidc.verify_refreshed_id_token(p, id_token, *, subject)`** verifies an ID token an identity
