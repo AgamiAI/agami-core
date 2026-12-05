@@ -19,8 +19,9 @@ below corresponds to one such version.
   which a refreshed token never carries, and requires `sub` to equal the subject the account is
   already bound to. `verify_id_token` is unchanged.
 - **An optional refresh check on the OAuth token endpoint** (`Adapters.refresh_check`, or
-  `oauth_server.set_refresh_check`). A consumer's `check(username)` is asked on every refresh-token
-  grant after the token is validated and before anything is issued, on a worker thread. Raising
+  `oauth_server.set_refresh_check`). A consumer's synchronous `check(username)` (an async one is
+  refused at registration) is asked on every refresh-token grant after the token is validated and
+  before anything is issued, on a worker thread. Raising
   `ports.RefreshRefused` answers `invalid_grant` and revokes that token's lineage; any other
   exception answers 500 and changes nothing. With no check registered, renewal is unchanged.
 

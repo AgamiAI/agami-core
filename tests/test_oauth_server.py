@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import json
 import re
@@ -1276,6 +1277,45 @@ def test_refresh_check_is_not_asked_for_a_token_core_already_refuses(refresh_che
 def test_set_refresh_check_refuses_a_non_callable(env):
     with pytest.raises(TypeError, match="callable"):
         oauth_server.set_refresh_check("not a function")
+
+
+def test_set_refresh_check_refuses_an_async_function(env):
+    async def check(username):
+        raise ports.RefreshRefused("never reached on a worker thread")
+
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(check)
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(functools.partial(check))
+
+
+def test_set_refresh_check_refuses_an_object_with_an_async_call(env):
+    class Check:
+        async def __call__(self, username):
+            raise ports.RefreshRefused("never reached on a worker thread")
+
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(Check())
+
+
+def test_refresh_check_that_returns_an_awaitable_is_a_server_error_not_an_allow(
+    refresh_check_app,
+):
+    async def refuse(username):
+        raise ports.RefreshRefused("never awaited")
+
+    def check(username):
+        # Passes registration as a plain function, yet hands back a coroutine whose body never runs.
+        return refuse(username)
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json()
+    # Neither renewed nor revoked: the unawaited coroutine is no answer at all.
+    assert _refresh_rows() == before
 
 
 def test_an_app_built_without_a_refresh_check_clears_an_earlier_one(refresh_check_app):

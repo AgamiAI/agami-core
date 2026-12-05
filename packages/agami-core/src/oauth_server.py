@@ -18,6 +18,7 @@ import base64
 import functools
 import hashlib
 import hmac
+import inspect
 import logging
 import os
 import re
@@ -897,8 +898,9 @@ def set_refresh_check(check: Callable[[str], None] | None) -> None:
     not a decision: the grant answers 500 `server_error`, issues nothing and revokes nothing, so the
     client can retry with the same token.
 
-    It runs on a worker thread (the sign-in pool, `async_offload.run_sign_in_check`), so it may make a
-    blocking network call. **It must fail open:** a provider that times out, errors or cannot be
+    It must be a plain synchronous function: it runs on a worker thread (the sign-in pool,
+    `async_offload.run_sign_in_check`), so it may make a blocking network call, and an `async def`
+    is refused here because nothing on that thread would await it. **It must fail open:** a provider that times out, errors or cannot be
     reached says nothing about the person, and treating that as a refusal would sign everyone out
     whenever the provider has a bad minute. Raise `RefreshRefused` only on a definite answer that the
     person no longer qualifies, and let a transient failure return (allow). Called by
@@ -909,7 +911,23 @@ def set_refresh_check(check: Callable[[str], None] | None) -> None:
         # Fail at registration, like `tools.set_statement_limits_provider`: a malformed adapter should
         # stop the app being built, not surface as a 500 on every renewal.
         raise TypeError("refresh check must be callable: (username) -> None")
+    if check is not None and _is_async_callable(check):
+        # Called on a worker thread, an async check returns a coroutine nobody awaits: its body never
+        # runs and the renewal is allowed. Refuse it now rather than fail open on every grant.
+        raise TypeError(
+            "refresh check must be a plain synchronous function: (username) -> None, not async"
+        )
     _REFRESH_CHECK = check
+
+
+def _is_async_callable(fn: object) -> bool:
+    """Whether calling `fn` yields a coroutine: an `async def`, an object with an async `__call__`,
+    or a `functools.partial` around either."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
+        getattr(fn, "__call__", None)
+    )
 
 
 async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
@@ -919,7 +937,13 @@ async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
     if check is None:
         return None
     try:
-        await run_sign_in_check(check, row["username"])
+        result = await run_sign_in_check(check, row["username"])
+        if inspect.isawaitable(result):
+            # Registration refuses async checks, but a sync wrapper can still hand back a coroutine.
+            # Its body never ran, so this is no answer at all: a fault, never an allow.
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError("refresh check returned an awaitable; it must be synchronous")
     except RefreshRefused as exc:
         # The whole family, not just this row: the refusal is about the person, so no token in this
         # lineage should renew again. Other lineages (other apps) are asked on their own renewal.
