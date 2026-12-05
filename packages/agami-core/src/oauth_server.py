@@ -137,9 +137,7 @@ def _signing_secret() -> str:
     return secret
 
 
-def issue_jwt(
-    subject: str, *, sid: str | None = None, client: dict[str, str] | None = None
-) -> str:
+def issue_jwt(subject: str, *, sid: str | None = None, client: dict[str, str] | None = None) -> str:
     """A self-signed HS256 JWT for `subject` — the Bearer token the transport will accept.
 
     `sid` identifies the CLIENT AUTHORIZATION this token belongs to, so one login driving two clients is
@@ -1176,7 +1174,9 @@ async def oidc_callback(request: Request) -> Response:
     # `admin_oidc_start` already refuses an unpinned provider; checked again here so a state minted
     # before the tenant setting changed cannot finish an admin sign-in.
     if claims.get("purpose") == "admin_login" and not p.pinned:
-        return _oauth_error("access_denied", "admin sign-in needs a tenant-pinned provider", status=403)
+        return _oauth_error(
+            "access_denied", "admin sign-in needs a tenant-pinned provider", status=403
+        )
     is_admin_login = claims.get("purpose") == "admin_login"
     if not is_admin_login:
         # `_issue_authorization_code` refuses this too; checking before the IdP exchange as well means a
@@ -1221,7 +1221,9 @@ async def oidc_callback(request: Request) -> Response:
         # value. Anything else is logged by class alone: an HTTP error can quote a URL, and a JWKS
         # lookup error quotes the token's `kid`, which whoever sent the token chose.
         named = isinstance(exc, (ValueError, jwt.PyJWTError))
-        reason = type(exc).__name__ if not named or isinstance(exc, jwt.PyJWKClientError) else str(exc)
+        reason = (
+            type(exc).__name__ if not named or isinstance(exc, jwt.PyJWKClientError) else str(exc)
+        )
         _log.warning("oidc sign-in refused (%s): %s", p.key, reason)
         if is_admin_login:
             return _oauth_error("access_denied", "OIDC verification failed", status=403)
