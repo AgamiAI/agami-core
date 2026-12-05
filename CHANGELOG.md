@@ -12,6 +12,22 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **`oidc.verify_refreshed_id_token(p, id_token, *, subject)`** verifies an ID token an identity
+  provider returned from a refresh-token grant. It makes every check sign-in makes except the nonce,
+  which a refreshed token never carries, and requires `sub` to equal the subject the account is
+  already bound to. `verify_id_token` is unchanged.
+- **An optional refresh check on the OAuth token endpoint** (`Adapters.refresh_check`, or
+  `oauth_server.set_refresh_check`). A consumer's synchronous `check(username)` (an async function
+  or async generator is refused at registration) is asked on every refresh-token grant after the
+  token is validated and before anything is issued, on a small worker pool of its own, so a slow
+  identity provider cannot hold the threads token validation runs on. No transaction is held open
+  while it runs. Returning None allows; raising `ports.RefreshRefused` answers `invalid_grant` and
+  revokes that token's lineage; any other exception, or any other return value (`False` included),
+  answers 500 and changes nothing. A token revoked while the check runs is still refused. With no
+  check registered, renewal is unchanged.
+
 ## [0.9.33] — 2026-12-02
 
 ### Added

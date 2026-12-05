@@ -1069,6 +1069,10 @@ def create_app(
     # for the same reason — the adapters are the composition root, so an app built without one must not
     # inherit a provider an earlier app in the same process installed.
     set_statement_limits_provider(getattr(adapters, "statement_limits", None))
+    # The refresh-token grant's check, registered the same way and unconditionally, for the same reason.
+    from oauth_server import set_refresh_check
+
+    set_refresh_check(getattr(adapters, "refresh_check", None))
     # Validate consumer-supplied tools up front so a malformed entry fails at construction with a
     # clear error, not later as a KeyError/500 inside tools/list or tools/call.
     for tool_name, meta in (extra_tools or {}).items():
