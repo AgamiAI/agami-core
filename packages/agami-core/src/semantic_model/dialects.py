@@ -102,11 +102,6 @@ class MissingName(ValueError):
     """A catalog read was handed no name where a schema or table belongs (#693)."""
 
 
-def _esc(s: str) -> str:
-    """Escape a string literal for embedding in SQL (single-quote doubling)."""
-    return s.replace("'", "''")
-
-
 # ---------------------------------------------------------------------------
 # Base dialect
 # ---------------------------------------------------------------------------
@@ -121,6 +116,10 @@ class Dialect:
     # would end the literal early (#439). Introspection reads skip the model pass, so this escaping
     # is their remaining defence.
     backslash_escapes: bool = False
+    # How a `'` inside a string literal is written. Doubling it is standard SQL, but some engines
+    # read `'it''s'` otherwise; those write it with a backslash escape, so they must also set
+    # `backslash_escapes` or a value's own backslash would run into it.
+    quote_escape: str = "''"
     # How the engine folds an unquoted identifier: "lower", "upper", or None where it matches
     # names case-insensitively as written.
     folds_unquoted: Optional[str] = None
@@ -164,7 +163,7 @@ class Dialect:
                               "(a table with no schema?); name each table as schema.table")
         if self.backslash_escapes:
             s = s.replace("\\", "\\\\")
-        return "'" + _esc(s) + "'"
+        return "'" + s.replace("'", self.quote_escape) + "'"
 
     def qualified(self, schema: Optional[str], table: str) -> str:
         if schema:
@@ -707,6 +706,10 @@ class Redshift(PostgreSQL):
     duration_rounds = True
     fk_enforced = False  # Redshift declares but does not enforce FKs
     unique_enforced = False  # nor unique keys
+    # Unlike Postgres, whose strings are standard-conforming by default, Redshift reads a backslash
+    # in a string literal as an escape (so does sqlglot's Redshift dialect): a value ending in one
+    # would leave the literal open.
+    backslash_escapes = True
 
     def tablesample(self, percent: str) -> Optional[str]:
         return None   # no TABLESAMPLE: a bounded read takes the first rows
@@ -956,6 +959,8 @@ class DuckDB(Dialect):
 class Databricks(Dialect):
     name = "Databricks"
     backslash_escapes = True
+    # Spark reads `'it''s'` as two adjacent literals joined, so `its`; written as octal, as on BigQuery.
+    quote_escape = "\\047"
     fk_enforced = False  # Unity Catalog constraints are informational
     duration_rounds = True
 
@@ -1112,6 +1117,9 @@ class BigQuery(Dialect):
     not_comparable_types = frozenset({"array", "struct", "json", "geography"})
     scans_unsized = False   # a LIMIT bills every byte of the columns it reads
     backslash_escapes = True
+    # No `''` escape here, so `'it''s'` does not read as `it's`. Octal rather than `\'`, because the read-only
+    # gate refuses a quote after a backslash on every engine, which would lose the statement.
+    quote_escape = "\\047"
 
     def tablesample(self, percent: str) -> Optional[str]:
         return f"TABLESAMPLE SYSTEM ({percent} PERCENT)"

@@ -12,6 +12,15 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A value with a quote or a backslash in it now stays one string literal on Redshift, BigQuery
+  and Databricks** (#647). Redshift reads a backslash as an escape, so a value ending in one left
+  the literal open; it is now doubled there, as on MySQL and Snowflake. BigQuery and Databricks do
+  not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
+  written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
+  now cut a long condition knowing that a backslash escapes there too.
+
 ## [0.9.34] — 2026-12-05
 
 ### Added
