@@ -12,6 +12,17 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
+  JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
+  include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now
+  listed for both joined tables, the way `ON o.email = c.email` is, including several keys, outer
+  joins, joins inside a subquery or CTE, and a chain of joins. A `NATURAL JOIN` lists the columns both
+  tables share when the model declares both; when it cannot tell (a CTE or subquery on one side), the
+  columns section says so instead of listing nothing. A USING key projected unqualified
+  (`SELECT email ... USING (email)`) is now flagged `sensitive` when the model marks it so.
+
 ## [0.9.34] — 2026-12-05
 
 ### Added

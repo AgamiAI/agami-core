@@ -4224,7 +4224,8 @@ def _aggregates_marker(tree, reports: list[AggregateReport],
 
 
 def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
-                    dropped_outputs: int, truncated: int = 0) -> Optional[str]:
+                    dropped_outputs: int, truncated: int = 0, unattributed_keys: int = 0,
+                    natural_unread: int = 0) -> Optional[str]:
     """What the `columns` section did NOT establish about THIS statement — null when nothing.
 
     Composed per receipt, the way `tables`, `joins` and `aggregates` compose theirs. The fixed
@@ -4246,6 +4247,10 @@ def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
     And `truncated`, the output columns with more conditions (or more metrics missing a condition, or
     more joins the model does not declare) than an item lists (ACE-177, ACE-178): a list cut short
     must not read as the whole slice.
+
+    And the join keys the references could not list (#626): a `USING` key whose table could not be
+    named, and a `NATURAL JOIN` whose shared columns the model could not tell. Either is a read the
+    list leaves out, so without a clause the list would claim to be every column the statement read.
     """
     unsettled = sum(1 for item in output_items if item["status"] == UNDETERMINED)
     differently = sum(1 for item in output_items if item["status"] == COMPUTED_DIFFERENTLY)
@@ -4260,6 +4265,10 @@ def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
          if truncated else ""),
         (f"{dropped_outputs} further output column(s) are not listed." if dropped_outputs else ""),
         (f"{dropped_refs} further column reference(s) are not listed." if dropped_refs else ""),
+        (f"{unattributed_keys} column(s) a JOIN ... USING reads could not be attributed to a table, "
+         "so they are not listed." if unattributed_keys else ""),
+        (f"{natural_unread} NATURAL JOIN(s) join on columns the model does not declare for both "
+         "sides, so the columns they read are not listed." if natural_unread else ""),
     ) if clause) or None
 
 
@@ -4716,8 +4725,11 @@ def assemble_receipt(
                               if str(getattr(c, "type", "") or "").lower() == "boolean")
     # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
     # its values withheld too (`_withholds`).
+    # A USING key is an identifier, not an `exp.Column`, so it is read off the joins as well (#626).
     statement_sensitive = any(_tkey(col.name) in sensitive_names
-                              for col in _find_all(tree, exp.Column))
+                              for col in _find_all(tree, exp.Column)) or any(
+        _tkey(key.name) in sensitive_names
+        for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
     # Output items whose condition lists did not fit (by position), counted onto the marker rather
     # than the item.
     truncated: set[int] = set()
@@ -4911,6 +4923,22 @@ def assemble_receipt(
             bare = cands[0] if len(cands) == 1 else None
         if bare is not None:
             ref_cols.add((bare, col.name))
+
+    def _declares(bare: str, cname: str) -> bool:
+        info = _declared_table(bare)
+        return bool(info) and any(_tkey(c.name) == _tkey(cname) for c in info[0].columns)
+
+    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
+        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
+        # or a renamed column list would need the statement's own projection read instead.
+        if not isinstance(source, exp.Table) or _cte_binding(source) is not None or _alias_columns(source):
+            return None
+        info = _declared_table(source.name)
+        return {_tkey(c.name): c.name for c in info[0].columns} if info else None
+
+    # USING and NATURAL keys name no `exp.Column`, so the walk above never saw them (#626).
+    join_keys = _join_key_references(tree, _declares, _declared_columns)
+    ref_cols |= join_keys.refs
 
     # assumptions: the load-bearing columns the answer leaned on whose description is
     # AI-written (ai_unvalidated) or unknown (ai_unknown). ai_unknown first, capped.
@@ -5141,7 +5169,8 @@ def assemble_receipt(
         "columns": {
             "items": column_items,
             "undetermined": _columns_marker(output_items, dropped_cols, dropped_outputs,
-                                            len(truncated)),
+                                            len(truncated), join_keys.unattributed,
+                                            join_keys.natural_unread),
         },
         "tables": {
             "items": table_items,
@@ -6216,6 +6245,108 @@ def _qualified_reference_origin(col: "exp.Column") -> Optional[tuple[str, str]]:
             written = source.name if isinstance(source, exp.Table) else col.table
             return _column_origin(col) or (written, col.name)
     return None
+
+
+class _JoinKeys(NamedTuple):
+    """The columns a statement reads as `USING` or `NATURAL` join keys, for the receipt's labels."""
+
+    refs: set[tuple[str, str]]
+    # USING keys whose table on one side could not be named, and NATURAL joins whose shared columns
+    # the model could not tell: both are reads the receipt cannot list, so they are counted instead.
+    unattributed: int
+    natural_unread: int
+
+
+def _is_comma_join(join: "exp.Join") -> bool:
+    """Whether a join is the comma in `FROM a, b`: sqlglot gives it no condition and no kind."""
+    return not any(join.args.get(key) for key in ("on", "using", "kind", "side", "method"))
+
+
+def _left_of(join: "exp.Join") -> list["exp.Expression"]:
+    """The relations a join's USING or NATURAL resolves against: everything written to its left,
+    nearest first, back to the nearest comma. `a, b JOIN c USING (k)` joins `c` to `b` alone,
+    because an explicit JOIN binds tighter than a comma, and sqlglot flattens both into one list."""
+    parent = join.parent
+    if parent is None:
+        return []
+    joins = parent.args.get("joins") or []
+    at = next((i for i, j in enumerate(joins) if j is join), len(joins))
+    left: list["exp.Expression"] = []
+    for prior in reversed(joins[:at]):
+        if prior.this is not None:
+            left.append(prior.this)
+        if _is_comma_join(prior):
+            return left
+    # A parenthesized join hangs its joins off the table it starts from, not off a SELECT.
+    if isinstance(parent, exp.Table):
+        return [*left, parent]
+    frm = parent.args.get("from_") or parent.args.get("from")
+    if isinstance(frm, exp.From) and frm.this is not None:
+        left.append(frm.this)
+    return left
+
+
+def _written_origin(source: "exp.Expression", cname: str) -> Optional[tuple[str, str]]:
+    """(name, column) for a key read from a source nothing could follow: the table it names, or
+    the alias a derived table was given, the way `_qualified_reference_origin` labels one."""
+    written = source.name if isinstance(source, exp.Table) else source.alias_or_name
+    return (written, cname) if written else None
+
+
+def _join_key_references(
+    tree: "exp.Expression",
+    declares: Callable[[str, str], bool],
+    columns_of: Callable[["exp.Expression"], "dict[str, str] | None"],
+) -> _JoinKeys:
+    """The (table, column) pairs `USING` and `NATURAL` joins read, which no `exp.Column` names.
+
+    A USING key is a bare identifier on the join, so the column walk never saw it, and a column read
+    only there was missing from the receipt — invisible to anything deciding from it whether a
+    sensitive column was touched (#626). Each key is listed for both sides, as `ON a.k = b.k` is.
+    The joined side always holds it, since the engine refuses a USING it does not. On the left, it
+    is every relation to the left that `declares` holds the column — after `a JOIN b USING (k)` the
+    two `k`s are one merged column, so a later `USING (k)` reads both; a lone relation on the left
+    must hold it, so it is listed even when the model does not say so; and when several relations
+    are there and none is known to hold it, the read is counted rather than guessed.
+
+    A NATURAL join's keys are the column names both sides share, which only the model can say:
+    `columns_of` gives a relation's declared columns (folded name -> spelling) or None. When any
+    side's columns are unknown the join is counted, never silently read as keyless.
+    """
+    refs: set[tuple[str, str]] = set()
+    unattributed = natural_unread = 0
+    for join in _find_all(tree, exp.Join):
+        right = join.this
+        if right is None:
+            continue
+        using = join.args.get("using") or []
+        left = _left_of(join)
+        if using:
+            names = [key.name for key in using if isinstance(key, (exp.Identifier, exp.Column)) and key.name]
+        elif str(join.args.get("method") or "").upper() == "NATURAL":
+            sides = [columns_of(right), *(columns_of(src) for src in left)]
+            if not left or any(side is None for side in sides):
+                natural_unread += 1
+                continue
+            shared = set(sides[0]).intersection(set().union(*sides[1:]))
+            names = [sides[0][key] for key in sorted(shared)]
+        else:
+            continue
+        for name in names:
+            right_origin = _origin_through(right, name, 0) or _written_origin(right, name)
+            if right_origin is None:
+                unattributed += 1
+            else:
+                refs.add(right_origin)
+            origins = [_origin_through(src, name, 0) for src in left]
+            hits = [o for o in origins if o is not None and declares(*o)]
+            if hits:
+                refs.update(hits)
+            elif len(left) == 1 and (lone := origins[0] or _written_origin(left[0], name)):
+                refs.add(lone)
+            else:
+                unattributed += 1
+    return _JoinKeys(refs, unattributed, natural_unread)
 
 
 def _computed_relations(sel: "exp.Select | None") -> frozenset[str]:
