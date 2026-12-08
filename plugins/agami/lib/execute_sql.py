@@ -3357,7 +3357,7 @@ def _execute_bounded(
 
     **The mechanism is a worker thread, because this layer holds nothing it can cancel.** An
     arbitrary ``Executor`` exposes one method and no connection, so the only thing this code owns is
-    its own WAIT — it starts the call on a daemon thread and joins with the budget.
+    its own WAIT — it starts the call on a daemon thread and waits, for the budget, for it to return.
 
     **The cost is an abandoned worker, and it is real.** On expiry the thread is still inside the
     driver call, and it stays there: nothing here cancels it, and it may hold a database connection
@@ -3410,6 +3410,14 @@ def _execute_bounded(
             # one at which saying no still prevents anything.
             raise _ExecutorSaturated(_EXECUTOR_SATURATED)
 
+    # Set by the worker the moment the executor has returned or raised, BEFORE it contends for
+    # `_abandoned_lock`. The caller decides abandonment from this, never from a flag written under
+    # the lock: a worker that finished the work but is still waiting for the lock would otherwise
+    # read as unfinished whenever the caller reached the lock first, and a call that had in fact
+    # returned would be refused. `worker.is_alive()` has the same hole, since a worker parked at
+    # the lock is still alive.
+    returned = threading.Event()
+
     def call() -> None:
         global _abandoned_workers
         try:
@@ -3417,29 +3425,24 @@ def _execute_bounded(
         except BaseException as exc:
             outcome["error"] = exc
         finally:
-            # `finished` and the slot release are set under the same lock the abandonment takes, so
-            # the SLOT ACCOUNTING cannot double-count: a worker that finishes in the sliver between
-            # the join timing out and the lock being taken decrements the slot the caller just took.
-            #
-            # The OUTCOME is not decided that cleanly, and the difference is a known defect — see
-            # issue #177. Whichever thread reaches this lock first decides: if the caller wins it
-            # reads `finished` unset and raises, so a call whose work had in fact completed is
-            # refused. It fails closed, and the built-in path is shielded by the per-statement
-            # watchdog firing a full skew earlier, so it is reachable only through an injected
-            # executor returning in that same instant. The repair is to signal the end of the WORK
-            # separately from this accounting, so the flag the caller reads cannot be delayed by
-            # lock contention. Do not "fix" it with `worker.is_alive()`: a worker parked here in
-            # its `finally` is still alive, and reads as abandoned in exactly the losing ordering.
+            returned.set()
+            # The slot is released under the same lock the caller takes to claim it, and the
+            # caller reads `returned` under that lock too, so there are exactly two orderings: the
+            # caller sees `returned` set and claims no slot (and `abandoned` stays unset here), or
+            # it sees it unset, claims the slot and marks `abandoned`, which this worker then
+            # reads and releases. Never both, never neither.
             with _abandoned_lock:
                 if outcome.get("abandoned"):
                     _abandoned_workers -= 1
-                outcome["finished"] = True
 
     worker = threading.Thread(target=call, name="agami-bounded-execute", daemon=True)
     worker.start()
-    worker.join(timeout_s + _OUTER_BOUND_SKEW_S)
+    returned.wait(timeout_s + _OUTER_BOUND_SKEW_S)
     with _abandoned_lock:
-        abandoned = not outcome.get("finished")
+        # Re-read under the lock rather than trusting `wait`'s return value: a worker that returns
+        # between the wait expiring and this line has its result used rather than discarded. A
+        # worker that returns after this line was genuinely still running at the bound.
+        abandoned = not returned.is_set()
         if abandoned:
             _abandoned_workers += 1
             outcome["abandoned"] = True
