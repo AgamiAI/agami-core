@@ -32,6 +32,15 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
 
 ## [0.9.34] — 2026-12-05
 
