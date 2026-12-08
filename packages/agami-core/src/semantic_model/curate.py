@@ -44,6 +44,7 @@ from .loader import (
     check_one_name,
     list_prompt_examples,
     load_datasource,
+    model_ref_path,
 )
 from .models import (
     Ambiguity,
@@ -1696,8 +1697,10 @@ def _model_dialect(root: Path) -> Optional[str]:
     for sc in doc.get("storage_connections") or []:
         if not isinstance(sc, dict):
             continue
-        ref = sc.get("ref") or f"datasources/{sc.get('name')}/storage.yaml"
-        st = sc.get("storage_type") or ((_load(root / ref) or {}) if (root / ref).exists() else {}).get("storage_type")
+        st = sc.get("storage_type")
+        if not st:
+            ref = model_ref_path(root, sc.get("ref") or f"datasources/{sc.get('name')}/storage.yaml")
+            st = ((_load(ref) or {}) if ref.exists() else {}).get("storage_type")
         if st:
             engines.add(str(st))
     try:
@@ -2066,8 +2069,8 @@ def _reconcile_ambiguity_groups(root: Path, table_path: Path, table: str, schema
     area_dirs = []
     for ref in ds.get("subject_areas") or []:
         rel = ref if isinstance(ref, str) else (ref or {}).get("path", "")
-        d = root / rel
-        area_dirs.append(d if d.is_dir() else root / "subject_areas" / str(rel))
+        d = model_ref_path(root, rel)
+        area_dirs.append(d if d.is_dir() else model_ref_path(root, "subject_areas", str(rel)))
     tables = [
         (table_key(str(t.get("name") or tp.stem), t.get("schema")), tp, t.get("column_groups") or {})
         for d in area_dirs

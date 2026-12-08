@@ -32,6 +32,14 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **A path the model names must stay inside the model folder** (#407). A storage connection's
+  `ref` (or its bare name), and a subject area's path, could point outside the model with `..`, an
+  absolute path or a link to a file elsewhere, and both the loader and `list_datasources`' engine read
+  followed it. That was refused only by the contained reads the plugin's permission hook runs. Now
+  every load refuses it with `OutsideModel`, naming the path the model wrote, and the listing reports
+  no engine for such a model rather than one read from the outside file. Both go through one helper,
+  so they cannot disagree; curation's own reads of the same paths use it too. Refs inside the model,
+  subfolders and links that stay inside included, load as before.
 
 ## [0.9.34] — 2026-12-05
 

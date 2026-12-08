@@ -1359,6 +1359,7 @@ def _local_engine(profile_dir: Path) -> "str | None":
     """
     try:
         import yaml
+        from semantic_model.loader import OutsideModel, model_ref_path
     except ImportError:  # no `[model]` extra: list the datasources, just without their engine
         return None
 
@@ -1370,18 +1371,26 @@ def _local_engine(profile_dir: Path) -> "str | None":
         return doc if isinstance(doc, dict) else {}
 
     def _declared(c: Any) -> "str | None":
+        # Each model-named path is bounded by the loader's own helper, so a ref the loader refuses
+        # is refused here too rather than read.
         if not isinstance(c, dict):  # a bare name: `storage_connections: [warehouse]`
-            return _read(profile_dir / "datasources" / str(c) / "storage.yaml").get("storage_type")
+            return _read(model_ref_path(profile_dir, "datasources", str(c), "storage.yaml")).get(
+                "storage_type")
         if c.get("ref"):
-            return _read(profile_dir / c["ref"]).get("storage_type")
+            return _read(model_ref_path(profile_dir, c["ref"])).get("storage_type")
         if c.get("storage_type"):
             return c["storage_type"]
         return _read(
-            profile_dir / "datasources" / str(c.get("name")) / "storage.yaml"
+            model_ref_path(profile_dir, "datasources", str(c.get("name")), "storage.yaml")
         ).get("storage_type")
 
     doc = _read(profile_dir / "datasource.yaml")
-    engines = {_declared(c) for c in (doc.get("storage_connections") or [])}
+    try:
+        engines = {_declared(c) for c in (doc.get("storage_connections") or [])}
+    except OutsideModel:
+        # The model will not load, so it declares no engine; reporting one from its other
+        # connections would describe a model the next call refuses.
+        return None
     # A connection that declares nothing is not a second opinion about the engine (see
     # `model_engines`): dropping it keeps an engine we do know instead of manufacturing ambiguity.
     engines.discard(None)

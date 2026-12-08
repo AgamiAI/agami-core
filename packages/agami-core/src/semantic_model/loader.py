@@ -203,17 +203,30 @@ def _present(path: Path) -> bool:
     return path.exists()
 
 
-def _model_path(root: Path, *parts: Any) -> Path:
+def model_ref_path(root: str | Path, *parts: Any) -> Path:
     """`root / parts…` for a path the model itself names (a storage `ref` or connection name, a
-    subject area's path), with a network or device part refused from its text first, when contained:
-    joined to `root` on POSIX, `\\\\host\\share` is an ordinary name and the joined path would no
-    longer show it."""
-    if _CONTAINED_ROOT.get() is not None:
-        for part in parts:
-            if _network_path(str(part)):
-                raise OutsideModel(f"{part} is a network or device path; this command reads only "
-                                   "files inside the model folder")
+    subject area's path), refused with OutsideModel unless it lands inside `root`, links resolved.
+    Always, not only when contained: `../../x.yaml`, an absolute path or a link out would otherwise
+    have the model read a file of the operator's that is not part of it. Every reader of such a path
+    goes through here (the loader, and the listing's engine read), so a listing can never report an
+    engine from a file the next load refuses. A network or device part is refused from its text
+    first: joined to `root` on POSIX, `\\\\host\\share` is an ordinary name and the joined path would no
+    longer show it, and on Windows resolving one can open an SMB session."""
+    root = Path(root)
+    named = os.path.join(*(str(p) for p in parts)) if parts else ""
+    for part in parts:
+        text = str(part)
+        if _network_path(text):
+            raise OutsideModel(f"{text} is a network or device path; a model names only files "
+                               "inside its own folder")
+        if os.path.isabs(text) or Path(text).anchor:
+            raise OutsideModel(f"{text} is an absolute path; a model names only files inside its "
+                               f"own folder {root}, by a path relative to it")
     path = root.joinpath(*parts)
+    _refuse_network_links(path)
+    if not inside_model(root, path):
+        raise OutsideModel(f"{named} resolves outside the model folder {root}; a model names only "
+                           "files inside its own folder")
     check_contained(path)
     return path
 
@@ -256,14 +269,14 @@ def load_datasource(root: str | Path, *, include_rejected: bool = False) -> Data
     connections: list[StorageConnection] = []
     for sc in ds_doc.get("storage_connections", []) or []:
         if isinstance(sc, dict) and "ref" in sc:
-            ref_path = _model_path(root, sc["ref"])
+            ref_path = model_ref_path(root, sc["ref"])
             connections.append(StorageConnection(**(_read_yaml(ref_path) or {})))
         elif isinstance(sc, dict) and "storage_type" in sc:
             connections.append(StorageConnection(**sc))
         else:
             # {name, ref} where ref missing -> try datasources/<name>/storage.yaml
             name = sc.get("name") if isinstance(sc, dict) else str(sc)
-            guess = _model_path(root, "datasources", str(name), "storage.yaml")
+            guess = model_ref_path(root, "datasources", str(name), "storage.yaml")
             if _present(guess):
                 connections.append(StorageConnection(**(_read_yaml(guess) or {})))
 
@@ -271,10 +284,10 @@ def load_datasource(root: str | Path, *, include_rejected: bool = False) -> Data
     subject_areas: list[SubjectArea] = []
     hidden = _Hidden()   # what is on disk but not served, by (schema, table)
     for sa_ref in ds_doc.get("subject_areas", []) or []:
-        sa_dir = _model_path(root, sa_ref if isinstance(sa_ref, str) else sa_ref.get("path", ""))
+        sa_dir = model_ref_path(root, sa_ref if isinstance(sa_ref, str) else sa_ref.get("path", ""))
         if not _present(sa_dir):
             # also accept a bare name under subject_areas/
-            sa_dir = _model_path(root, "subject_areas", str(sa_ref))
+            sa_dir = model_ref_path(root, "subject_areas", str(sa_ref))
         subject_areas.append(_load_subject_area(sa_dir, include_rejected=include_rejected, hidden=hidden))
 
     org = Datasource(
