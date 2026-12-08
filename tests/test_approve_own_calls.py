@@ -477,9 +477,9 @@ def test_every_approved_verb_runs_contained():
         assert getattr(handler, "within_model", False) is True, verb
 
 
-def test_a_verb_the_hook_does_not_approve_still_reads_a_ref_outside(tmp_path):
-    """The containment is only for the approved verbs: a model with a shared storage file outside
-    its folder still loads everywhere else."""
+def test_a_ref_outside_is_refused_whether_or_not_the_read_is_contained(tmp_path):
+    """A storage file outside the model folder is refused by every load, not only by the verbs the
+    hook approves: the listing's engine read follows the same ref, and the two must agree (#407)."""
     pytest.importorskip("pydantic")
     from semantic_model import loader
 
@@ -492,7 +492,8 @@ def test_a_verb_the_hook_does_not_approve_still_reads_a_ref_outside(tmp_path):
         "datasource: acme\nstorage_connections:\n  - ref: ../shared/storage.yaml\n"
         "subject_areas:\n  - subject_areas/sales\n",
     )
-    assert loader.load_datasource(root).storage_connections[0].name == "wh"
+    with pytest.raises(loader.OutsideModel, match="outside the model folder"):
+        loader.load_datasource(root)
     with loader.contained(root), pytest.raises(loader.OutsideModel):
         loader.load_datasource(root)
 
