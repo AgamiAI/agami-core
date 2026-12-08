@@ -4723,13 +4723,43 @@ def assemble_receipt(
     # The column names the model types boolean, wherever declared: only those read `x = FALSE`.
     boolean_names = frozenset(_tkey(c.name) for info in tidx.values() for c in info[0].columns
                               if str(getattr(c, "type", "") or "").lower() == "boolean")
+
+    def _declared_table(bare: str) -> Optional[tuple]:
+        """The model row a table name resolves to, or None when the model declares no such table.
+
+        A CTE name never resolves here, however closely it resembles a declared one: the statement
+        defined that name for itself, so the model's row is a fact about a table this statement did
+        not read. EVERY site that turns a name into model facts goes through this one function,
+        because the subtraction reaching only some of them is what let one receipt contradict
+        itself — `WITH orders AS (…) SELECT o.amount FROM orders o` reported `declared: false` in
+        `tables` while `columns` handed back `public.orders.amount` and `assumptions` handed back
+        the AI-written prose for a column the answer never touched.
+        """
+        return None if _tkey(bare) in cte_names else tidx.get(_tkey(bare))
+
+    table_sidx, table_decls = _schema_index(org), _table_decls(org)
+
+    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
+        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
+        # or a renamed column list would need the statement's own projection read instead. Resolved
+        # by (schema, name), the scope gate's rule, so `sales.t` never borrows `public.t`'s columns.
+        if not isinstance(source, exp.Table) or _alias_columns(source):
+            return None
+        t = _declared_reference(source, table_sidx, table_decls, dialect)[0]
+        return {_tkey(c.name): c.name for c in t.columns} if t else None
+
+    # USING and NATURAL keys name no `exp.Column`, so the column walk below never sees them (#626).
+    join_keys = _join_key_references(tree, _declared_columns)
+
     # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
     # its values withheld too (`_withholds`).
-    # A USING key is an identifier, not an `exp.Column`, so it is read off the joins as well (#626).
-    statement_sensitive = any(_tkey(col.name) in sensitive_names
-                              for col in _find_all(tree, exp.Column)) or any(
-        _tkey(key.name) in sensitive_names
-        for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
+    # A USING or NATURAL key is no `exp.Column`, so it is read off the joins as well (#626): every
+    # USING identifier, attributed or not, and every NATURAL key the model could tell.
+    statement_sensitive = (
+        any(_tkey(col.name) in sensitive_names for col in _find_all(tree, exp.Column))
+        or any(_tkey(key.name) in sensitive_names
+               for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
+        or any(_tkey(cname) in sensitive_names for _, cname in join_keys.refs))
     # Output items whose condition lists did not fit (by position), counted onto the marker rather
     # than the item.
     truncated: set[int] = set()
@@ -4874,19 +4904,6 @@ def assemble_receipt(
                             if status == UNDETERMINED and result.unconfirmed is not None else None),
         })
 
-    def _declared_table(bare: str) -> Optional[tuple]:
-        """The model row a table name resolves to, or None when the model declares no such table.
-
-        A CTE name never resolves here, however closely it resembles a declared one: the statement
-        defined that name for itself, so the model's row is a fact about a table this statement did
-        not read. EVERY site that turns a name into model facts goes through this one function,
-        because the subtraction reaching only some of them is what let one receipt contradict
-        itself — `WITH orders AS (…) SELECT o.amount FROM orders o` reported `declared: false` in
-        `tables` while `columns` handed back `public.orders.amount` and `assumptions` handed back
-        the AI-written prose for a column the answer never touched.
-        """
-        return None if _tkey(bare) in cte_names else tidx.get(_tkey(bare))
-
     def _tables_defining(cname: str) -> list[str]:
         out = []
         for b in used:
@@ -4924,20 +4941,6 @@ def assemble_receipt(
         if bare is not None:
             ref_cols.add((bare, col.name))
 
-    def _declares(bare: str, cname: str) -> bool:
-        info = _declared_table(bare)
-        return bool(info) and any(_tkey(c.name) == _tkey(cname) for c in info[0].columns)
-
-    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
-        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
-        # or a renamed column list would need the statement's own projection read instead.
-        if not isinstance(source, exp.Table) or _cte_binding(source) is not None or _alias_columns(source):
-            return None
-        info = _declared_table(source.name)
-        return {_tkey(c.name): c.name for c in info[0].columns} if info else None
-
-    # USING and NATURAL keys name no `exp.Column`, so the walk above never saw them (#626).
-    join_keys = _join_key_references(tree, _declares, _declared_columns)
     ref_cols |= join_keys.refs
 
     # assumptions: the load-bearing columns the answer leaned on whose description is
@@ -5044,7 +5047,6 @@ def assemble_receipt(
     # not called here for that reason.
     sites = _reference_sites(tree)
     node_of_ref = {id(site.ref): site.node for site in sites}
-    table_sidx, table_decls = _schema_index(org), _table_decls(org)
     dropped_refs = max(0, len(sites) - _RECEIPT_MAX_REFS)
     # How many of the LISTED references the accounting could not settle, for the marker below. A
     # reference counts here when it has declared filters and ANY one of them came back
@@ -6293,9 +6295,23 @@ def _written_origin(source: "exp.Expression", cname: str) -> Optional[tuple[str,
     return (written, cname) if written else None
 
 
+def _left_key_origin(source: "exp.Expression", cname: str,
+                     columns: "dict[str, str] | None") -> "tuple[str, str] | bool | None":
+    """Whether one relation left of a USING holds key `cname`: its (table, column) when it does,
+    False when the model says it does not, None when that cannot be told.
+
+    A plain table the model declares (`columns`) holds the key when its columns include it. Any
+    other relation holds it when a plain projection of a CTE or derived table hands it back, and is
+    unknown otherwise: an undeclared table, a star, a computed column."""
+    if columns is not None:
+        return (source.name, columns[_tkey(cname)]) if _tkey(cname) in columns else False
+    if isinstance(source, exp.Table) and _cte_binding(source) is None and not _alias_columns(source):
+        return None
+    return _origin_through(source, cname, 0)
+
+
 def _join_key_references(
     tree: "exp.Expression",
-    declares: Callable[[str, str], bool],
     columns_of: Callable[["exp.Expression"], "dict[str, str] | None"],
 ) -> _JoinKeys:
     """The (table, column) pairs `USING` and `NATURAL` joins read, which no `exp.Column` names.
@@ -6304,10 +6320,11 @@ def _join_key_references(
     only there was missing from the receipt — invisible to anything deciding from it whether a
     sensitive column was touched (#626). Each key is listed for both sides, as `ON a.k = b.k` is.
     The joined side always holds it, since the engine refuses a USING it does not. On the left, it
-    is every relation to the left that `declares` holds the column — after `a JOIN b USING (k)` the
-    two `k`s are one merged column, so a later `USING (k)` reads both; a lone relation on the left
-    must hold it, so it is listed even when the model does not say so; and when several relations
-    are there and none is known to hold it, the read is counted rather than guessed.
+    is every relation to the left known to hold the column — after `a JOIN b USING (k)` the two `k`s
+    are one merged column, so a later `USING (k)` reads both; a lone relation on the left must hold
+    it, so it is listed even when the model does not say so. When several relations are there, any
+    whose columns cannot be told may hold it too, so the read is counted rather than guessed, the
+    way `_using_pairs` counts it for the joins section — also when another relation is known to.
 
     A NATURAL join's keys are the column names both sides share, which only the model can say:
     `columns_of` gives a relation's declared columns (folded name -> spelling) or None. When any
@@ -6321,15 +6338,16 @@ def _join_key_references(
             continue
         using = join.args.get("using") or []
         left = _left_of(join)
+        left_columns = [columns_of(src) for src in left]
         if using:
             names = [key.name for key in using if isinstance(key, (exp.Identifier, exp.Column)) and key.name]
         elif str(join.args.get("method") or "").upper() == "NATURAL":
-            sides = [columns_of(right), *(columns_of(src) for src in left)]
-            if not left or any(side is None for side in sides):
+            mine = columns_of(right)
+            if not left or mine is None or any(side is None for side in left_columns):
                 natural_unread += 1
                 continue
-            shared = set(sides[0]).intersection(set().union(*sides[1:]))
-            names = [sides[0][key] for key in sorted(shared)]
+            shared = set(mine) & set().union(*left_columns)
+            names = [mine[key] for key in sorted(shared)]
         else:
             continue
         for name in names:
@@ -6338,13 +6356,17 @@ def _join_key_references(
                 unattributed += 1
             else:
                 refs.add(right_origin)
-            origins = [_origin_through(src, name, 0) for src in left]
-            hits = [o for o in origins if o is not None and declares(*o)]
-            if hits:
-                refs.update(hits)
-            elif len(left) == 1 and (lone := origins[0] or _written_origin(left[0], name)):
-                refs.add(lone)
-            else:
+            origins = [_left_key_origin(src, name, cols) for src, cols in zip(left, left_columns)]
+            hits = [o for o in origins if isinstance(o, tuple)]
+            if len(left) == 1:
+                lone = hits[0] if hits else _origin_through(left[0], name, 0) or _written_origin(left[0], name)
+                if lone:
+                    refs.add(lone)
+                else:
+                    unattributed += 1
+                continue
+            refs.update(hits)
+            if not hits or any(o is None for o in origins):
                 unattributed += 1
     return _JoinKeys(refs, unattributed, natural_unread)
 

@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agami" / "scripts"))
 
 from semantic_model import loader as L  # noqa: E402
+from semantic_model import models as m  # noqa: E402
 from semantic_model import runtime as rt  # noqa: E402
 
 
@@ -242,3 +243,109 @@ def test_a_sensitive_using_key_projected_unqualified_is_flagged_sensitive(org):
     items = _columns(org, "SELECT email FROM public.t t JOIN public.u u USING (email)")["items"]
     flagged = {i["column"] for i in items if i["kind"] == "reference" and i.get("sensitive")}
     assert {"public.t.email", "public.u.email"} <= flagged
+
+
+def test_a_using_key_also_held_by_an_undeclared_table_on_the_left_is_counted(org):
+    # `public.t` is known to hold `id`, but `a` is undeclared and may hold it too: `t.id` is listed
+    # and the read the model cannot place is counted, not dropped.
+    cols = _columns(org, "SELECT 1 FROM a JOIN public.t t ON a.k = t.x JOIN public.u u USING (id)")
+    refs = {i["column"] for i in cols["items"] if i["kind"] == "reference"}
+    assert {"public.t.id", "public.u.id"} <= refs
+    assert cols["undetermined"] and "USING" in cols["undetermined"]
+
+
+def test_a_using_key_a_declared_table_on_the_left_does_not_hold_leaves_the_marker_null(org):
+    # `public.v` is declared without `id`, so only `t` can hold it: nothing is left to count.
+    cols = _columns(
+        org, "SELECT 1 FROM public.v v JOIN public.t t ON v.y = t.x JOIN public.u u USING (id)"
+    )
+    refs = {i["column"] for i in cols["items"] if i["kind"] == "reference"}
+    assert {"public.t.id", "public.u.id"} <= refs and "public.v.id" not in refs
+    assert cols["undetermined"] is None
+
+
+def _metric_org(org, tmp_path):
+    metrics = tmp_path / "p" / "subject_areas" / "s" / "metrics"
+    metrics.mkdir()
+    (metrics / "x_total.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "x_total",
+                "calculation": "x_total",
+                "description": "x_total",
+                "bindings": {"PostgreSQL": "SUM(x)"},
+                "source_tables": ["t"],
+                "confidence": "confirmed",
+                "review_state": "approved",
+                "signed_off_by": "you@example.com",
+                "signed_off_role": "data_owner",
+                "signed_off_at": "2026-01-01T00:00:00Z",
+            }
+        )
+    )
+    return L.load_datasource(tmp_path / "p")
+
+
+@pytest.mark.parametrize(
+    "join",
+    ["NATURAL JOIN public.u u", "JOIN public.u u USING (email)"],
+)
+def test_a_sensitive_join_key_withholds_values_in_a_subquery_condition(org, tmp_path, join):
+    # `public.t` and `public.u` share the sensitive `email`, which a NATURAL JOIN reads under no
+    # column name: the statement read a sensitive column, so a condition holding a subquery keeps
+    # its values out of the receipt, as it does for a USING key or an explicit reference.
+    sql = (
+        f"SELECT SUM(t.x) AS n FROM public.t t {join} "
+        "WHERE t.cat IN (SELECT cat FROM public.v WHERE z = 7)"
+    )
+    (item,) = [
+        i for i in _columns(_metric_org(org, tmp_path), sql)["items"] if i["kind"] == "output"
+    ]
+    assert "z = <withheld>" in item["restrictions"][0]
+
+
+def test_a_natural_join_without_a_sensitive_key_still_shows_values(org, tmp_path):
+    # `public.t` and `public.v` share no column, so nothing sensitive is read and the value stays.
+    sql = (
+        "SELECT SUM(t.x) AS n FROM public.t t NATURAL JOIN public.v v "
+        "WHERE t.cat IN (SELECT cat FROM public.v WHERE z = 7)"
+    )
+    (item,) = [
+        i for i in _columns(_metric_org(org, tmp_path), sql)["items"] if i["kind"] == "output"
+    ]
+    assert "z = 7" in item["restrictions"][0]
+
+
+def _schema_table(schema: str, name: str, columns: list[str]) -> "m.Table":
+    return m.Table(
+        name=name,
+        schema=schema,
+        storage_connection="c",
+        grain=[columns[0]],
+        columns=[m.Column(name=c, type="integer") for c in columns],
+    )
+
+
+def test_a_natural_join_reads_the_columns_of_the_schema_it_names():
+    # Two tables called `t`: `public.t` shares `id` and `email` with `public.u`, `sales.t` shares
+    # `id` and `y`. A NATURAL JOIN on `sales.t` must not borrow `public.t`'s columns.
+    org = m.Datasource(
+        datasource="acme",
+        subject_areas=[
+            m.SubjectArea(
+                name="s",
+                tables_defined=[
+                    _schema_table("public", "t", ["id", "x", "email"]),
+                    _schema_table("sales", "t", ["id", "y"]),
+                    _schema_table("public", "u", ["id", "y", "email"]),
+                ],
+            )
+        ],
+    )
+    sales = _references(org, "SELECT 1 FROM sales.t s NATURAL JOIN public.u u")
+    assert {"public.u.id", "public.u.y"} <= sales and "public.u.email" not in sales
+    public = _references(org, "SELECT 1 FROM public.t p NATURAL JOIN public.u u")
+    assert {"public.u.id", "public.u.email"} <= public and "public.u.y" not in public
+    # Unqualified, `t` could be either: the join is counted, not read off one of them.
+    cols = _columns(org, "SELECT 1 FROM t NATURAL JOIN public.u u")
+    assert cols["undetermined"] and "NATURAL" in cols["undetermined"]
