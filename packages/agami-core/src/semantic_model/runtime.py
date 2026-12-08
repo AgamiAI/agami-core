@@ -1818,7 +1818,7 @@ def _echo_expr(text: str) -> str:
 _ECHO_MAX_CONDITION_CHARS = 500
 # The dialects whose string literals take a backslash escape (`'it\'s'`).
 _BACKSLASH_DIALECTS = frozenset({"mysql", "bigquery", "spark", "spark2", "databricks", "hive",
-                                 "snowflake", "clickhouse", "doris", "starrocks"})
+                                 "snowflake", "clickhouse", "doris", "starrocks", "redshift"})
 
 
 def _echo_condition(text: str, dialect: "str | None" = None) -> str:

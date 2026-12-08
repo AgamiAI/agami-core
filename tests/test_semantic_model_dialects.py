@@ -65,14 +65,59 @@ def test_quoting_per_family():
     assert D.get_dialect("sqlserver").quote_ident("x") == "[x]"
 
 
-@pytest.mark.parametrize("key", ["mysql", "snowflake", "bigquery", "databricks"])
+@pytest.mark.parametrize("key", ["mysql", "snowflake", "bigquery", "databricks", "redshift"])
 def test_a_trailing_backslash_cannot_end_the_literal_where_it_escapes(key):
     """These engines read `\\` as an escape inside a string literal, so `'acme\\'` would leave the
     literal open (#439)."""
     d = D.get_dialect(key)
     assert d.quote_lit("acme\\") == "'acme\\\\'"
-    assert d.quote_lit("it's\\") == "'it''s\\\\'"
     assert d.quote_lit("orders\\") in d.sql_columns("SALES_DATA", "orders\\")
+
+
+@pytest.mark.parametrize("key", ["mysql", "snowflake", "redshift"])
+def test_a_quote_is_doubled_where_the_engine_reads_a_doubled_quote(key):
+    assert D.get_dialect(key).quote_lit("it's\\") == "'it''s\\\\'"
+
+
+@pytest.mark.parametrize("key", ["bigquery", "databricks"])
+def test_a_quote_is_written_in_octal_where_a_doubled_quote_is_two_literals(key):
+    """Neither engine reads `''` as a quote, and the read-only gate refuses `\\'` on every engine,
+    since it cannot know whether a backslash before a quote escapes it. `\\047` is a quote to both
+    and puts no quote after a backslash."""
+    assert D.get_dialect(key).quote_lit("it's\\") == "'it\\047s\\\\'"
+
+
+_ROUND_TRIP_VALUES = ["it's", "ends\\", "a\\'b", "\\\\", "", "a\\047b", "'1", "''", "x'''y"]
+
+
+@pytest.mark.parametrize("value", _ROUND_TRIP_VALUES, ids=repr)
+@pytest.mark.parametrize("key", ALL)
+def test_a_quoted_value_reads_back_as_one_literal_equal_to_it(key, value):
+    """A value taken from the data and put into a literal must stay one literal: escaped the wrong
+    way for the engine, the literal ends early or runs on, and the text after it is read as SQL."""
+    sqlglot = pytest.importorskip("sqlglot")
+    from semantic_model import sql_dialect
+
+    d = D.get_dialect(key)
+    lit = d.quote_lit(value)
+    read = sql_dialect.sqlglot_dialect(d.name)
+    tree = sqlglot.parse_one(f"SELECT {lit} AS x, 'next' AS y", read=read)
+    assert len(tree.expressions) == 2, lit
+    first = tree.expressions[0].this
+    assert isinstance(first, sqlglot.exp.Literal) and first.is_string, lit
+    assert first.this == value, lit
+
+
+@pytest.mark.parametrize("value", ["it's", "a'b'1"], ids=repr)
+@pytest.mark.parametrize("key", ALL)
+def test_a_value_carrying_a_quote_passes_the_read_only_gate(key, value):
+    """The gate refuses a quote after an odd run of backslashes on every engine, so an escape that
+    wrote one would lose every probe of a value carrying a quote. (A backslash before a quote, and
+    three quotes in a row, are refused there by design, so values that need them are not tried.)"""
+    from sql_guard import check_read_only
+
+    lit = D.get_dialect(key).quote_lit(value)
+    assert check_read_only(f"SELECT {lit} AS x") is None, lit
 
 
 @pytest.mark.parametrize("key", ["postgres", "sqlite", "sqlserver", "duckdb", "trino", "oracle"])
