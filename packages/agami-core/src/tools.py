@@ -40,7 +40,7 @@ from contextvars import ContextVar, Token
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 if TYPE_CHECKING:
     from ports import Org
@@ -4967,6 +4967,37 @@ def _audit_is_load_bearing() -> bool:
     return _hosted()
 
 
+# What a caller is told when a served audit write failed. The same next step as the
+# `audit_unavailable` refusal, because it is the same broken thing; but "ran" rather than "was not
+# run", because by the time a write fails the statement may have executed, and the result withheld.
+AUDIT_WRITE_FAILED_MESSAGE = (
+    "This call could not be recorded in the audit database, so its result is withheld. "
+    "Restore the audit database, then run the call again."
+)
+
+
+class AuditWriteFailed(RuntimeError):
+    """A served audit write failed. Its text is `AUDIT_WRITE_FAILED_MESSAGE` and nothing else.
+
+    The driver's message quotes our INSERT and names our tables, and an exception escaping a tool
+    handler is turned into caller-facing text by whichever transport catches it — the stdio server
+    here, the MCP SDK on HTTP, outside any code of ours. So the raw text cannot ride on the
+    exception at all: it goes to the server log (ACE-039's split) and is chained as `__cause__`,
+    where a logged traceback still shows it and no `str(exc)` does."""
+
+    def __init__(self) -> None:
+        super().__init__(AUDIT_WRITE_FAILED_MESSAGE)
+
+
+def _raise_audit_write_failed(what: str) -> NoReturn:
+    """Log the in-flight write failure for the operator, then raise it classified for the caller.
+    Call from inside the `except` that caught it."""
+    from execute_sql import _RAW_LOG
+
+    _RAW_LOG.error("%s audit write failed; withholding the result", what, exc_info=True)
+    raise AuditWriteFailed() from sys.exc_info()[1]
+
+
 def _record_query(rec: dict[str, Any]) -> None:
     """Log a query execution through the DB sink (AGAMI_DB_URL) or the local jsonl.
 
@@ -5013,12 +5044,12 @@ def _record_query(rec: dict[str, Any]) -> None:
             store.close()
     except Exception:
         if _audit_is_load_bearing():
-            # Served: no record, no answer. Raised rather than logged, and deliberately not wrapped
-            # in a friendlier exception — this escapes past `_emit`, so the caller gets a transport
-            # error and the operator gets the traceback. Converting it into a tidy refusal Envelope
-            # is not available: that Envelope would itself need an audit row, written through this
-            # same broken sink.
-            raise
+            # Served: no record, no answer. Raised, not logged — this escapes past `_emit`, so the
+            # caller gets a transport error instead of the rows. Converting it into a tidy refusal
+            # Envelope is not available: that Envelope would itself need an audit row, written
+            # through this same broken sink. Raised CLASSIFIED: the transport relays an escaping
+            # exception's text to the caller, and the driver's text is the operator's.
+            _raise_audit_write_failed("query-execution")
         # Local: no SQL, no question, no org — the record's own fields are the caller's data, and
         # this line goes to the server log. The exception and the stack say where the write broke.
         _LOG.warning("query-execution audit write failed; the answer is unaffected", exc_info=True)
@@ -5477,7 +5508,9 @@ def _record_tool_call(rec: dict[str, Any]) -> None:
                          type(exc).__name__)
             return
         if _audit_is_load_bearing():
-            raise
+            # Classified for the reason `_record_query` gives: this raises out of the HTTP
+            # transport's `finally`, and the SDK hands `str(exc)` to the caller.
+            _raise_audit_write_failed("tool-call")
         _LOG.warning("tool-call audit write failed; the answer is unaffected", exc_info=True)
 
 

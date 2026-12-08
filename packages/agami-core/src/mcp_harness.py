@@ -33,9 +33,12 @@ import json
 import sys
 from typing import Any, Callable
 
+from guardrail import RULE_AUDIT_UNAVAILABLE
 from tools import (
+    AUDIT_WRITE_FAILED_MESSAGE,
     SERVER_NAME,
     TOOLS,
+    AuditWriteFailed,
     bootstrap_paths,
     server_instructions,
     server_version,
@@ -47,6 +50,14 @@ from tools import (
 # the server echoes it back to accept it (see _handle_initialize). This is the value we assume only
 # when a client connects without naming one (older clients) — it's a fallback, not a pin.
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+# What a caller is told when a tool raised something nobody classified. Its text is the one string
+# here nobody has read — a driver message quoting our SQL, a path, a DSN — so it goes to stderr, the
+# operator's channel on this transport, and never into the reply.
+UNEXPECTED_TOOL_FAILURE_MESSAGE = (
+    "The tool failed because of an unexpected error on the server. "
+    "The details are in the server log."
+)
 
 
 def _log(msg: str) -> None:
@@ -108,10 +119,22 @@ def _handle_tools_call(req_id: Any, params: dict[str, Any]) -> None:
         _result(req_id, {"content": [{"type": "text", "text": text}], "isError": False})
     except Exception as exc:  # never let one tool call kill the server
         _log(f"tool {name} raised: {exc!r}")
+        error = _classified_error(exc)
         _result(req_id, {
-            "content": [{"type": "text", "text": json.dumps({"error": {"kind": "other", "remediation": str(exc)}})}],
+            "content": [{"type": "text", "text": json.dumps({"error": error})}],
             "isError": True,
         })
+
+
+def _classified_error(exc: Exception) -> dict[str, str]:
+    """The caller's account of a raised tool call: a kind and a sentence we wrote, never `str(exc)`.
+
+    A failed audit write is named as one, because the caller's next step differs — the result was
+    withheld for want of a record, and retrying before the store is restored gets the same answer.
+    """
+    if isinstance(exc, AuditWriteFailed):
+        return {"kind": RULE_AUDIT_UNAVAILABLE, "remediation": AUDIT_WRITE_FAILED_MESSAGE}
+    return {"kind": "other", "remediation": UNEXPECTED_TOOL_FAILURE_MESSAGE}
 
 
 def serve() -> int:

@@ -2395,8 +2395,8 @@ def _governance_enforced() -> bool:
 
 
 def _audit_store_reachable() -> bool:
-    """Whether the audit store can be opened right now — the pre-execution half of principle 7
-    (ACE-097).
+    """Whether the audit store can be opened right now AND holds the tables the record is written
+    to — the pre-execution half of principle 7 (ACE-097).
 
     Recording happens at the tool edge, AFTER the statement ran: `tools._record_execution` is called
     from `tools._emit`, the serializer. So closing the swallows there can only turn a lost record
@@ -2414,6 +2414,16 @@ def _audit_store_reachable() -> bool:
     already gone), and anything cheaper does not establish reachability at all. The deployment
     already pays a comparable per-request open in `tools._model_version`; pooling the pair is
     ACE-028's, not this slice's.
+
+    **Opening is not enough, so it also reads the migration record.** A fresh database, or one a
+    migration run stopped part-way through, opens perfectly and then fails the recording INSERT on a
+    missing table or column — after the statement has run. The HTTP server migrates at boot and
+    refuses to start on a failure, but the stdio server migrates nothing, so pointed at a new app
+    database it executed unrecorded on every call. Any core migration missing from
+    `schema_migrations` therefore refuses exactly as an unopenable store does. It is one read of a
+    table of a few dozen rows, on the connection the open above already paid for, and the answer is
+    deliberately not cached for the reason a health flag is not: a database dropped and recreated
+    under the same URL would keep reading as migrated.
 
     Local is always True and never opens anything. `governance-principles.md` scopes the principles
     to the served deployment, and locally there is no store to reach: `_record_query` writes jsonl,
@@ -2452,7 +2462,20 @@ def _audit_store_reachable() -> bool:
         # unreachable, never as fine.
         _RAW_LOG.warning("the audit store url is set but empty; treating it as unreachable")
         return False
-    store.close()
+    try:
+        missing = store.unapplied_core_migrations()
+    except Exception:
+        # No `schema_migrations` at all: nothing has ever migrated this database. The driver's text
+        # names our tables, so it is the operator's, on the same logger as the unreachable case.
+        _RAW_LOG.warning("the audit store has never been migrated; refusing to execute unrecorded",
+                         exc_info=True)
+        return False
+    finally:
+        store.close()
+    if missing:
+        _RAW_LOG.warning("the audit store is missing %d migration(s), from %s; refusing to execute "
+                         "unrecorded", len(missing), missing[0])
+        return False
     return True
 
 

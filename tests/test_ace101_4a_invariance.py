@@ -119,15 +119,22 @@ def _pass_off(tmp_path: Path, monkeypatch) -> None:
     autouse fixture in `tests/conftest.py` pins it on for every other file. Setting a falsy value
     would test the parser; deleting it tests the default, which is the security-relevant direction.
 
-    The app database is a REACHABLE SQLite file, not an unreachable URL. `_audit_store_reachable`
-    runs above every gate below it, so an unreachable store turns all of these into
-    `audit_unavailable` and the file would go green measuring the wrong refusal entirely.
+    The app database is a REACHABLE, MIGRATED SQLite file, not an unreachable URL.
+    `_audit_store_reachable` runs above every gate below it, so an unreachable store turns all of these into
+    `audit_unavailable` and the file would go green measuring the wrong refusal entirely — and so
+    does one that opens but has never been migrated, since it has nowhere to write the record.
 
     The artifacts directory is pointed at nothing that exists. With the pass off no model is consulted
     at all, and proving that is part of the point: a vector that only refused because a model happened
     to be resolvable would not be proving the gate is above the pass.
     """
-    monkeypatch.setenv("AGAMI_DB_URL", "sqlite://" + str(tmp_path / "app.db"))
+    from store import Store
+
+    app_db = "sqlite://" + str(tmp_path / "app.db")
+    store = Store.connect(app_db)
+    store.run_migrations()
+    store.close()
+    monkeypatch.setenv("AGAMI_DB_URL", app_db)
     monkeypatch.delenv("APP_DATABASE_URL", raising=False)
     monkeypatch.delenv("AGAMI_GOVERNANCE_ENFORCED", raising=False)
     monkeypatch.delenv("AGAMI_ORG_ID", raising=False)
