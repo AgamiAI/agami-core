@@ -74,6 +74,9 @@ from _plugin_version import (  # noqa: E402
     stale_warning,
 )
 
+# One answer to "which folder, and which models are in it", shared with every other skill's first call.
+from resolve_artifacts import artifacts_dir_source, models_in  # noqa: E402
+
 _VERSION_HELPER = Path(__file__).resolve().parent / "_plugin_version.py"
 _PYTHON_SH = Path(__file__).resolve().parent / "_python.sh"
 
@@ -363,14 +366,6 @@ def _resolve_interpreter(db_type: str | None, configured: str | None) -> dict:
             "candidates_scored": scored, "warnings": warnings}
 
 
-def _models_in(art: Path) -> list[str]:
-    """Every database under `art` that has a model (a `<name>/datasource.yaml`), sorted."""
-    try:
-        return sorted(d.name for d in art.iterdir() if (d / "datasource.yaml").is_file())
-    except OSError:
-        return []
-
-
 def _env_profile_has_no_model(profile: str, art: Path) -> dict | None:
     """The anomaly for an AGAMI_PROFILE that names a database with no model while others have one.
 
@@ -379,27 +374,13 @@ def _env_profile_has_no_model(profile: str, art: Path) -> dict | None:
     anywhere that IS a first run, so it is not flagged."""
     if (agami_paths.profile_dir(profile, art) / "datasource.yaml").is_file():
         return None
-    existing = _models_in(art)
+    existing = models_in(art)
     if not existing:
         return None
     return {"kind": "env_profile_has_no_model", "where": "AGAMI_PROFILE", "profile": profile,
             "existing": existing,
             "detail": (f"AGAMI_PROFILE is set to '{profile}', and that database has no model. Databases with a "
                        f"model: {', '.join(existing)}. Unset AGAMI_PROFILE or set it to one of them.")}
-
-
-def artifacts_dir_source() -> str:
-    """Where `agami_paths.artifacts_dir()` found the folder, in its own order: `env`
-    (AGAMI_ARTIFACTS_DIR), `pointer` (a non-empty ~/.config/agami/path) or `default`. The skill
-    asks for a folder only on `default`, so it never has to read the pointer file itself."""
-    if os.environ.get("AGAMI_ARTIFACTS_DIR"):
-        return "env"
-    try:
-        if agami_paths.POINTER_PATH.exists() and agami_paths.POINTER_PATH.read_text(encoding="utf-8").strip():
-            return "pointer"
-    except OSError:
-        pass
-    return "default"
 
 
 def gitignore_state(art: Path) -> str:

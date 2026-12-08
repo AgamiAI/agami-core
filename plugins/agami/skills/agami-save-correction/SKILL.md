@@ -39,9 +39,9 @@ If plan mode is not active, skip this phase silently and go to Phase 1.
 
 ### 1a — resolve the active profile and artifacts_dir
 
-Resolve `<profile>` in this order: `AGAMI_PROFILE` env var → `active_profile` field in `<artifacts_dir>/local/.config` → literal string `"default"` (legacy fallback). When `<artifacts_dir>/<profile>/datasource.yaml` is missing, first rule out an `AGAMI_PROFILE` that names a database with no model ([`shared/file-layout.md`](../../shared/file-layout.md#when-agami_profile-names-a-database-with-no-model)): when it does, say so and stop.
+Before anything reads `<artifacts_dir>`, run `bash "${CLAUDE_PLUGIN_ROOT}/scripts/py" resolve_artifacts.py`, per [`shared/file-layout.md → Resolve first`](../../shared/file-layout.md#resolve-first-the-one-step-every-skill-starts-with). From here on `<artifacts_dir>` is `data.artifacts_dir` and `<profile>` is `data.profile`, and nothing else. On `choose_profile`, ask which database on the card that page describes, then resolve again with `--profile`. On `no_model`, say `data.detail` (it names the folder, or the `AGAMI_PROFILE` that points at a database with no model) and stop. Never search the home folder or anywhere else for a model.
 
-Resolve `<artifacts_dir>` per [`shared/file-layout.md → Configuring artifacts_dir`](../../shared/file-layout.md#configuring-artifacts_dir): `AGAMI_ARTIFACTS_DIR` env var → `<artifacts_dir>/local/.config.artifacts_dir` → default `$HOME/agami-artifacts`. All examples / model / datasource.md paths in this skill resolve under `<artifacts_dir>/<profile>/`. USER_MEMORY.md is at `<artifacts_dir>/USER_MEMORY.md` (top-level, cross-database).
+All examples / model / datasource.md paths in this skill resolve under `<artifacts_dir>/<profile>/`. USER_MEMORY.md is at `<artifacts_dir>/USER_MEMORY.md` (top-level, cross-database).
 
 Then create the scratch folder every later step writes to: `mkdir -p "<artifacts_dir>/local/tmp"` (Claude's Write tool and a `>` redirect both need it to exist).
 

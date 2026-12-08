@@ -32,6 +32,18 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **`AGAMI_ARTIFACTS_DIR` is applied before a skill looks at anything, and reconcile no longer writes
+  into another model's folder** (#644). agami-query and agami-reconcile checked
+  `<artifacts_dir>/local/credentials` before they had worked out where the artifacts folder was, so a
+  run pointed at a folder with a model checked `~/agami-artifacts`, found nothing and asked the person
+  to connect again; reconcile then searched the home folder, took another model's folder and wrote its
+  scratch files and run folder there. A new `resolve_artifacts.py` prints the folder (environment
+  variable, then the saved pointer, then `~/agami-artifacts`), the profile and the credentials path in
+  one call, and every skill that reads a model or credentials (query, reconcile, eval, serve, model,
+  save-correction, save-golden) runs it first and uses only its answer. A folder with no model is
+  named and the skill stops; nothing searches the home folder for one. When several databases have a
+  model and none is active, the skill asks which. Three skills also stopped describing a stale order
+  that read the folder from `.config`.
 
 ## [0.9.34] — 2026-12-05
 

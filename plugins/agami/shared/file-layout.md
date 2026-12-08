@@ -75,16 +75,45 @@ local_dir="$artifacts_dir/local"   # credentials, .config, dashboards, logs
 
 Scripts import `agami_paths` (the single source of truth): `agami_paths.artifacts_dir()`, `.local_dir()`, `.credentials_path()`, `.config_path()`, etc. The semantic-model tools (`sm …` / `semantic_model.cli`) take the profile root (`<artifacts_dir>/<profile>/`) as a positional argument.
 
+### Resolve first: the one step every skill starts with
+
+Every skill that reads a model or credentials runs this **before anything else touches
+`<artifacts_dir>`**, before any credentials check and before any preflight that reads a file there:
+
+```bash
+bash "<plugin_root>/scripts/py" resolve_artifacts.py [--profile <name>]
+```
+
+It prints `{data}` with `artifacts_dir`, `profile`, `profile_dir`, `credentials_path`,
+`credentials_present` (the profile has a `[section]` there), `models` (the profiles in that folder
+that have a model) and `status`. From then on, every path in the skill is built from that answer and
+nothing else: `<artifacts_dir>` is `data.artifacts_dir`, `<profile>` is `data.profile`, the credentials
+check reads `data.credentials_present`. Don't work the folder out again by hand, and don't read the
+pointer file or `.config` yourself. Pass `--profile` only when the person or a page named one.
+
+Branch on `data.status`:
+
+- **`ready`**: the profile has a model. Carry on.
+- **`choose_profile`**: the folder holds several models and none is active. Ask which on a card
+  ([`question-cards.md`](question-cards.md)): one question, header `Database`, one option per name in
+  `data.models` (up to four; more go in "Other"). Then run the resolver again with `--profile <picked>`.
+- **`no_model`**: say `data.detail` in one line. It names the folder, and when `AGAMI_PROFILE` points at
+  a database with no model it says that instead. Then stop, or hand off to agami-connect where the skill
+  says to: it builds into this same folder. When `data.models` is not empty the folder does have
+  models, so offer those rather than a new connection.
+
+**Never search the home folder, or any other folder, for a model or a `datasource.yaml`.** The resolved
+folder is the only place this run's model can be. A model found anywhere else belongs to another
+folder: reading it answers from the wrong semantic model, and writing there (scratch files, a
+reconcile run) changes a model the person did not choose.
+
 ### When `AGAMI_PROFILE` names a database with no model
 
 `AGAMI_PROFILE` wins over `.config`'s `active_profile`, so a variable left set to a database that has no
-model (say `main`) points every skill at nothing. Before a skill treats a missing
-`<artifacts_dir>/<profile>/datasource.yaml` as "no model yet" and hands off to agami-connect, it runs
-`bash "<plugin_root>/scripts/py" connect_resolve.py` once. If `anomalies` holds
-`env_profile_has_no_model`, the model is not missing, the variable is pointing elsewhere: say its
-`detail` in one line (it names the variable, the database and the databases that have a model) and
-stop. Do not start a new connection under that name. Without the anomaly (the variable is unset, or no
-database has a model yet), hand off to agami-connect as the skill says.
+model (say `main`) points every skill at nothing. The resolver above reports it as `no_model`, with a
+`detail` that names the variable, the database and the databases that have a model: say it in one line
+and stop. Do not start a new connection under that name. (agami-connect, which runs
+`connect_resolve.py` instead, sees the same case as its `env_profile_has_no_model` anomaly.)
 
 ## Permissions
 
