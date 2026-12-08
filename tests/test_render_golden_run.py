@@ -243,17 +243,27 @@ def test_the_report_loads_nothing_from_the_network():
 def test_the_renderer_imports_only_the_standard_library():
     """The plugin's scripts run under whatever `python3` a user has, with no package installed —
     and this one has a second reason: it must not need a SQL parser. That is why the run writes the
-    statement difference into its artifact instead of leaving it to be re-derived here."""
-    tree = ast.parse(RENDERER.read_text(encoding="utf-8"))
+    statement difference into its artifact instead of leaving it to be re-derived here.
 
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported |= {alias.name.split(".")[0] for alias in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            imported.add(node.module.split(".")[0])
+    Two of the plugin's own helpers are allowed beside the standard library, each held to the same
+    rule at import time: one fills the template, the other writes the file owner-only."""
 
-    assert imported <= set(sys.stdlib_module_names), sorted(imported - set(sys.stdlib_module_names))
+    def imports(path: Path, nodes) -> set[str]:
+        found = set()
+        for node in nodes(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                found |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                found.add(node.module.split(".")[0])
+        return found
+
+    helpers = {"_page_fill", "_scratch_out"}
+    stdlib = set(sys.stdlib_module_names)
+    imported = imports(RENDERER, ast.walk)
+    assert imported <= stdlib | helpers, sorted(imported - stdlib - helpers)
+    for helper in helpers:
+        top = imports(RENDERER.parent / f"{helper}.py", lambda tree: tree.body)
+        assert top <= stdlib, (helper, sorted(top - stdlib))
 
 
 # --- The two data rules ---------------------------------------------------

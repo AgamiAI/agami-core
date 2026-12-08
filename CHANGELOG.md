@@ -32,6 +32,17 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **Text on a local page can no longer change the page, and another user on the machine can't read
+  it** (#652). A model description, a question or a chart section holding a placeholder name such as
+  `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
+  the examples page and the chart died on load. Every page renderer now fills its template in one
+  pass, so such text is shown as written. The title and the profile name are escaped as text in
+  the HTML and written as a JSON string inside a script (the examples page had
+  `const profile = "<profile>";`), on the model explorer, examples, chart and golden pages. The
+  view-only server (`serve_page.py` without `--decisions`) now serves the page and the files beside
+  it only under a random token, `http://localhost:<port>/<token>/<name>`, as the saving mode does,
+  and every rendered page is written owner-only (0600) where the chart, golden-run, golden-datasets
+  and reconcile pages were written at the default umask.
 
 ## [0.9.34] — 2026-12-05
 

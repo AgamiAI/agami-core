@@ -64,7 +64,9 @@ import _interp  # noqa: E402,F401
 # tables minus exercised tables, so a second walk of the same YAML would be a second answer to what
 # the model holds — and the two answers would drift until this page and the explorer disagreed
 # about which tables exist.
+import _scratch_out  # noqa: E402
 import render_model_explorer  # noqa: E402
+from _page_fill import fill, html_text  # noqa: E402
 from _read_only_view import make_read_only  # noqa: E402
 
 try:
@@ -344,23 +346,20 @@ def render(*, title: str, profile: str, payload: dict) -> str:
     # which reads as a profile that has no datasets. A SQL comment produces that `<!--` by accident.
     datasets_json = json.dumps(payload).replace("<", "\\u003c")
 
-    # The payload goes in LAST, after every other placeholder, and that is deliberate rather than
-    # incidental: it is somebody's question and somebody's SQL, so a case asking "how many
-    # {{THEME_CSS}} orders?" would otherwise have the stylesheet spliced into the object literal by
-    # a later replace. The JSON then stops parsing, the script throws at load, and — because the
-    # whole body is built by that script — the page renders blank with nothing saying why.
-    return (
-        template.replace("{{REPORT_TITLE}}", title)
-        .replace(
-            "{{GENERATED_AT}}",
-            datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        )
-        .replace("{{PROFILE}}", profile)
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark_svg)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light_svg)
-        .replace("{{THEME_CSS}}", theme_css)
-        .replace("{{DATASETS_JSON}}", datasets_json)
-    )
+    # One pass over the template. The payload is somebody's question and somebody's SQL, so a case
+    # asking "how many {{THEME_CSS}} orders?" filled in by a later replace would have the stylesheet
+    # spliced into the object literal: the JSON stops parsing, the script throws at load, and —
+    # because the whole body is built by that script — the page renders blank with nothing saying
+    # why. The title and the profile are text in the HTML, so they are escaped.
+    return fill(template, {
+        "REPORT_TITLE": html_text(title),
+        "GENERATED_AT": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "PROFILE": html_text(profile),
+        "AGAMI_LOGO_DARK_TEXT": logo_dark_svg,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light_svg,
+        "THEME_CSS": theme_css,
+        "DATASETS_JSON": datasets_json,
+    })
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -400,13 +399,13 @@ def main(argv: Optional[list] = None) -> int:
             file=sys.stderr,
         )
         return 2
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     html = render(
         title=args.title or f"Golden datasets · {args.profile}",
         profile=args.profile,
         payload=payload,
     )
-    out_path.write_text(make_read_only(html) if args.read_only else html, encoding="utf-8")
+    # Owner-only (0600) as well as gitignored: another user on the machine has no business reading it.
+    _scratch_out.save(out_path, make_read_only(html) if args.read_only else html)
     totals = payload["totals"]
     print(
         f"Wrote {out_path} ({totals['datasets']} dataset"

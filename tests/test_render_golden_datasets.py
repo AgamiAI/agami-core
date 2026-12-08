@@ -12,6 +12,7 @@ what is asserted is that payload and the template's own literal markup.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -778,6 +779,8 @@ def test_the_page_writes_nothing_a_rerun_would_read_as_a_run(artifacts, tmp_path
 
     assert code == 0
     assert sorted(p.name for p in out.iterdir()) == ["datasets-20260901-101500.html"]
+    if os.name != "nt":  # POSIX permission bits: another user on the machine can't read the keys
+        assert (out / "datasets-20260901-101500.html").stat().st_mode & 0o777 == 0o600
 
 
 def test_the_page_is_refused_a_destination_outside_the_gitignored_half(artifacts, capsys):
