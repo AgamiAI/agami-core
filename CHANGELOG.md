@@ -14,6 +14,18 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
+  server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
+  wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
+  was recorded, so the commonest client mistake never appeared in `tool_calls`. The server now makes
+  the same check itself and records the call with `success=0`, `error_kind` `schema_invalid` and its
+  arguments, bounded as on any other call. The handler still never runs, and the client gets the
+  same "Input validation error" reply. A parameter with a column of its own sent in a shape that
+  column cannot hold (`sql` as a list) is kept with the other arguments instead of dropped. A tool
+  hidden from the caller now answers `Unknown tool` whatever arguments it is sent; before, a call
+  with bad arguments could get a schema error instead, which told the caller the tool exists. The
+  `server` extra now needs `mcp>=1.10`, the first release that lets the server turn the SDK's check
+  off.
 - **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
   JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
   include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now

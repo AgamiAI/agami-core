@@ -8,8 +8,8 @@ The failure-kind and miss criteria are driven over the real HTTP transport (`mcp
 under a `TestClient`) and read back from the row, not by calling `record_tool_call` directly. The
 typed outcome and the per-call context exist only on that path, and the last time a recorded field
 was tested only at the function, the column was NULL on every production row while the tests passed.
-The one exception is a wrong-shape argument, which the MCP SDK rejects over HTTP before the handler
-runs; see `_as_the_transport_records`.
+The one exception is a wrong-shape argument, which the HTTP transport refuses against the tool's
+schema before the handler runs; see `_as_the_transport_records`.
 
 Synthetic throughout: agami-core is public.
 """
@@ -362,10 +362,11 @@ def _as_the_transport_records(name: str, handler, arguments: dict) -> str:
     """The handler run and recorded exactly as `mcp_http._call_tool` composes it: inside a Context
     this frame owns, reset first, with the overrides read back out of it.
 
-    For the wrong-shape arguments only. Over HTTP the MCP SDK validates arguments against the tool's
+    For the wrong-shape arguments only. Over HTTP the transport validates arguments against the tool's
     `inputSchema` before the handler runs, so a `mode` outside its enum or an `area` sent as a list
-    never reaches the handler there, and no `tool_calls` row is written for it at all. The handler's
-    own refusal is what a transport without that validation (stdio, an embedder's dispatch) returns.
+    never reaches the handler there; its row records `schema_invalid` (see
+    `test_schema_rejected_calls`). The handler's own refusal is what a transport without that
+    validation (stdio, an embedder's dispatch) returns.
     """
     ctx = contextvars.copy_context()
     ctx.run(tools.reset_typed_outcome)

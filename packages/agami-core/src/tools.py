@@ -4365,8 +4365,28 @@ def _fitting(entries: list[Any], budget: int) -> list[Any]:
     return kept
 
 
+def _column_holds(key: str, value: Any) -> bool:
+    """Whether a parameter with a column of its own is stored there. Each such column holds one
+    shape — `basis` a list, `example` an object, the rest text — and a value of another shape is
+    stored as NULL, which a call refused by its schema can send."""
+    if key == "basis":
+        return isinstance(value, list)
+    if key == "example":
+        return isinstance(value, dict)
+    return isinstance(value, str)
+
+
+def _text_argument(args: dict[str, Any], key: str) -> str | None:
+    """A text column's value off the arguments, or None when the call sent something else."""
+    value = args.get(key)
+    return value if isinstance(value, str) else None
+
+
 def _bounded_arguments(name: str, raw: dict[str, Any]) -> str | None:
-    """The parameters a call was sent, bounded, except those with a column of their own.
+    """The parameters a call was sent, bounded, except those stored in a column of their own.
+
+    One with a column of its own but of a shape that column cannot hold is kept here instead, so a
+    row still shows what a call refused for its arguments was sent.
 
     For one of core's own tools, only the parameters core's own schema declares for it (#625): a
     property a consumer adds to that tool is the consumer's, and core cannot know what it holds or
@@ -4378,7 +4398,11 @@ def _bounded_arguments(name: str, raw: dict[str, Any]) -> str | None:
     own = _OWN_COLUMN_ARGUMENTS | ({"example"} if name == "execute_sql" else set())
     declared = _CORE_DECLARED_ARGUMENTS.get(name)
     values, truncated = _audit_value(
-        {k: v for k, v in raw.items() if k not in own and (declared is None or k in declared)}
+        {
+            k: v
+            for k, v in raw.items()
+            if not (k in own and _column_holds(k, v)) and (declared is None or k in declared)
+        }
     )
     if not values:
         return None
@@ -5114,8 +5138,11 @@ def record_tool_call(
     missed: list[dict[str, Any]] | None = None,
     client_app: str | None = None,
 ) -> None:
-    """Record one MCP tool call to the activity log (the transport calls this for **every** tool). The
-    audit-grade fields are server-observed; `success`/`row_count`/`error_kind` are derived from the
+    """Record one MCP tool call to the activity log. The HTTP transport (`mcp_http`) calls this once for
+    **every** call to a tool it serves, including one refused before its handler ran: for arguments
+    that do not fit the tool's `inputSchema` (`error_kind` `schema_invalid`) or for an organization
+    it could not be placed in. A call naming no tool this caller can see has no row; the stdio server
+    keeps no activity log. The audit-grade fields are server-observed; `success`/`row_count`/`error_kind` are derived from the
     result (a tool returns a refusal or failure body without raising, so `raised` alone would see
     almost nothing). The self-report fields (`user_question`/`agent_query`/`thread_id`) are whatever
     Claude supplied — may be None.
@@ -5277,11 +5304,14 @@ def record_tool_call(
         "actor": actor,
         # The datasource the call RAN against when the handler published one (#328), else the argument.
         # `datasource_source` keeps what the argument alone used to show: whether the client named it.
-        "datasource": datasource or args.get("datasource"),
+        "datasource": datasource or _text_argument(args, "datasource"),
         "datasource_source": (
-            "explicit" if args.get("datasource") else ("resolved" if datasource else None)
+            "explicit"
+            if _text_argument(args, "datasource")
+            else ("resolved" if datasource else None)
         ),
-        "sql": args.get("sql"),
+        # Text only: a call refused by its schema can send any shape, and the record holds text.
+        "sql": _text_argument(args, "sql"),
         "row_count": derived_row_count if isinstance(derived_row_count, int) else None,
         "execution_ms": execution_ms,
         "success": derived_success,
@@ -5307,9 +5337,9 @@ def record_tool_call(
         # consumer tool carrying an `example` key of its own would otherwise write a claim nothing
         # verified into columns the migration says are NULL for every other tool.
         **(_example_claim(args.get("example")) if name == "execute_sql" else _NO_EXAMPLE_CLAIM),
-        "thread_id": thread_id if thread_id is not None else args.get("thread_id"),
+        "thread_id": thread_id if thread_id is not None else _text_argument(args, "thread_id"),
         "correlation_id": (  # the turn (one user question)
-            correlation_id if correlation_id is not None else args.get("correlation_id")
+            correlation_id if correlation_id is not None else _text_argument(args, "correlation_id")
         ),
         # The statement, where one ran. A plain override rather than one of the coherent trio: it is
         # an identity, so a stated value cannot contradict a derived one the way an outcome can.
