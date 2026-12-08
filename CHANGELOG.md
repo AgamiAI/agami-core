@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.9.35] — 2026-12-08
+
 ### Fixed
 
 - **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
