@@ -169,16 +169,6 @@ def test_agami_profile_naming_a_missing_model_says_so(isolated, monkeypatch):
     assert str(art.resolve()) in data["detail"]
 
 
-def test_an_active_profile_without_a_model_is_no_model(isolated, monkeypatch):
-    art = isolated / "art"
-    _model(art, "acme")
-    _active(art, "gone")
-    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
-    data = _data()
-    assert (data["status"], data["profile"]) == ("no_model", "gone")
-    assert "'gone'" in data["detail"] and "acme" in data["detail"]
-
-
 def test_credentials_present_reads_only_the_resolved_folder(isolated, monkeypatch):
     art = isolated / "art"
     _model(art, "acme")
@@ -231,3 +221,203 @@ def test_runs_as_a_script_and_prints_json(isolated, tmp_path):
         "acme",
         str(art.resolve()),
     )
+
+
+# A parser error can quote the line it choked on, and in the credentials file that line can hold a
+# secret. Whatever goes wrong reading a file, the JSON names the file and says what kind of failure it
+# was, and carries nothing from inside it.
+CANARY = "canary-host-value"
+
+
+def _creds(art: Path, raw: bytes) -> Path:
+    (art / "local").mkdir(parents=True, exist_ok=True)
+    path = art / "local" / "credentials"
+    path.write_bytes(raw)
+    return path
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # a key before any [section]: MissingSectionHeaderError quotes the line
+        f"host = {CANARY}\n[acme]\ntype = sqlite\n".encode(),
+        # a duplicate key: DuplicateOptionError names it and its value's line
+        f"[acme]\nhost = {CANARY}\nhost = {CANARY}\n".encode(),
+        # a line that is neither a key nor a section: ParsingError quotes it
+        f"[acme]\n  {CANARY}\n= {CANARY}\n".encode(),
+    ],
+)
+def test_a_malformed_credentials_file_never_echoes_its_contents(isolated, monkeypatch, raw):
+    art = isolated / "art"
+    _model(art, "acme")
+    _creds(art, raw)
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    out = RA.resolve()
+    assert CANARY not in json.dumps(out)
+    [anomaly] = out["anomalies"]
+    assert anomaly == {
+        "kind": "credentials_unparseable",
+        "where": str(art.resolve() / "local" / "credentials"),
+        "detail": RA.CREDENTIALS_PARSE_ERROR,
+    }
+    assert out["data"]["credentials_present"] is False
+
+
+def test_credentials_that_are_not_utf8_are_a_clean_anomaly(isolated, monkeypatch):
+    art = isolated / "art"
+    _model(art, "acme")
+    _creds(art, b"[acme]\nhost = \xff\xfe" + CANARY.encode() + b"\n")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    out = RA.resolve()
+    assert CANARY not in json.dumps(out)
+    assert [(a["kind"], a["detail"]) for a in out["anomalies"]] == [
+        ("credentials_unparseable", RA.CREDENTIALS_DECODE_ERROR)
+    ]
+    assert out["data"]["status"] == "ready"
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions that bind",
+)
+def test_unreadable_credentials_are_a_clean_anomaly_not_silently_skipped(isolated, monkeypatch):
+    art = isolated / "art"
+    _model(art, "acme")
+    path = _creds(art, f"[acme]\nhost = {CANARY}\n".encode())
+    path.chmod(0)
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    try:
+        out = RA.resolve()
+    finally:
+        path.chmod(0o600)
+    assert CANARY not in json.dumps(out)
+    assert [(a["kind"], a["detail"]) for a in out["anomalies"]] == [
+        ("credentials_unreadable", RA.CREDENTIALS_READ_ERROR)
+    ]
+    assert out["data"]["credentials_present"] is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{not json " + CANARY.encode(),
+        b'{"active_profile": "\xff' + CANARY.encode() + b'"}',
+        b'["' + CANARY.encode() + b'"]',  # valid JSON, but not an object
+    ],
+)
+def test_a_broken_config_never_echoes_its_contents(isolated, monkeypatch, raw):
+    art = isolated / "art"
+    _model(art, "acme")
+    (art / "local").mkdir()
+    (art / "local" / ".config").write_bytes(raw)
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    out = RA.resolve()
+    assert CANARY not in json.dumps(out)
+    assert [(a["kind"], a["detail"]) for a in out["anomalies"]] == [
+        ("config_unreadable", RA.CONFIG_UNREADABLE)
+    ]
+    assert out["data"]["status"] == "ready"  # the only model is still found
+
+
+def test_a_pointer_that_is_not_utf8_is_a_clean_failure(isolated):
+    RA.agami_paths.POINTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RA.agami_paths.POINTER_PATH.write_bytes(b"/tmp/\xff" + CANARY.encode())
+    out = RA.resolve()
+    assert CANARY not in json.dumps(out)
+    assert out["ok"] is False and out["data"] is None
+    assert [(a["kind"], a["detail"]) for a in out["anomalies"]] == [
+        ("pointer_unreadable", RA.POINTER_UNREADABLE)
+    ]
+
+
+@pytest.mark.parametrize("bad", [7, 1.5, True, ["acme"], {"name": "acme"}, "../acme", "a/b", ".."])
+def test_an_active_profile_that_is_not_a_name_is_reported_not_joined(isolated, monkeypatch, bad):
+    art = isolated / "art"
+    _model(art, "acme")
+    (art / "local").mkdir()
+    (art / "local" / ".config").write_text(json.dumps({"active_profile": bad}), encoding="utf-8")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    out = RA.resolve()
+    assert [(a["kind"], a["detail"]) for a in out["anomalies"]] == [
+        ("config_invalid", RA.ACTIVE_PROFILE_INVALID)
+    ]
+    # ignored as if unset: the only model is still used
+    assert (out["data"]["status"], out["data"]["profile_source"]) == ("ready", "only_model")
+
+
+@pytest.mark.parametrize("bad", ["../acme", "a/b", "..", "."])
+def test_a_named_profile_that_is_not_a_name_is_no_model_without_a_path(isolated, monkeypatch, bad):
+    art = isolated / "art"
+    _model(art, "acme")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    for data in (_data(bad), _env_data(monkeypatch, bad)):
+        assert data["status"] == "no_model"
+        assert data["profile_dir"] is None
+        assert "not a database name" in data["detail"]
+
+
+def _env_data(monkeypatch, profile: str) -> dict:
+    monkeypatch.setenv("AGAMI_PROFILE", profile)
+    try:
+        return _data()
+    finally:
+        monkeypatch.delenv("AGAMI_PROFILE")
+
+
+def test_a_stale_active_profile_offers_the_models_that_exist(isolated, monkeypatch):
+    art = isolated / "art"
+    _model(art, "acme")
+    _model(art, "demo")
+    _active(art, "gone")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    data = _data()
+    assert data["status"] == "choose_profile"
+    assert data["profile"] is None and data["profile_dir"] is None
+    assert data["stale_active_profile"] == "gone"
+    assert data["models"] == ["acme", "demo"]
+    assert "'gone'" in data["detail"] and "acme, demo" in data["detail"]
+
+
+def test_a_stale_active_profile_with_one_other_model_still_asks(isolated, monkeypatch):
+    art = isolated / "art"
+    _model(art, "acme")
+    _active(art, "gone")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    data = _data()
+    assert (data["status"], data["stale_active_profile"], data["models"]) == (
+        "choose_profile",
+        "gone",
+        ["acme"],
+    )
+
+
+def test_a_stale_active_profile_in_an_empty_folder_is_no_model(isolated, monkeypatch):
+    art = isolated / "art"
+    art.mkdir()
+    _active(art, "gone")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    data = _data()
+    assert (data["status"], data["stale_active_profile"]) == ("no_model", None)
+
+
+def test_a_named_target_stays_authoritative_and_agami_profile_still_stops(isolated, monkeypatch):
+    art = isolated / "art"
+    _model(art, "acme")
+    _active(art, "gone")
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    # an explicit --profile with no model is that profile's no_model, never a card
+    explicit = _data("missing")
+    assert (explicit["status"], explicit["profile"], explicit["stale_active_profile"]) == (
+        "no_model",
+        "missing",
+        None,
+    )
+    # AGAMI_PROFILE naming a missing model wins over the stale active_profile and still stops
+    monkeypatch.setenv("AGAMI_PROFILE", "main")
+    env = _data()
+    assert (env["status"], env["profile_source"], env["stale_active_profile"]) == (
+        "no_model",
+        "env",
+        None,
+    )
+    assert "AGAMI_PROFILE" in env["detail"]

@@ -64,6 +64,52 @@ def test_the_resolver_runs_before_anything_reads_the_folder(name):
     )
 
 
+def _resolve_step(name: str) -> str:
+    """The skill's resolve step: the paragraph or list item that runs the resolver, and the one after
+    it (agami-model says what to do on `no_model` in the next bullet)."""
+    steps = _phases(name)
+    start = steps.rfind("\n", 0, steps.index(RESOLVER)) + 1
+    end = steps.find("\n\n", steps.index(RESOLVER))
+    nxt = steps.find("\n", end + 2) if end >= 0 else -1
+    return steps[start : nxt if nxt >= 0 else len(steps)]
+
+
+@pytest.mark.parametrize("name", RESOLVING_SKILLS)
+def test_a_stale_active_profile_offers_the_existing_models(name):
+    """`.config` pointing at a model that is gone is `choose_profile`, not `no_model`: the skill offers
+    `data.models` on the card and never starts a new connection from it."""
+    step = _resolve_step(name)
+    choose = step[step.index("On `choose_profile`") :]
+    choose = choose[: choose.index(".", choose.index("--profile")) + 1]
+    for needle in (
+        "stale_active_profile",
+        "data.models",
+        "--profile",
+        "never start a new connection",
+    ):
+        assert needle in choose, f"{name}'s choose_profile handling lacks {needle!r}: {choose!r}"
+
+
+@pytest.mark.parametrize("name", RESOLVING_SKILLS)
+def test_agami_profile_naming_a_missing_model_still_stops(name):
+    step = _resolve_step(name)
+    assert re.search(r"`AGAMI_PROFILE`[^.]*no model[^.]*(?:\.[^.]*)?\bstop\b", step), (
+        f"{name} does not stop on an AGAMI_PROFILE with no model: {step!r}"
+    )
+    if re.search(r"invoke `/?agami-connect`", step):
+        assert "without connecting" in step, f"{name} may connect for a missing AGAMI_PROFILE"
+
+
+def test_the_shared_resolve_section_covers_a_stale_active_profile():
+    text = " ".join((PLUGIN / "shared" / "file-layout.md").read_text(encoding="utf-8").split())
+    section = text[text.index("### Resolve first") : text.index("### When `AGAMI_PROFILE`")]
+    choose = section[section.index("**`choose_profile`**") : section.index("**`no_model`**")]
+    assert "stale_active_profile" in choose and "data.models" in choose
+    assert "Never start a new connection" in choose
+    no_model = section[section.index("**`no_model`**") :]
+    assert "never swapped" in no_model and "without connecting" in no_model
+
+
 @pytest.mark.parametrize("name", ["agami-query", "agami-reconcile"])
 def test_query_and_reconcile_check_credentials_only_after_resolving(name):
     """The issue's two skills, by the step that checks credentials rather than the first mention."""

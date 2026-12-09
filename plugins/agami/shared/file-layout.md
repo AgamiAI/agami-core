@@ -94,13 +94,23 @@ pointer file or `.config` yourself. Pass `--profile` only when the person or a p
 Branch on `data.status`:
 
 - **`ready`**: the profile has a model. Carry on.
-- **`choose_profile`**: the folder holds several models and none is active. Ask which on a card
-  ([`question-cards.md`](question-cards.md)): one question, header `Database`, one option per name in
-  `data.models` (up to four; more go in "Other"). Then run the resolver again with `--profile <picked>`.
+- **`choose_profile`**: the folder has models but none is chosen. Either several have a model and none
+  is active, or `.config`'s active database no longer has a model (`data.stale_active_profile` names
+  it). Ask which on a card ([`question-cards.md`](question-cards.md)): one question, header `Database`,
+  one option per name in `data.models` (up to four; more go in "Other"), even when there is only one.
+  When `data.stale_active_profile` is set, say `data.detail` in one line above the card so the person
+  knows why they are asked. Then run the resolver again with `--profile <picked>`. Never start a new
+  connection from this status: the folder already has models.
 - **`no_model`**: say `data.detail` in one line. It names the folder, and when `AGAMI_PROFILE` points at
   a database with no model it says that instead. Then stop, or hand off to agami-connect where the skill
-  says to: it builds into this same folder. When `data.models` is not empty the folder does have
-  models, so offer those rather than a new connection.
+  says to: it builds into this same folder. A profile the person or a page named (`--profile`), or
+  `AGAMI_PROFILE`, is never swapped for another: the resolver reports it as `no_model` rather than a
+  card, and an `AGAMI_PROFILE` with no model always stops without connecting (below).
+- **`ok: false`** (no `data`): the saved folder pointer can't be read. Say the anomaly's `detail` and
+  stop; don't guess a folder.
+
+A file the resolver can't read (`.config`, the credentials file) comes back as an anomaly with a fixed
+`detail` and never its contents: carry on with `data` and mention the anomaly in one line.
 
 **Never search the home folder, or any other folder, for a model or a `datasource.yaml`.** The resolved
 folder is the only place this run's model can be. A model found anywhere else belongs to another
