@@ -12121,9 +12121,22 @@ def _withheld(node: "exp.Expression", sensitive: "set[str] | frozenset[str]",
     return shown
 
 
-# A name standing alone, for model text that will not parse: then whether it names a sensitive column
-# can only be read off its words.
-_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+def _names_in_unparsed(text: str, sensitive: "set[str] | frozenset[str]") -> bool:
+    """Whether model text that will not parse may name a sensitive column. With no tree, the name is
+    looked for as written, case-insensitively the way `_tkey` folds it: bare, or inside any quoting a
+    dialect uses (`"…"`, `` `…` ``, `[…]`, each with its closing character doubled as the escape).
+    Not by splitting into words — a name that needs quoting (`email address`) or is not ASCII is not
+    one word. A name counts only where it is not part of a longer identifier, and a hit inside a
+    string literal still counts: a false withhold costs a reader the text, a miss leaks a value."""
+    low = text.lower()
+    for name in filter(None, map(_tkey, sensitive)):
+        for written in {name, name.replace('"', '""'), name.replace("`", "``"),
+                        name.replace("]", "]]")}:
+            left = r"(?<![\w$])" if re.match(r"[\w$]", written[:1]) else ""
+            right = r"(?![\w$])" if re.match(r"[\w$]", written[-1:]) else ""
+            if re.search(left + re.escape(written) + right, low):
+                return True
+    return False
 
 
 def _withheld_text(text: str, sensitive: "set[str] | frozenset[str]",
@@ -12132,12 +12145,13 @@ def _withheld_text(text: str, sensitive: "set[str] | frozenset[str]",
     author wrote it, unless it names a sensitive column: then its values are withheld the way a
     statement's are. The author's spelling is kept whenever nothing is withheld, because that text
     is how a reader recognises the declaration. Text that will not parse and has a sensitive
-    column's name among its words is withheld whole: there is no tree to tell its values apart."""
+    column's name in it, quoted or bare (`_names_in_unparsed`), is withheld whole: there is no tree
+    to tell its values apart."""
     if not sensitive or not text:
         return text
     node = _parse_declared_predicate(text, dialect)
     if node is None:
-        return _WITHHELD if any(_tkey(w) in sensitive for w in _WORD.findall(text)) else text
+        return _WITHHELD if _names_in_unparsed(text, sensitive) else text
     if not _withholds(node, sensitive, False):
         return text
     # Rendered the way a condition in the columns section is, unclipped: each caller bounds it.

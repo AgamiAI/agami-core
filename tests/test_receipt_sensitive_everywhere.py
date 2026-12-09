@@ -61,7 +61,7 @@ METRICS = {
 }
 
 
-def _org(tmp_path, *, relationships=(FK,), metrics=None, customer_filters=None):
+def _org(tmp_path, *, relationships=(FK,), metrics=None, customer_filters=None, extra_columns=()):
     root = tmp_path / "p"
     (root / "subject_areas" / "s" / "tables").mkdir(parents=True)
     (root / "subject_areas" / "s" / "metrics").mkdir(parents=True)
@@ -118,6 +118,7 @@ def _org(tmp_path, *, relationships=(FK,), metrics=None, customer_filters=None):
             {"name": "id", "type": "integer", "primary_key": True},
             {"name": "region", "type": "string"},
             {"name": "email", "type": "string", "sensitive": True},
+            *extra_columns,
         ],
         default_filters=customer_filters or [],
     )
@@ -280,6 +281,70 @@ def test_unparseable_model_text_naming_a_sensitive_column_is_withheld_whole():
     sensitive = frozenset({"email"})
     assert rt._withheld_text("email = = 'x' (", sensitive) == rt._WITHHELD
     assert rt._withheld_text("status = = 'x' (", sensitive) == "status = = 'x' ("
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\"email address\" = = 'x' (",
+        "`email address` = = 'x' (",
+        "[email address] = = 'x' (",
+        "c.\"Email Address\" = = 'x' (",
+        "email address = = 'x' (",
+    ],
+)
+def test_unparseable_text_naming_a_quoted_sensitive_column_is_withheld_whole(text):
+    # The name needs quoting, so it is not one word: matching words alone returned the value.
+    assert rt._withheld_text(text, frozenset({"email address"})) == rt._WITHHELD
+
+
+def test_unparseable_text_naming_a_unicode_sensitive_column_is_withheld_whole():
+    sensitive = frozenset({"correo_electrónico"})
+    for text in ("correo_electrónico = = 'x' (", "\"CORREO_ELECTRÓNICO\" = = 'x' ("):
+        assert rt._withheld_text(text, sensitive) == rt._WITHHELD, text
+    # A longer name that only contains the sensitive one is a different column.
+    assert rt._withheld_text("correo_electrónico_2 = = 'x' (", sensitive) != rt._WITHHELD
+
+
+def test_unparseable_text_naming_no_sensitive_column_is_kept_quoted_or_not():
+    sensitive = frozenset({"email address"})
+    for text in ("\"home address\" = = 'x' (", "`email_address2` = = 'x' ("):
+        assert rt._withheld_text(text, sensitive) == text
+
+
+def test_parsed_text_naming_a_quoted_sensitive_column_with_a_space_is_withheld():
+    sensitive = frozenset({"email address"})
+    assert rt._withheld_text("\"email address\" = 'x'", sensitive) == (
+        '"email address" = <withheld>'
+    )
+    assert rt._withheld_text("\"home address\" = 'x'", sensitive) == "\"home address\" = 'x'"
+
+
+def test_a_join_on_a_quoted_sensitive_column_with_a_space_withholds_the_value(tmp_path):
+    org = _org(
+        tmp_path,
+        extra_columns=[
+            {"name": "email address", "type": "string", "sensitive": True},
+            {"name": "home region", "type": "string"},
+        ],
+    )
+    receipt = rt.assemble_receipt(
+        org,
+        "SELECT COUNT(*) AS n FROM orders o JOIN customers c "
+        f"ON c.id = o.customer_id AND c.\"email address\" = '{SECRET}'",
+    )
+    assert receipt["joins"]["items"][0]["predicate"] == (
+        'c.id = o.customer_id AND c."email address" = <withheld>'
+    )
+    _absent(receipt, SECRET)
+    receipt = rt.assemble_receipt(
+        org,
+        "SELECT COUNT(*) AS n FROM orders o JOIN customers c "
+        "ON c.id = o.customer_id AND c.\"home region\" = 'eu'",
+    )
+    assert receipt["joins"]["items"][0]["predicate"] == (
+        "c.id = o.customer_id AND c.\"home region\" = 'eu'"
+    )
 
 
 # --- a USING key counts as naming the column, as it does for the columns section -------------------
