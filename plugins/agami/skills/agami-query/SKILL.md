@@ -64,6 +64,10 @@ If plan mode is not active, skip this phase silently and go to Phase 1.
 
 ## Phase 1: Setup (once per session)
 
+### 1.0 — resolve the folder and profile (first, before anything reads `<artifacts_dir>`)
+
+Run `bash "${CLAUDE_PLUGIN_ROOT}/scripts/py" resolve_artifacts.py` and follow [`shared/file-layout.md → Resolve first`](../../shared/file-layout.md#resolve-first-the-one-step-every-skill-starts-with). From here on `<artifacts_dir>` is `data.artifacts_dir` and `<profile>` is `data.profile`, and nothing else: it applies `AGAMI_ARTIFACTS_DIR`, then the saved pointer, then `$HOME/agami-artifacts`, the order every script uses. On `choose_profile` (several models and none active, or `data.stale_active_profile` names an active database whose model is gone), say `data.detail` when that name is set, offer the names in `data.models` on the card that page describes, and resolve again with `--profile <picked>`; never start a new connection from it. On `no_model`, say `data.detail` (it names the folder), invoke `/agami-connect` and **stop this skill**. When `AGAMI_PROFILE` names a database with no model, `data.detail` says so: say it and stop, without connecting. Never search the home folder or anywhere else for a model.
+
 ### HARD RULES — connection rules
 
 These are non-negotiable.
@@ -77,13 +81,11 @@ These rules apply to every phase of this skill, not just Phase 1.
 
 ### 1a — credentials check (binding)
 
-Read `<artifacts_dir>/local/credentials`. If the file (or the active profile's section) is missing, invoke `/agami-connect` (its Phase 0a handles first-time credential setup) and **stop this skill**. Do not continue to load the semantic model. Do not run any other Bash commands.
+Read `data.credentials_present` from step 1.0; it says whether `data.credentials_path` has the profile's section. If it is `false`, invoke `/agami-connect` (its Phase 0a handles first-time credential setup) and **stop this skill**. Do not continue to load the semantic model. Do not run any other Bash commands.
 
 ### 1b — load the semantic model
 
-Resolve `<profile>`: `AGAMI_PROFILE` → `active_profile` in `<artifacts_dir>/local/.config` → `"main"`.
-Resolve `<artifacts_dir>` per [`shared/file-layout.md`](../../shared/file-layout.md#configuring-artifacts_dir): `AGAMI_ARTIFACTS_DIR` → `.config.artifacts_dir` → `$HOME/agami-artifacts`.
-Then create the scratch folder every later step writes to: `mkdir -p "<artifacts_dir>/local/tmp"` (Claude's Write tool and a `>` redirect both need it to exist).
+`<profile>` and `<artifacts_dir>` are step 1.0's answer. Create the scratch folder every later step writes to: `mkdir -p "<artifacts_dir>/local/tmp"` (Claude's Write tool and a `>` redirect both need it to exist).
 
 The model is the semantic-model tree at `<artifacts_dir>/<profile>/` (`datasource.yaml` + `subject_areas/<area>/…`). There is no legacy-layout fallback — the model is the only format.
 
