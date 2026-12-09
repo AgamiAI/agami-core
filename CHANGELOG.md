@@ -39,7 +39,9 @@ below corresponds to one such version.
   worker now records that the executor returned before it waits for that lock, and the caller
   decides from that record, so the result or the error reaches the caller. An executor still
   running at the limit is refused as before, and the abandoned-call count stays right in every
-  ordering. Only an injected executor with no time limit of its own could reach this.
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
 
 ## [0.9.34] — 2026-12-05
 
