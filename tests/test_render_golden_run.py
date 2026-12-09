@@ -323,7 +323,7 @@ def test_a_closing_script_tag_in_a_statement_cannot_end_the_block():
     )
 
     assert "</script><img" not in html
-    assert "<\\/script>" in html
+    assert "\\u003c/script>" in html
     # …and the payload still parses, so the escape is reversible rather than lossy.
     assert _payload(html)["items"][0]["generated_sql"] == "SELECT 1 -- </script>"
 

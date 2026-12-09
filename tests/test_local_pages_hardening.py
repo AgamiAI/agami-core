@@ -206,6 +206,79 @@ def test_script_json_cannot_end_or_comment_out_a_script():
     assert "<" not in text and json.loads(text) == "</script><!--<script>"
 
 
+# --- 2b. model text cannot keep a script block open ------------------------------------------------
+
+# An unbalanced `<!--` then `<script` takes the tokenizer to script-data-double-escaped, where the
+# block's own `</script>` no longer closes it: escaping only `</` leaves the page dead on load.
+TRAP = "x <!--<script> y </script> z"
+
+
+def _block_intact(page: str, benign: str, prefix: str):
+    """The literal after `prefix`, decoded, after checking it holds no `<` at all and that the page
+    has exactly as many script tags and comment openers as the same page rendered with benign text."""
+    at = page.index(prefix) + len(prefix)
+    value, end = json.JSONDecoder().raw_decode(page, at)
+    assert "<" not in page[at:end], "a `<` reached the script block"
+    for tag in ("<script", "</script>", "<!--"):
+        assert page.count(tag) == benign.count(tag), tag
+    return value
+
+
+def test_examples_page_keeps_its_script_block_closed():
+    def page(text):
+        return render_examples_validation.render(
+            title="t", profile="demo", items=[{"question": text, "sql": "SELECT 1 -- " + text}]
+        )
+
+    items = _block_intact(page(TRAP), page("q"), "const items = ")
+    assert (items[0]["question"], items[0]["sql"]) == (TRAP, "SELECT 1 -- " + TRAP)
+
+
+def test_model_explorer_keeps_its_script_block_closed():
+    rme = _model_explorer()
+
+    def page(text):
+        return rme.render(title="t", profile="demo", manifest={"description": text})
+
+    assert _block_intact(page(TRAP), page("q"), "const manifest = ") == {"description": TRAP}
+
+
+def test_chart_keeps_its_script_blocks_closed():
+    def page(text):
+        return render_chart.render(
+            title="t",
+            summary=text,
+            sections=[{"title": text, "table_headers": ["a"], "table_rows": [[text]]}],
+        )
+
+    trap, benign = page(TRAP), page("q")
+    sections = _block_intact(trap, benign, "const sections = ")
+    assert sections[0]["title"] == TRAP and sections[0]["table_rows"] == [[TRAP]]
+    assert _block_intact(trap, benign, "const reportSummary = ") == TRAP
+
+
+def test_golden_run_keeps_its_script_block_closed():
+    def page(text):
+        return render_golden_run.render(
+            title="t",
+            profile="demo",
+            run={"run_id": "r", "dataset": text, "items": [{"item_key": "k", "question": text}]},
+        )
+
+    run = _block_intact(page(TRAP), page("q"), "const RUN = ")
+    assert run["dataset"] == TRAP and run["items"][0]["question"] == TRAP
+
+
+def test_golden_datasets_keeps_its_script_block_closed():
+    def page(text):
+        return render_golden_datasets.render(
+            title="t", profile="demo", payload={"datasets": [{"name": text}], "totals": {}}
+        )
+
+    data = _block_intact(page(TRAP), page("q"), "const DATA = ")
+    assert data == {"datasets": [{"name": TRAP}], "totals": {}}
+
+
 # --- 3. owner-only files, and a token in the view-only URL ----------------------------------------
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")

@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import _scratch_out
-from _page_fill import fill, html_text
+from _page_fill import fill, html_text, script_json
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
 TEMPLATE_PATH = SHARED_DIR / "golden-run-template.html"
@@ -489,10 +489,10 @@ def render(
     logo_light_svg = LOGO_LIGHT_PATH.read_text(encoding="utf-8")
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
 
-    # Escape `</` so a `</script>` in a question or a statement can't terminate the <script> block
-    # holding the run JSON (JS unescapes `<\/` → `</`). It matters more here than in the sibling
-    # renderers, because the payload IS SQL.
-    run_json = json.dumps(payload).replace("</", "<\\/")
+    # A question or a statement can't end the <script> block holding the run JSON, nor keep it open
+    # with a `<!--` (see `script_json`). It matters more here than in the sibling renderers, because
+    # the payload IS SQL, and a SQL comment produces that `<!--` by accident.
+    run_json = script_json(payload)
 
     # One pass over the template. This payload is somebody's question and somebody's SQL, so a case
     # asking "how many {{THEME_CSS}} orders?" filled in by a later replace would have the stylesheet

@@ -34,10 +34,12 @@ def html_text(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def script_json(value: object) -> str:
-    """`value` as a JSON literal safe inside a `<script>` block.
+def script_json(value: object, *, compact: bool = False) -> str:
+    """`value` as a JSON literal safe inside a `<script>` block; `compact` drops the spaces after
+    `,` and `:` for a large payload.
 
     Every `<` is written `\\u003c`, not only the `<` of `</`: an unbalanced `<!--` followed later by
     `<script` puts the HTML tokenizer in a state where the block's own closing tag no longer closes
     it, so escaping `</` alone is not enough. JSON reads the escape back as `<`."""
-    return json.dumps(value).replace("<", "\\u003c")
+    separators = (",", ":") if compact else None
+    return json.dumps(value, separators=separators).replace("<", "\\u003c")

@@ -100,9 +100,9 @@ def render(
 
     total_rows = sum(int(it.get("row_count") or 0) for it in items)
 
-    # Escape `</` so a `</script>` in an example's question/SQL can't terminate the
-    # <script> block holding the items JSON (JS unescapes `<\/` → `</`).
-    items_json = json.dumps(items).replace("</", "<\\/")
+    # An example's question/SQL can't end the <script> block holding the items JSON, nor keep it
+    # open with a `<!--` (see `script_json`).
+    items_json = script_json(items)
 
     # One pass: an example's text is somebody's question and SQL, and a placeholder name in it must
     # stay text rather than be filled in by a later replace.

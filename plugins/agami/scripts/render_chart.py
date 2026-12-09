@@ -54,7 +54,7 @@ import sys
 from pathlib import Path
 
 import _scratch_out
-from _page_fill import fill, html_text
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only
 
 VALID_TYPES = {"bar", "line", "pie", "doughnut", "scatter"}
@@ -206,11 +206,10 @@ def render(
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
     chartjs = CHARTJS_PATH.read_text(encoding="utf-8")
 
-    # JSON embeds carry user/model text (SQL, insights, descriptions). Escape `</` so a
-    # `</script>` can't terminate the <script> block (JS unescapes `<\/` → `</`). The
-    # template's doc comment has no real `{{…}}` tokens, so a user `-->` can't close it.
-    def j(obj):
-        return json.dumps(obj).replace("</", "<\\/")
+    # JSON embeds carry user/model text (SQL, insights, descriptions); `script_json` keeps it from
+    # ending or holding open the <script> block. The template's doc comment has no real `{{…}}`
+    # tokens, so a user `-->` can't close it.
+    j = script_json
 
     # One pass, so a placeholder name typed into a title or a section stays text: filled in by a
     # later replace it spliced the stylesheet into the sections JSON, or the library in a second time.

@@ -66,7 +66,7 @@ import _interp  # noqa: E402,F401
 # about which tables exist.
 import _scratch_out  # noqa: E402
 import render_model_explorer  # noqa: E402
-from _page_fill import fill, html_text  # noqa: E402
+from _page_fill import fill, html_text, script_json  # noqa: E402
 from _read_only_view import make_read_only  # noqa: E402
 
 try:
@@ -344,7 +344,7 @@ def render(*, title: str, profile: str, payload: dict) -> str:
     # `<script` in any other item takes it to double-escaped, and there the template's own closing
     # tag stops closing the element. The page then renders its chrome with no data and no error,
     # which reads as a profile that has no datasets. A SQL comment produces that `<!--` by accident.
-    datasets_json = json.dumps(payload).replace("<", "\\u003c")
+    datasets_json = script_json(payload)
 
     # One pass over the template. The payload is somebody's question and somebody's SQL, so a case
     # asking "how many {{THEME_CSS}} orders?" filled in by a later replace would have the stylesheet
