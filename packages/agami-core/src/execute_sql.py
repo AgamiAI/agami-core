@@ -2465,9 +2465,12 @@ def _audit_store_reachable() -> bool:
     try:
         missing = store.unapplied_core_migrations()
     except Exception:
-        # No `schema_migrations` at all: nothing has ever migrated this database. The driver's text
-        # names our tables, so it is the operator's, on the same logger as the unreachable case.
-        _RAW_LOG.warning("the audit store has never been migrated; refusing to execute unrecorded",
+        # Most often no `schema_migrations` at all — nothing has ever migrated this database — but a
+        # dropped connection, a denied read or a package shipping no migrations land here too, and
+        # telling them apart portably would need a second query on a possibly aborted transaction.
+        # So the message claims only what is known; the traceback carries the specific cause. The
+        # driver's text names our tables, so it is the operator's, on the unreachable case's logger.
+        _RAW_LOG.warning("could not verify the audit store migrations; refusing to execute unrecorded",
                          exc_info=True)
         return False
     finally:

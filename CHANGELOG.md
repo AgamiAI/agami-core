@@ -37,8 +37,9 @@ below corresponds to one such version.
   or part-migrated one passed it, the statement ran, and the audit write then failed on a missing
   table. The stdio server migrates nothing, so it did this on every call. The check now also reads
   `schema_migrations` and refuses with `audit_unavailable`, the same refusal as an unreachable
-  database, when any core migration is missing. A new `Store.unapplied_core_migrations()` answers
-  from the same record `run_migrations` writes.
+  database, when any core migration is missing, or when it cannot tell: the record unreadable, or
+  no core migrations shipped to compare it against. A new `Store.unapplied_core_migrations()`
+  answers from the same record `run_migrations` writes.
 - **A failed audit write no longer sends the database's error text to the caller** (#192). The stdio
   server put the exception's text in `remediation`, and the HTTP server's MCP library does the same
   with any exception a tool raises, so the driver's message, quoting the audit `INSERT`, reached the

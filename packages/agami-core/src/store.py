@@ -402,9 +402,18 @@ class Store:
         Core only: the audit rows live in core's tables, and an overlay is the consumer's to apply.
 
         Raises when the tracking table itself is absent — a database nothing has ever migrated. The
-        caller decides what that means; read-only, so this never creates the table to find out."""
+        caller decides what that means; read-only, so this never creates the table to find out.
+
+        Also raises when the package ships no core migrations at all — its directory missing or
+        empty. Compared against nothing, every database with a tracking table would read as current,
+        so "cannot tell" has to raise rather than return the empty list that means "nothing missing"."""
+        shipped = _shipped_migration_ids(MIGRATIONS_DIR)
+        if not shipped:
+            raise RuntimeError(
+                f"no core migrations found at {MIGRATIONS_DIR}; cannot verify the schema"
+            )
         applied = {r["id"] for r in self.query("SELECT id FROM schema_migrations")}
-        return [mid for mid in _shipped_migration_ids(MIGRATIONS_DIR) if mid not in applied]
+        return [mid for mid in shipped if mid not in applied]
 
     def _run_script(self, sql: str) -> None:
         """Run a multi-statement SQL script. SQLite needs executescript; psycopg2 runs a multi-

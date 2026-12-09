@@ -210,7 +210,60 @@ def test_the_operator_log_says_why(env, caplog):
 
     warnings = [r for r in caplog.records if r.name == "execute_sql.raw"]
     assert len(warnings) == 1
-    assert "migrat" in warnings[0].getMessage()
+    assert "could not verify the audit store migrations" in warnings[0].getMessage()
+    assert "no such table" in str(warnings[0].exc_info[1])  # the specific cause, for the operator
+
+
+@pytest.mark.parametrize("shipped", ["empty", "missing"])
+def test_no_shipped_migrations_to_compare_against_is_refused(env, monkeypatch, caplog, shipped):
+    """A package whose core migration directory is empty or absent cannot say what "current" is.
+
+    Comparing against nothing would call any database with a `schema_migrations` table current —
+    here one recording the first migration only, which cannot take the row. So it refuses."""
+    first_only = env.tmp / "first_only"
+    first_only.mkdir()
+    first = sorted(store_module.MIGRATIONS_DIR.glob("*.sql"))[0]
+    shutil.copy(first, first_only / first.name)
+    _migrate(env.app_db, first_only)
+    shipped_dir = env.tmp / "shipped"
+    if shipped == "empty":
+        shipped_dir.mkdir()
+    monkeypatch.setattr(store_module, "MIGRATIONS_DIR", shipped_dir)
+    spy = _SpyExecutor()
+
+    with caplog.at_level("WARNING", logger="execute_sql.raw"):
+        envelope = execute_sql.execute_guarded(
+            "SELECT id FROM orders", PROFILE, "sales", executor=spy
+        )
+
+    assert envelope.refusal.rule == guardrail.RULE_AUDIT_UNAVAILABLE
+    assert spy.called is False
+    raw = [r for r in caplog.records if r.name == "execute_sql.raw"]
+    assert raw and raw[0].exc_info is not None
+    assert "no core migrations" in str(raw[0].exc_info[1])
+
+
+def test_a_read_failure_is_logged_as_unverified_not_as_unmigrated(env, monkeypatch, caplog):
+    """A dropped connection or a denied read says nothing about whether the store was migrated, so
+    the operator log must not send them off to run migrations. The caller's refusal is unchanged."""
+    _migrate(env.app_db)
+
+    def _read_fails(self):
+        raise RuntimeError("connection reset by peer")
+
+    monkeypatch.setattr(Store, "unapplied_core_migrations", _read_fails)
+    spy = _SpyExecutor()
+
+    with caplog.at_level("WARNING", logger="execute_sql.raw"):
+        envelope = execute_sql.execute_guarded(
+            "SELECT id FROM orders", PROFILE, "sales", executor=spy
+        )
+
+    assert envelope.refusal.rule == guardrail.RULE_AUDIT_UNAVAILABLE
+    assert spy.called is False
+    message = [r for r in caplog.records if r.name == "execute_sql.raw"][0].getMessage()
+    assert "could not verify" in message
+    assert "never" not in message
 
 
 def test_a_migrated_store_executes_and_records(env):
