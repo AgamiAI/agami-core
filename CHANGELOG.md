@@ -41,6 +41,16 @@ below corresponds to one such version.
   the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
   condition naming no sensitive column keeps its values, and a model author's text is shown as
   written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
 
 ## [0.9.34] — 2026-12-05
 
