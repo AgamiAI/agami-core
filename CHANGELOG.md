@@ -44,6 +44,25 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
 
 ## [0.9.34] — 2026-12-05
 
