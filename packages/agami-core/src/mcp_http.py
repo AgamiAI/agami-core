@@ -144,6 +144,25 @@ STALE_CONNECTION_MESSAGE = (
 # How much of a caller-sent name or header a log line keeps.
 _LOG_FIELD_MAX = 64
 
+# The `error_kind` of a call refused because its arguments do not fit the tool's `inputSchema`.
+SCHEMA_INVALID = "schema_invalid"
+
+
+def _schema_violation(schema: dict, arguments: dict) -> str | None:
+    """The refusal text for arguments that do not fit `schema`, or None when they do.
+
+    The same check, library and wording as the MCP SDK's own (`validate_input`), which `build_server`
+    turns off so the check runs here instead. Run by the SDK, it refused before `_call_tool` was
+    reached, so the call left no activity row. A schema that is itself invalid raises, as it did in
+    the SDK, and the call is recorded as an exception."""
+    import jsonschema
+
+    try:
+        jsonschema.validate(instance=arguments, schema=schema)
+    except jsonschema.ValidationError as exc:
+        return f"Input validation error: {exc.message}"
+    return None
+
 
 def _user_agent_family(scope: dict) -> str | None:
     """The User-Agent's product token, or None. Untrusted, so cleaned and capped like a client name."""
@@ -865,7 +884,11 @@ def build_server(
             return rest, None, _org_refusal(None, requested)
         return rest, org, None
 
-    @server.call_tool()
+    # The SDK's own argument check is off because `_call_tool` makes the same one, after the visibility
+    # check and inside the recording below. Run by the SDK it came first, so a refused call wrote no
+    # activity row, and it read a tool list shared by every caller, so a hidden tool listed once for
+    # somebody allowed to see it answered a bad call with a schema error instead of `Unknown tool`.
+    @server.call_tool(validate_input=False)
     async def _call_tool(name: str, arguments: dict) -> list:
         meta = registry.get(name)
         if meta is None:
@@ -883,7 +906,9 @@ def build_server(
                 raise ValueError(STALE_CONNECTION_MESSAGE)
             raise ValueError(f"Unknown tool: {name}")
         handler_ctx = contextvars.copy_context()
-        arguments, call_org, org_refusal = _place_call(name, meta, arguments or {})
+        # Kept whole for the schema check: the served schema declares `org_id`, which placement removes.
+        sent = arguments or {}
+        arguments, call_org, org_refusal = _place_call(name, meta, sent)
         if call_org is not _UNSTAMPED and call_org is not None:
             # Into the context THIS call's handler runs in, never the request's: two calls in flight on
             # one connection, each naming a different org, must each see only their own.
@@ -911,7 +936,18 @@ def build_server(
         # inherited here and read back as THIS tool's outcome — and a tool that never
         # reaches `execute_guarded` has nothing else to clear it.
         handler_ctx.run(reset_typed_outcome)
+        violation = None
         try:
+            # A refused placement is already the call's answer; the arguments of a call that will
+            # not run are not checked. Otherwise the schema is a gate in front of the handler: a
+            # call that fails it is recorded below and never reaches the handler.
+            if org_refusal is None:
+                violation = _schema_violation(meta["inputSchema"], sent)
+            if violation is not None:
+                result_text = violation
+                outcome[0] = f"refused:{SCHEMA_INVALID}"
+                # Raised, as the SDK's own check answered it: the same `isError` result and text.
+                raise ValueError(violation)
             # Run the tool handler OFF the event loop. The heavy handlers block for the whole query —
             # execute_sql runs it under the executor's own bounds (the per-statement budget, plus the
             # supervisor's slack on the fork path) and hits the warehouse — so on the loop a single
@@ -980,13 +1016,18 @@ def build_server(
                 result_text=result_text,
                 execution_ms=execution_ms,
                 actor=_actor_ctx.get(),
-                raised=raised,
+                # The refusal raised to reach the client is not the tool failing.
+                raised=raised and violation is None,
                 # The app that made the call (#737), off the principal like `actor`.
                 client_app=_client_ctx.get(),
                 # The classified outcome, when the handler produced one (ACE-098). Empty for every
                 # tool that does not speak the Envelope, which means "derive it the way you always
                 # have" — so those tools keep the body parse and nothing about them changes.
-                **typed_outcome_overrides(handler_ctx),
+                **(
+                    {"success": False, "error_kind": SCHEMA_INVALID}
+                    if violation is not None
+                    else typed_outcome_overrides(handler_ctx)
+                ),
                 # The org this call ran as, stated rather than re-read: `record_tool_call` runs in a copy
                 # of the REQUEST's context, which holds the request's org and not this call's. A call
                 # refused placement ran as none, and is filed under `UNPLACED_ORG_ID`.

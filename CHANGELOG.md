@@ -14,6 +14,18 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
+  server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
+  wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
+  was recorded, so the commonest client mistake never appeared in `tool_calls`. The server now makes
+  the same check itself and records the call with `success=0`, `error_kind` `schema_invalid` and its
+  arguments, bounded as on any other call. The handler still never runs, and the client gets the
+  same "Input validation error" reply. A parameter with a column of its own sent in a shape that
+  column cannot hold (`sql` as a list) is kept with the other arguments instead of dropped. A tool
+  hidden from the caller now answers `Unknown tool` whatever arguments it is sent; before, a call
+  with bad arguments could get a schema error instead, which told the caller the tool exists. The
+  `server` extra now needs `mcp>=1.10`, the first release that lets the server turn the SDK's check
+  off.
 - **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
   JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
   include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now
@@ -47,6 +59,25 @@ below corresponds to one such version.
   sentence; the driver's message goes to the server log. The stdio server answers it as
   `audit_unavailable`, and any other exception as `other` with a fixed sentence, never the
   exception's text.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
 
 ## [0.9.34] — 2026-12-05
 
