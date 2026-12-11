@@ -14,6 +14,13 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A config error on the forked transport no longer carries other lines from the child's stderr**
+  (#592). For a missing credential or a missing driver (exits 2 and 3), the MCP tool relayed the
+  executor child's whole stderr, so a Python warning or a library log line written before the
+  failure, or a line written at shutdown after it, reached `failure.message`, file paths included.
+  The child the tool forks now writes that message as one `{"failure": {"message": ...}}` line, and
+  only that line's message is relayed; anything else is replaced by the generic sentence and kept in
+  the server log. The text a person sees at their own command line is unchanged.
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
