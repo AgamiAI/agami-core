@@ -14,6 +14,18 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **An edited example with a curator-written `id` is served under a new id** (#379). A hosted
+  `execute_sql` accepts a claim on an example by its id alone, and an id written into
+  `examples.yaml` was kept on every redeploy whatever the example said, so after its question or SQL
+  changed, a client that refetched only the schema could still claim the old id without re-reading
+  the example. The deploy now compares each written id with what it named on the previous deploy:
+  unchanged content keeps the written id, as do edits to anything else (tags, status, notes), and
+  changed content is served under its content-derived id, as an example without a written id
+  already is. The old id is then refused and the client re-reads, and it stays retired even if the
+  example is removed and re-added or deduplicated away. When two examples carry the same written id,
+  the first keeps it on every redeploy and the second is skipped, as before. Example files need no
+  change, and an unedited example keeps its id across the upgrade. Self-hosted servers apply the new
+  migration `030_prompt_example_authored_id.sql` at startup.
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
