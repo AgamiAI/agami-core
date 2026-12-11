@@ -59,6 +59,17 @@ below corresponds to one such version.
   sentence; the driver's message goes to the server log. The stdio server answers it as
   `audit_unavailable`, and any other exception as `other` with a fixed sentence, never the
   exception's text.
+- **Text on a local page can no longer change the page, and another user on the machine can't read
+  it** (#652). A model description, a question or a chart section holding a placeholder name such as
+  `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
+  the examples page and the chart died on load. Every page renderer now fills its template in one
+  pass, so such text is shown as written. The title and the profile name are escaped as text in
+  the HTML and written as a JSON string inside a script (the examples page had
+  `const profile = "<profile>";`), on the model explorer, examples, chart and golden pages. The
+  view-only server (`serve_page.py` without `--decisions`) now serves the page and the files beside
+  it only under a random token, `http://localhost:<port>/<token>/<name>`, as the saving mode does,
+  and every rendered page is written owner-only (0600) where the chart, golden-run, golden-datasets
+  and reconcile pages were written at the default umask.
 - **No receipt section carries a value compared with a sensitive column** (#659). The columns
   section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
   aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched

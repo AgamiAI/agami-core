@@ -24,14 +24,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import html
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
 
+import _scratch_out
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
@@ -197,29 +197,24 @@ def render(*, title: str, profile: str, run: str, items: list[dict]) -> str:
             item["keep_allowed"] = item["status"] == "match" and item.get("single_cell") is True
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     values = {
-        "REPORT_TITLE": html.escape(title),
+        "REPORT_TITLE": html_text(title),
         # A date a person reads, in their own day, not an ISO string in UTC.
         "GENERATED_AT": datetime.datetime.now().strftime("%d %B %Y at %H:%M"),
-        "PROFILE": html.escape(profile or ""),
-        "RUN": html.escape(run or ""),
-        "PROFILE_JSON": _script_json(profile or ""),
-        "RUN_JSON": _script_json(run or ""),
-        "ITEMS_JSON": _script_json(projected),
+        "PROFILE": html_text(profile or ""),
+        "RUN": html_text(run or ""),
+        "PROFILE_JSON": script_json(profile or ""),
+        "RUN_JSON": script_json(run or ""),
+        "ITEMS_JSON": script_json(projected),
         # The status legend (colour family + chip words) comes from the one table in reconcile.py,
         # so the page writes no status vocabulary of its own. Same door the items come through.
-        "STATUS_JSON": _script_json(_reconcile().status_legend()),
+        "STATUS_JSON": script_json(_reconcile().status_legend()),
         "AGAMI_LOGO_DARK_TEXT": _read(LOGO_DARK_PATH),
         "AGAMI_LOGO_LIGHT_TEXT": _read(LOGO_LIGHT_PATH),
         "THEME_CSS": _read(THEME_PATH),
         "PAGE_CSS": _read(PAGE_CSS_PATH),
     }
     # One pass, so a placeholder token inside a person's text is copied and never expanded.
-    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m.group(1), m.group(0)), template)
-
-
-def _script_json(payload) -> str:
-    """JSON safe inside a `<script>` block: every `<` written as `\\u003c`."""
-    return json.dumps(payload).replace("<", "\\u003c")
+    return fill(template, values)
 
 
 def main(argv=None) -> int:
@@ -265,11 +260,11 @@ def main(argv=None) -> int:
         sys.stderr.write(f"render_reconcile_report: {exc}\n")
         return 1
     out_path = Path(os.path.expanduser(args.out))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Owner-only (0600), the items beside it too: they carry the person's numbers and questions.
     if run_dir is not None:
         page = _stamped(page, _reconcile().stamp_for(run, items))
-        (run_dir / "report-items.json").write_text(json.dumps(items, indent=2), encoding="utf-8")
-    out_path.write_text(make_read_only(page) if args.read_only else page, encoding="utf-8")
+        _scratch_out.save(run_dir / "report-items.json", json.dumps(items, indent=2))
+    _scratch_out.save(out_path, make_read_only(page) if args.read_only else page)
     if run_dir is not None:
         for line in _three_lines(items, out_path):
             print(line)
