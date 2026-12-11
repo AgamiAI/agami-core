@@ -41,6 +41,9 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+import _scratch_out
+from _page_fill import fill, html_text, script_json
+
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
 TEMPLATE_PATH = SHARED_DIR / "golden-run-template.html"
 LOGO_DARK_PATH = SHARED_DIR / "agami-logo-dark.svg"
@@ -486,26 +489,25 @@ def render(
     logo_light_svg = LOGO_LIGHT_PATH.read_text(encoding="utf-8")
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
 
-    # Escape `</` so a `</script>` in a question or a statement can't terminate the <script> block
-    # holding the run JSON (JS unescapes `<\/` → `</`). It matters more here than in the sibling
-    # renderers, because the payload IS SQL.
-    run_json = json.dumps(payload).replace("</", "<\\/")
+    # A question or a statement can't end the <script> block holding the run JSON, nor keep it open
+    # with a `<!--` (see `script_json`). It matters more here than in the sibling renderers, because
+    # the payload IS SQL, and a SQL comment produces that `<!--` by accident.
+    run_json = script_json(payload)
 
-    # The run's JSON goes in LAST, after every other placeholder. The order matters here in a way it
-    # does not in the sibling renderers, and it is deliberate rather than incidental: this payload is
-    # somebody's question and somebody's SQL, so a case asking "how many {{THEME_CSS}} orders?" would
-    # otherwise have the stylesheet spliced into the object literal by a later replace. The JSON then
-    # stops parsing, the script throws at load, and — because the whole body is built by that script
-    # — the report renders blank with nothing anywhere saying why.
-    return (
-        template.replace("{{REPORT_TITLE}}", title)
-        .replace("{{GENERATED_AT}}", _run_stamp())
-        .replace("{{PROFILE}}", profile or "")
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark_svg)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light_svg)
-        .replace("{{THEME_CSS}}", theme_css)
-        .replace("{{RUN_JSON}}", run_json)
-    )
+    # One pass over the template. This payload is somebody's question and somebody's SQL, so a case
+    # asking "how many {{THEME_CSS}} orders?" filled in by a later replace would have the stylesheet
+    # spliced into the object literal: the JSON stops parsing, the script throws at load, and —
+    # because the whole body is built by that script — the report renders blank with nothing
+    # anywhere saying why. The title and the profile are text in the HTML, so they are escaped.
+    return fill(template, {
+        "REPORT_TITLE": html_text(title),
+        "GENERATED_AT": _run_stamp(),
+        "PROFILE": html_text(profile or ""),
+        "AGAMI_LOGO_DARK_TEXT": logo_dark_svg,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light_svg,
+        "THEME_CSS": theme_css,
+        "RUN_JSON": run_json,
+    })
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -525,15 +527,8 @@ def main(argv: Optional[list] = None) -> int:
         return 1
 
     out_path = Path(os.path.expanduser(args.out))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        render(
-            title=args.title,
-            profile=args.profile,
-            run=run,
-        ),
-        encoding="utf-8",
-    )
+    # Owner-only (0600): the report carries both statements of every case.
+    _scratch_out.save(out_path, render(title=args.title, profile=args.profile, run=run))
     count = len(run.get("items") or [])
     print(f"Wrote {out_path} ({count} case{'s' if count != 1 else ''})")
     return 0

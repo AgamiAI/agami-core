@@ -1116,6 +1116,13 @@ def test_page_shows_the_connection_the_password_is_for() -> None:
     assert "{{" not in connect_helper.render_page("demo", "form")
 
 
+def test_a_placeholder_name_in_the_profile_stays_text() -> None:
+    # Filled in by a later replace, it pulled the target table or the page state into the heading.
+    page = connect_helper.render_page("{{TARGET}}{{STATE}}", "form", {"host": "db.example.com"})
+    assert "<code>{{TARGET}}{{STATE}}</code>" in page
+    assert page.count("db.example.com") == 1
+
+
 @pytest.mark.parametrize(
     ("kind", "fields", "says"),
     [

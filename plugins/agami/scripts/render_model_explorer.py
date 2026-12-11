@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 import _interp  # noqa: F401 — re-exec under agami's configured interpreter if PyYAML is missing
 import _scratch_out
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only, make_saving, saved_signoff
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
@@ -432,28 +433,27 @@ def render(*, title: str, profile: str, manifest: dict) -> str:
     logo_light = LOGO_LIGHT_PATH.read_text(encoding="utf-8") if LOGO_LIGHT_PATH.exists() else ""
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
 
-    # The manifest embeds arbitrary model text (descriptions, datasource.md, SQL).
-    # Escape `</` so a `</script>` in that text can't terminate the <script> block that
-    # holds `const manifest = …` (JS unescapes `<\/` back to `</`). The template's doc
-    # comment carries no real `{{…}}` tokens, so a `-->` in the text can't close it.
-    manifest_json = json.dumps(manifest, separators=(",", ":")).replace("</", "<\\/")
+    # The manifest embeds arbitrary model text (descriptions, datasource.md, SQL); `script_json`
+    # keeps it from ending or holding open the <script> block that holds `const manifest = …`.
+    # The template's doc comment carries no real `{{…}}` tokens, so a `-->` in the text can't close it.
+    manifest_json = script_json(manifest, compact=True)
 
     # Human-readable generation timestamp (e.g. "10 Jun 2026, 13:57 UTC") — the
     # explorer shows this verbatim, so format it here rather than re-parsing ISO in JS.
     now = datetime.datetime.now(datetime.timezone.utc)
     generated_at = f"{now.day} {now:%b %Y, %H:%M} UTC"  # not %-d: glibc-only, Windows raises
 
-    out = (
-        template
-        .replace("{{REPORT_TITLE}}", title)
-        .replace("{{PROFILE}}", profile)
-        .replace("{{GENERATED_AT}}", generated_at)
-        .replace("{{MANIFEST_JSON}}", manifest_json)
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light)
-        .replace("{{THEME_CSS}}", theme_css)
-    )
-    return out
+    # One pass: model text that names a placeholder stays text instead of being filled in by a
+    # later replace, which would splice a stylesheet into the manifest and stop the page loading.
+    return fill(template, {
+        "REPORT_TITLE": html_text(title),
+        "PROFILE": html_text(profile),
+        "GENERATED_AT": generated_at,
+        "MANIFEST_JSON": manifest_json,
+        "AGAMI_LOGO_DARK_TEXT": logo_dark,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light,
+        "THEME_CSS": theme_css,
+    })
 
 
 def _join_key(r: Any) -> str:
