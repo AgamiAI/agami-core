@@ -2918,6 +2918,8 @@ def _aggregate_reports(tree, org: Datasource,
                        *, visible: Optional[set[str]] = None,
                        tidx: Optional[dict[str, tuple]] = None,
                        join_statuses: "tuple[list[tuple[frozenset, str, str]], int] | None" = None,
+                       sensitive: "set[str] | frozenset[str]" = frozenset(),
+                       statement_sensitive: bool = False,
                        ) -> list[AggregateReport]:
     """The analysis half, on an already-parsed tree: one report per aggregate the statement outputs.
 
@@ -2963,7 +2965,8 @@ def _aggregate_reports(tree, org: Datasource,
             reports.extend(_preflight_select(
                 sel, org, ctx=ctx,
                 scope="main" + suffixes.get(id(sel), ""), visible=visible, tidx=tidx,
-                sidx=sidx, smemo=smemo,
+                sidx=sidx, smemo=smemo, sensitive=sensitive,
+                statement_sensitive=statement_sensitive,
             ))
     if join_statuses is None and reports:
         # The pre-flight path (`sm prepare`) holds no joins section, so it settles the joins here —
@@ -3095,7 +3098,9 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
                       visible: Optional[set[str]] = None,
                       tidx: dict[str, tuple],
                       sidx: "dict | None" = None,
-                      smemo: "dict | None" = None) -> list[AggregateReport]:
+                      smemo: "dict | None" = None,
+                      sensitive: "set[str] | frozenset[str]" = frozenset(),
+                      statement_sensitive: bool = False) -> list[AggregateReport]:
     """Fan/chasm + aggregation-semantics analysis of a SINGLE SELECT, read entirely off the tree.
     A top-level SELECT and a set-operation arm are analyzed identically; there is no longer a
     rewrite for one to be eligible for, and no statement text for either to carry.
@@ -3191,7 +3196,7 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
     if partial:
         rels = [r for r in rels if id(r) not in partial]
 
-    sites = _aggregate_sites(tree, tables_in_scope, scope, visible)
+    sites = _aggregate_sites(tree, tables_in_scope, scope, visible, sensitive, statement_sensitive)
     if unclear:
         sites = [site._replace(resolved=False, unresolved_because=(
             "a USING or NATURAL join may equate only part of a composite key, and which table one of "
@@ -4405,7 +4410,9 @@ def _exact_key_joins(join_sites: list, join_results: list, declared_pairs: list)
     return frozenset(out)
 
 
-def _join_links(join_sites: list, declared_pairs: list) -> "tuple[dict, dict, frozenset]":
+def _join_links(join_sites: list, declared_pairs: list,
+                sensitive: "set[str] | frozenset[str]" = frozenset(),
+                dialect: "str | None" = None) -> "tuple[dict, dict, frozenset]":
     """(id(join) -> which declared relationship a written join used, table pair -> the tables a
     condition on means something different through each), over every pair of tables the model
     declares MORE than one relationship between (`tickets.assigned_to` and `tickets.opened_by`, both
@@ -4439,7 +4446,8 @@ def _join_links(join_sites: list, declared_pairs: list) -> "tuple[dict, dict, fr
             continue
         fit = [rel for rel, pairs in groups[tables]
                if pairs is not None and pairs <= js.pairs | js.fixed]
-        links[id(js.node)] = _link_label(fit[0]) if len(fit) == 1 else ("" if fit else None)
+        links[id(js.node)] = (_link_label(fit[0], sensitive, dialect) if len(fit) == 1
+                              else ("" if fit else None))
     return links, far_by_pair, frozenset(groups)
 
 
@@ -4472,12 +4480,14 @@ def _link_columns(rel: Relationship, between: list, dialect: "str | None") -> "l
     return None
 
 
-def _link_label(rel: Relationship) -> str:
-    """`via assets.assigned_to_id → users.id`, or the declared `on:` when it is written that way."""
+def _link_label(rel: Relationship, sensitive: "set[str] | frozenset[str]" = frozenset(),
+                dialect: "str | None" = None) -> str:
+    """`via assets.assigned_to_id → users.id`, or the declared `on:` when it is written that way,
+    its values withheld when it names a sensitive column (`_withheld_text`)."""
     if rel.from_column is not None and rel.to_column is not None:
         return (f"via {_echo_name(_bare(rel.from_table))}.{_echo_name(rel.from_column)} → "
                 f"{_echo_name(_bare(rel.to_table))}.{_echo_name(rel.to_column)}")
-    return f"via {_echo_expr(rel.on or '')}"
+    return f"via {_echo_expr(_withheld_text(rel.on or '', sensitive, dialect))}"
 
 
 def _pins(model_version: Optional[str]) -> dict[str, Any]:
@@ -4580,6 +4590,31 @@ def assemble_receipt(
     # it — `_model_table_index` walks the whole model and this path runs for every executed query.
     visible = set(tidx) - cte_names
 
+    sensitive_names = {_tkey(name) for name in _sensitive_by_table(org)[1]}
+    table_sidx, table_decls = _schema_index(org), _table_decls(org)
+
+    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
+        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
+        # or a renamed column list would need the statement's own projection read instead. Resolved
+        # by (schema, name), the scope gate's rule, so `sales.t` never borrows `public.t`'s columns.
+        if not isinstance(source, exp.Table) or _alias_columns(source):
+            return None
+        t = _declared_reference(source, table_sidx, table_decls, dialect)[0]
+        return {_tkey(c.name): c.name for c in t.columns} if t else None
+
+    # USING and NATURAL keys name no `exp.Column`, so the column walk below never sees them (#626).
+    join_keys = _join_key_references(tree, _declared_columns)
+
+    # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
+    # its values withheld too (`_withholds`).
+    # A USING or NATURAL key is no `exp.Column`, so it is read off the joins as well (#626): every
+    # USING identifier, attributed or not, and every NATURAL key the model could tell.
+    statement_sensitive = (
+        any(_tkey(col.name) in sensitive_names for col in _find_all(tree, exp.Column))
+        or any(_tkey(key.name) in sensitive_names
+               for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
+        or any(_tkey(cname) in sensitive_names for _, cname in join_keys.refs))
+
     # ONE ITEM PER JOIN THE STATEMENT WROTE, not per declared relationship whose two tables are both
     # in scope. The old walk described the MODEL filtered by the statement: it listed a relationship
     # the statement never traversed as though the answer had leaned on it, and a join the statement
@@ -4598,7 +4633,11 @@ def assemble_receipt(
     # The cap goes IN rather than being a slice of what came back. Every join past it was resolved,
     # serialized and reduced only to be dropped here, and how many of those there are is the
     # caller's choice — which is the whole reason the section is capped in the first place.
-    join_sites, joins_written = _join_sites(tree, visible, _RECEIPT_MAX_REFS, _schema_index(org))
+    # Each predicate with any value compared with a sensitive column withheld, the rule the columns
+    # section's conditions follow: the receipt is stored with the query.
+    join_sites, joins_written = _join_sites(tree, visible, _RECEIPT_MAX_REFS, table_sidx,
+                                            sensitive=sensitive_names,
+                                            statement_sensitive=statement_sensitive)
     dropped_joins = joins_written - len(join_sites)
     # Every relationship the model declares, through `_cardinality_index` — per subject area PLUS
     # `org.cross_subject_area_relationships`. The old walk read only the subject areas, so a
@@ -4637,7 +4676,7 @@ def assemble_receipt(
                 # Only the state: who signed it off stays in the model and never reaches the client.
                 "review_state": match.review_state,
                 "cross_schema": match.cross_schema,
-                "on": match.on,
+                "on": _withheld_text(match.on, sensitive_names, dialect) if match.on else match.on,
             }
         # Which link, when the model declares several between these two tables: the column(s)
         # the join goes through, and a line saying so. Null when there is one link, or when the
@@ -4719,7 +4758,6 @@ def assemble_receipt(
     own_alias_memo: dict[int, dict[str, str]] = {}
     # One restriction set per SELECT (ACE-177), its own memo and never `own_alias_memo`.
     restriction_memo: dict = {}
-    sensitive_names = {_tkey(name) for name in _sensitive_by_table(org)[1]}
     # The column names the model types boolean, wherever declared: only those read `x = FALSE`.
     boolean_names = frozenset(_tkey(c.name) for info in tidx.values() for c in info[0].columns
                               if str(getattr(c, "type", "") or "").lower() == "boolean")
@@ -4737,29 +4775,6 @@ def assemble_receipt(
         """
         return None if _tkey(bare) in cte_names else tidx.get(_tkey(bare))
 
-    table_sidx, table_decls = _schema_index(org), _table_decls(org)
-
-    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
-        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
-        # or a renamed column list would need the statement's own projection read instead. Resolved
-        # by (schema, name), the scope gate's rule, so `sales.t` never borrows `public.t`'s columns.
-        if not isinstance(source, exp.Table) or _alias_columns(source):
-            return None
-        t = _declared_reference(source, table_sidx, table_decls, dialect)[0]
-        return {_tkey(c.name): c.name for c in t.columns} if t else None
-
-    # USING and NATURAL keys name no `exp.Column`, so the column walk below never sees them (#626).
-    join_keys = _join_key_references(tree, _declared_columns)
-
-    # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
-    # its values withheld too (`_withholds`).
-    # A USING or NATURAL key is no `exp.Column`, so it is read off the joins as well (#626): every
-    # USING identifier, attributed or not, and every NATURAL key the model could tell.
-    statement_sensitive = (
-        any(_tkey(col.name) in sensitive_names for col in _find_all(tree, exp.Column))
-        or any(_tkey(key.name) in sensitive_names
-               for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
-        or any(_tkey(cname) in sensitive_names for _, cname in join_keys.refs))
     # Output items whose condition lists did not fit (by position), counted onto the marker rather
     # than the item.
     truncated: set[int] = set()
@@ -4813,7 +4828,7 @@ def assemble_receipt(
     # it; each written join's status and label, so a number counted through one the model does not
     # declare can name it; and the declared second-order metrics, by what they are built from.
     trace = _Trace(metric_dialect, tidx, visible, restriction_memo, own_alias_memo, {}, {},
-                   *_join_links(join_sites, declared_pairs),
+                   *_join_links(join_sites, declared_pairs, sensitive_names, metric_dialect),
                    exact=_exact_key_joins(join_sites, join_results, declared_pairs))
     join_status = {id(js.node): (status, f"{_echo_name(js.endpoints[0])} → {_echo_name(js.endpoints[1])}")
                    for js, (status, _match) in zip(join_sites, join_results)}
@@ -4849,7 +4864,8 @@ def assemble_receipt(
                 # The binding as the MODEL AUTHOR wrote it, not the normalized form the comparison
                 # was made on: the reader is being told which declaration this is, and a
                 # qualifier-stripped, case-folded rendering is not text they would recognise.
-                "expression": match.binding,
+                # Its values withheld when it names a sensitive column, as a condition's are.
+                "expression": _withheld_text(match.binding, sensitive_names, metric_dialect),
                 "confidence": match.metric.confidence,
                 "origin": getattr(match.metric, "source", None),
                 # The sign-off state a consumer filters on to raise its own approve/change banner.
@@ -5115,8 +5131,10 @@ def assemble_receipt(
             # statement can inflate, so the response-amplification argument behind the cap does not
             # apply to it — the same reasoning that exempts `metric_items` above. A reference the
             # model does not declare, a CTE name, or a declared table with nothing declared about
-            # its rows all get `[]`; `declared` above already says which of those it was.
-            "filters": ref_filters,
+            # its rows all get `[]`; `declared` above already says which of those it was. A filter
+            # naming a sensitive column has its values withheld, as a written condition's are.
+            "filters": [{**f, "expr": _withheld_text(f["expr"], sensitive_names, dialect)}
+                        for f in ref_filters],
         })
         # Counted from the same list that was just written onto the item, so the marker below cannot
         # disagree with what a reader sees beside it.
@@ -5160,6 +5178,7 @@ def assemble_receipt(
         join_statuses=([(js.feeds, status, it["from_to"]) for js, status, it in zip(
                         join_sites, _weighed_statuses(join_sites, join_results, tidx, org), join_items)],
                        dropped_joins),
+        sensitive=sensitive_names, statement_sensitive=statement_sensitive,
     )
     dropped_aggregates = max(0, len(reports) - _RECEIPT_MAX_REFS)
     aggregate_items: list[dict[str, Any]] = [
@@ -6678,7 +6697,8 @@ def _on_key_pairs(text: str, ft: str, tt: str, dialect: "str | None",
     return tuple(out) or None
 
 
-def _join_condition(join: "exp.Join") -> "str | None":
+def _join_condition(join: "exp.Join", sensitive: "set[str] | frozenset[str]" = frozenset(),
+                    statement_sensitive: bool = False) -> "str | None":
     """The condition THIS join wrote, serialized for a label — None when it wrote none.
 
     Three spellings rather than one. Reading `args["on"]` alone reported `USING (id)` and
@@ -6690,12 +6710,14 @@ def _join_condition(join: "exp.Join") -> "str | None":
 
     Bounded through `_echo_expr`, the same bound the ON takes: a `USING` column list is
     caller-written text and the receipt is tool output the calling model weights as server-authored.
+    An ON naming a sensitive column has its values withheld (`_withheld`); a USING list and a
+    NATURAL join carry names only.
     """
     on = join.args.get("on")
     if on is not None:
         # The ON is serialized as a FRAGMENT for a label — see `_aggregate_sites` for the whole of
         # that argument, and `tests/test_ace093_byte_identity.py` for where it is spent.
-        return _echo_expr(on.sql())
+        return _echo_expr(_withheld(on, sensitive, statement_sensitive).sql())
     using = join.args.get("using")
     if using:
         return _echo_expr("USING (" + ", ".join(col.sql() for col in using) + ")")
@@ -6728,7 +6750,9 @@ def _relation_name(rel: "exp.Expression") -> str:
 
 def _join_sites(node: "exp.Expression", visible: set[str], limit: int,
                 sidx: "dict | None" = None,
-                smemo: "dict | None" = None) -> "tuple[list[_JoinSite], int]":
+                smemo: "dict | None" = None,
+                sensitive: "set[str] | frozenset[str]" = frozenset(),
+                statement_sensitive: bool = False) -> "tuple[list[_JoinSite], int]":
     """The one walk of `exp.Join`: the first `limit` joins the STATEMENT wrote, resolved to their
     scope, beside the number of joins it wrote in total.
 
@@ -6839,7 +6863,7 @@ def _join_sites(node: "exp.Expression", visible: set[str], limit: int,
             feeds = frozenset({label})
         sites.append(_JoinSite(
             node=join,
-            predicate=_join_condition(join),
+            predicate=_join_condition(join, sensitive, statement_sensitive),
             scope=label,
             endpoints=(left, right),
             # STRUCTURAL on the right, where the source node is in hand: only a table REFERENCE can
@@ -7048,7 +7072,9 @@ class _AggSite(NamedTuple):
 
 
 def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
-                     visible: Optional[set[str]] = None) -> list["_AggSite"]:
+                     visible: Optional[set[str]] = None,
+                     sensitive: "set[str] | frozenset[str]" = frozenset(),
+                     statement_sensitive: bool = False) -> list["_AggSite"]:
     """Every aggregate in this SELECT's output list, in the order the statement wrote it.
 
     This was `_aggregate_source_tables`, which returned a `set[str]` of table names. The set was
@@ -7087,7 +7113,8 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
     nothing, is handed to no driver, and the statement that executes is still the one received.
     ACE-093's byte-identity pin is about the executed statement and is untouched. It is the
     aggregate as the PARSER read it rather than as the caller typed it, because sqlglot normalizes
-    spacing and keyword case, and the receipt may not promise more than it has.
+    spacing and keyword case, and the receipt may not promise more than it has. An aggregate naming
+    a sensitive column has its values withheld (`_withheld`), as a restriction does.
     """
     sites: list[_AggSite] = []
     for agg in _select_aggregates(tree):
@@ -7109,7 +7136,7 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
             # Computed inside a nested SELECT: its columns bind in that scope, not in `scope_map`.
             sites.append(_AggSite(
                 node=agg,
-                aggregate=_echo_expr(agg.sql()),
+                aggregate=_echo_expr(_withheld(agg, sensitive, statement_sensitive).sql()),
                 scope=scope,
                 sources=frozenset(),
                 value_sources=frozenset(),
@@ -7145,7 +7172,7 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
         why = nested or holds_subquery or _why_unresolved(cols, resolved, scope_map, visible)
         sites.append(_AggSite(
             node=agg,
-            aggregate=_echo_expr(agg.sql()),
+            aggregate=_echo_expr(_withheld(agg, sensitive, statement_sensitive).sql()),
             scope=scope,
             sources=frozenset(t for t in resolved if t),
             value_sources=_value_sources(agg, scope_map, zero_arms_inert=isinstance(agg, exp.Sum)),
@@ -12067,6 +12094,70 @@ def _withholds(node: "exp.Expression", sensitive: "set[str] | frozenset[str]",
         _may_be_renamed(col) for col in _find_all(node, exp.Column))
 
 
+def _withhold_values(shown: "exp.Expression") -> None:
+    """Replace, in place, every LEAF of `shown` that is not a name — not an identifier, and not inside
+    a column reference, a table reference or a data type — with `<withheld>`. Not a list of literal
+    kinds: a list misses the next string syntax a dialect adds (`U&'…'`), and a leaf that is not a
+    value loses nothing. The root itself is never replaced, so the caller keeps its handle on it."""
+    for leaf in [n for n in shown.walk() if not list(n.iter_expressions())]:
+        if isinstance(leaf, (exp.Identifier, exp.Star)) or leaf.find_ancestor(
+                exp.Column, exp.Table, exp.DataType, exp.TableAlias) is not None:
+            continue
+        if leaf is not shown:
+            leaf.replace(exp.Var(this=_WITHHELD))
+
+
+def _withheld(node: "exp.Expression", sensitive: "set[str] | frozenset[str]",
+              statement_sensitive: bool) -> "exp.Expression":
+    """`node`, or a copy of it with its values withheld when `_withholds` says so: the rule the
+    columns section's conditions follow, for every other section that writes the caller's condition
+    or expression out (a join's ON, an aggregate). Asked of the original node, which `_withholds`
+    needs to see the SELECT a column sits in. The caller serializes it, so the `.sql()` stays at the
+    label sites `tests/test_ace093_byte_identity.py` exempts."""
+    if not _withholds(node, sensitive, statement_sensitive):
+        return node
+    shown = node.copy()
+    _withhold_values(shown)
+    return shown
+
+
+def _names_in_unparsed(text: str, sensitive: "set[str] | frozenset[str]") -> bool:
+    """Whether model text that will not parse may name a sensitive column. With no tree, the name is
+    looked for as written, case-insensitively the way `_tkey` folds it: bare, or inside any quoting a
+    dialect uses (`"…"`, `` `…` ``, `[…]`, each with its closing character doubled as the escape).
+    Not by splitting into words — a name that needs quoting (`email address`) or is not ASCII is not
+    one word. A name counts only where it is not part of a longer identifier, and a hit inside a
+    string literal still counts: a false withhold costs a reader the text, a miss leaks a value."""
+    low = text.lower()
+    for name in filter(None, map(_tkey, sensitive)):
+        for written in {name, name.replace('"', '""'), name.replace("`", "``"),
+                        name.replace("]", "]]")}:
+            left = r"(?<![\w$])" if re.match(r"[\w$]", written[:1]) else ""
+            right = r"(?![\w$])" if re.match(r"[\w$]", written[-1:]) else ""
+            if re.search(left + re.escape(written) + right, low):
+                return True
+    return False
+
+
+def _withheld_text(text: str, sensitive: "set[str] | frozenset[str]",
+                   dialect: "str | None" = None) -> str:
+    """Model-written SQL text (a metric's binding, a relationship's `on:`, a declared filter) as the
+    author wrote it, unless it names a sensitive column: then its values are withheld the way a
+    statement's are. The author's spelling is kept whenever nothing is withheld, because that text
+    is how a reader recognises the declaration. Text that will not parse and has a sensitive
+    column's name in it, quoted or bare (`_names_in_unparsed`), is withheld whole: there is no tree
+    to tell its values apart."""
+    if not sensitive or not text:
+        return text
+    node = _parse_declared_predicate(text, dialect)
+    if node is None:
+        return _WITHHELD if _names_in_unparsed(text, sensitive) else text
+    if not _withholds(node, sensitive, False):
+        return text
+    # Rendered the way a condition in the columns section is, unclipped: each caller bounds it.
+    return _restriction_text(node, sensitive, dialect, clip=False)
+
+
 def _is_row_reference(col: "exp.Column") -> bool:
     """Whether an unqualified column names one of its SELECT's sources rather than a column."""
     sel = _enclosing_select(col)
@@ -12098,9 +12189,7 @@ def _restriction_text(node: "exp.Expression", sensitive: "set[str] | frozenset[s
     (so `E'…'`, `B'101'` or `~*` read back as written), bounded like every caller-written expression
     in the receipt (`_echo_expr`), and with its values withheld when `_withholds` says so.
 
-    Withholding replaces every LEAF that is not a name — not an identifier, and not inside a column
-    reference, a table reference or a data type — rather than a list of literal kinds: a list misses
-    the next string syntax a dialect adds (`U&'…'`), and a leaf that is not a value loses nothing.
+    Withholding replaces every LEAF that is not a name (`_withhold_values`).
 
     Serialized as a FRAGMENT for a label, the same argument `_join_condition` makes and
     `tests/test_ace093_byte_identity.py` records: bound to a receipt field and never assigned
@@ -12137,12 +12226,7 @@ def _restriction_text(node: "exp.Expression", sensitive: "set[str] | frozenset[s
     shown = exp.Paren(this=copied) if isinstance(node, (exp.Or, exp.Xor)) else copied
     # Asked of the ORIGINAL node: whether a column may be renamed depends on the SELECT it sits in.
     if _withholds(node, sensitive, statement_sensitive):
-        for leaf in [n for n in shown.walk() if not list(n.iter_expressions())]:
-            if isinstance(leaf, (exp.Identifier, exp.Star)) or leaf.find_ancestor(
-                    exp.Column, exp.Table, exp.DataType, exp.TableAlias) is not None:
-                continue
-            if leaf is not shown:
-                leaf.replace(exp.Var(this=_WITHHELD))
+        _withhold_values(shown)
     for neg in reversed(list(_find_all(shown, exp.Not))):
         readable = _readable_negation(neg, booleans)
         if isinstance(readable, _NEGATED_IN_PLACE):

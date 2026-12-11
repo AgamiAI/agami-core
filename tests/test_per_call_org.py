@@ -319,6 +319,40 @@ def test_an_unplaceable_call_is_refused_and_never_runs(base_url, recorded):
     assert all(r["org_id"] == mcp_http.UNPLACED_ORG_ID for r in probe_rows)
 
 
+def test_a_call_refused_by_its_schema_is_filed_under_its_org_and_never_runs(base_url, recorded):
+    ran = []
+
+    def handler(args):
+        ran.append(args)
+        return json.dumps({"ok": True})
+
+    with TestClient(_app({"probe": _probe(handler)})) as c:
+        _handshake(c, "both@example.com")
+        result = _call(c, "both@example.com", "probe", {"org_id": "org-demo", "bogus": 1})
+    assert ran == []
+    assert result["isError"] is True
+    assert _text(result).startswith("Input validation error: ")
+    (row,) = [r for r in recorded if r["name"] == "probe"]
+    # Placed before it was checked, so the org the caller named and may reach owns the row.
+    assert (row["org_id"], row["success"], row["error_kind"]) == (
+        "org-demo",
+        False,
+        "schema_invalid",
+    )
+    assert row["raised"] is False
+
+
+def test_an_unplaceable_call_with_bad_arguments_answers_the_placement_refusal(base_url, recorded):
+    with TestClient(_app({"probe": _probe(lambda a: json.dumps({}))})) as c:
+        _handshake(c, "solo@example.com")
+        body = json.loads(
+            _text(_call(c, "solo@example.com", "probe", {"org_id": "org-demo", "x": 1}))
+        )
+    assert body["refusal"]["rule"] == mcp_http.RULE_ORG_UNREACHABLE
+    (row,) = [r for r in recorded if r["name"] == "probe"]
+    assert row["org_id"] == mcp_http.UNPLACED_ORG_ID
+
+
 def test_an_org_free_tool_is_never_placed(base_url):
     resolver = _Resolver()
     seen = {}
