@@ -2813,7 +2813,13 @@ def _write_authored_failure(message: str) -> None:
     """Write an authored config failure (exits 2 and 3) for the MCP tool that forked this process:
     one JSON object, on one line, ``{"failure": {"message": …}}``, which ``tools._child_failure_message``
     relays and is the only part of the stream it relays. The served child's only: a command line
-    keeps the bare message its readers parse."""
+    keeps the bare message its readers parse.
+
+    The frame opens with a newline because the parent reads it only as a whole line, and stderr is
+    shared: a library that left the stream mid-line (a prompt, a progress dot) would otherwise put
+    its text in front of the frame and the remediation would be lost to the generic sentence. When
+    the stream already ended a line this leaves a blank one, which the parent skips."""
+    sys.stderr.write("\n")
     json.dump({"failure": {"message": message}}, sys.stderr)
     sys.stderr.write("\n")
 

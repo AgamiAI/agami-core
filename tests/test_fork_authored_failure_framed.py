@@ -91,14 +91,30 @@ def test_a_non_config_failure_is_unchanged(caplog) -> None:
         assert tools._child_failure_message(6, stderr) == execute_sql.UNEXPECTED_FAILURE_MESSAGE
 
 
-def _run_child(tmp_path: Path, env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """The executor CLI as the MCP tool forks it, with a stand-in driver that warns on import."""
+@pytest.mark.parametrize("after", ["", f"{_SHUTDOWN}\n"], ids=["alone", "noise after"])
+def test_the_frame_starts_its_own_line_after_unterminated_text(capsys, after) -> None:
+    """A library can leave stderr mid-line (a progress dot, a prompt with no newline). The frame
+    must not be appended to that text, or the parent would not find it and would relay the generic
+    sentence instead of the remediation."""
+    sys.stderr.write("[demo] connecting to your-cluster.example.com ...")
+    execute_sql._write_authored_failure(_NO_CREDS)
+    sys.stderr.write(after)
+    stderr = capsys.readouterr().err
+    assert tools._child_failure_message(2, stderr) == _NO_CREDS
+
+
+def _run_child(
+    tmp_path: Path, env_extra: dict[str, str], prefix: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """The executor CLI as the MCP tool forks it, with a stand-in driver that warns on import and,
+    when `prefix` is given, also leaves that text on stderr with no newline after it."""
     site = tmp_path / "site"
     site.mkdir()
     (site / "sitecustomize.py").write_text(
-        "import warnings\n"
+        "import sys, warnings\n"
         "warnings.warn_explicit('demo driver deprecation', DeprecationWarning,\n"
-        "                       '/srv/app/vendor/demo_driver.py', 42)\n",
+        "                       '/srv/app/vendor/demo_driver.py', 42)\n"
+        f"sys.stderr.write({prefix!r})\n",
         encoding="utf-8",
     )
     env = {
@@ -131,6 +147,17 @@ def test_a_real_child_frames_its_config_error(tmp_path) -> None:
     message = tools._child_failure_message(proc.returncode, proc.stderr)
     assert message.startswith("No warehouse credentials for profile [acme].")
     assert "demo_driver" not in message and "DeprecationWarning" not in message
+
+
+def test_a_real_child_frames_after_an_unterminated_prefix(tmp_path) -> None:
+    """End to end: a library's unterminated write before the failure still leaves the frame
+    readable, and the prefix is not relayed."""
+    proc = _run_child(tmp_path, {execute_sql.SERVED_CHILD_ENV: "1"}, prefix="[demo] loading")
+    assert proc.returncode == 2
+    assert "[demo] loading" in proc.stderr
+    message = tools._child_failure_message(proc.returncode, proc.stderr)
+    assert message.startswith("No warehouse credentials for profile [acme].")
+    assert "[demo]" not in message
 
 
 def test_a_command_line_child_still_writes_bare_text(tmp_path) -> None:
