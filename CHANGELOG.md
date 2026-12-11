@@ -44,6 +44,21 @@ below corresponds to one such version.
   not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
   written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
   now cut a long condition knowing that a backslash escapes there too.
+- **A served server whose audit database opens but was never migrated now refuses instead of running
+  the statement unrecorded** (#192). The check before execution only opened the database, so a new
+  or part-migrated one passed it, the statement ran, and the audit write then failed on a missing
+  table. The stdio server migrates nothing, so it did this on every call. The check now also reads
+  `schema_migrations` and refuses with `audit_unavailable`, the same refusal as an unreachable
+  database, when any core migration is missing, or when it cannot tell: the record unreadable, or
+  no core migrations shipped to compare it against. A new `Store.unapplied_core_migrations()`
+  answers from the same record `run_migrations` writes.
+- **A failed audit write no longer sends the database's error text to the caller** (#192). The stdio
+  server put the exception's text in `remediation`, and the HTTP server's MCP library does the same
+  with any exception a tool raises, so the driver's message, quoting the audit `INSERT`, reached the
+  caller. A failed served audit write now raises `tools.AuditWriteFailed`, whose text is a fixed
+  sentence; the driver's message goes to the server log. The stdio server answers it as
+  `audit_unavailable`, and any other exception as `other` with a fixed sentence, never the
+  exception's text.
 - **Text on a local page can no longer change the page, and another user on the machine can't read
   it** (#652). A model description, a question or a chart section holding a placeholder name such as
   `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
