@@ -226,6 +226,57 @@ def test_an_authored_id_is_tracked_per_org_and_datasource(tmp_path):
     s.close()
 
 
+def test_a_removed_example_readded_with_edited_content_does_not_get_the_authored_id(tmp_path):
+    """The history outlives the row: an example dropped from the file and brought back with
+    different content is still an edit of the one `hand-written` named."""
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    model_store.write_examples(s, "main", [])
+    edited = {**AUTHORED, "sql": SQL + " AND 1 = 1"}
+    model_store.write_examples(s, "main", [edited])
+    assert _ids(s) == [model_store.example_id(edited)]
+    assert model_store.example_by_id(s, datasource="main", example_id="hand-written") is None
+    s.close()
+
+
+def test_a_removed_example_readded_unchanged_keeps_the_authored_id(tmp_path):
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    model_store.write_examples(s, "main", [])
+    model_store.write_examples(s, "main", [AUTHORED])
+    assert _ids(s) == ["hand-written"]
+    s.close()
+
+
+def test_a_retired_id_stays_retired_after_its_example_dedups_away(tmp_path):
+    """An edit that makes the authored example equal to an earlier un-authored one dedups it away,
+    so no row remembers the authored id. A plain re-seed must not hand it out again."""
+    s = _store(tmp_path)
+    plain = {"area": "sales", "question": "how many regions", "sql": SQL}
+    model_store.write_examples(s, "main", [plain, AUTHORED])
+    assert set(_ids(s)) == {"hand-written", model_store.example_id(plain)}
+    duplicate = {**AUTHORED, "question": plain["question"]}
+    for _ in range(2):
+        model_store.write_examples(s, "main", [plain, duplicate])
+        assert _ids(s) == [model_store.example_id(plain)]
+    assert model_store.example_by_id(s, datasource="main", example_id="hand-written") is None
+    s.close()
+
+
+def test_duplicate_authored_ids_stay_first_wins_across_reseeds(tmp_path):
+    """Two different examples carrying one authored id: the first is served under it and the second
+    is skipped, on the first seed and on every plain re-seed after it."""
+    s = _store(tmp_path)
+    second = {"area": "assets", "id": "hand-written", "question": "how many regions", "sql": SQL}
+    for _ in range(3):
+        model_store.write_examples(s, "main", [AUTHORED, second])
+        assert _ids(s) == ["hand-written"]
+        assert model_store.example_by_id(s, datasource="main", example_id="hand-written")[
+            "question"
+        ] == QUESTION
+    s.close()
+
+
 def test_one_example_in_two_areas_is_one_row_not_a_crash(tmp_path):
     """`area` is not in the primary key and is deliberately not in the hash, so the same example
     filed under two subject areas now collapses to one id. A bare INSERT would raise here and take
