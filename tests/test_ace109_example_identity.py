@@ -142,6 +142,90 @@ def test_an_id_that_names_nothing_is_treated_as_absent(tmp_path, empty):
     s.close()
 
 
+# --- an authored id across edits (#379) -------------------------------------------------------
+
+AUTHORED = {"area": "sales", "id": "hand-written", "question": QUESTION, "sql": SQL}
+
+
+def test_an_authored_id_already_seeded_survives_a_reseed(tmp_path):
+    """A store seeded before the fix holds the authored id on the row and in the doc; re-seeding the
+    same file keeps it, so upgrading moves no id."""
+    s = _store(tmp_path)
+    s.execute(
+        "INSERT INTO prompt_example (org_id, datasource, area, id, question, doc) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("local", "main", "sales", "hand-written", QUESTION, json.dumps(AUTHORED)),
+    )
+    s.commit()
+    model_store.write_examples(s, "main", [AUTHORED])
+    assert _ids(s) == ["hand-written"]
+    s.close()
+
+
+@pytest.mark.parametrize("key", ["question", "sql"])
+def test_an_edit_to_the_content_moves_an_authored_id_to_the_derived_one(tmp_path, key):
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    edited = {**AUTHORED, key: AUTHORED[key] + " -- reworked"}
+    model_store.write_examples(s, "main", [edited])
+    assert _ids(s) == [model_store.example_id(edited)]
+    # and it stays there on the next re-seed of the same file
+    model_store.write_examples(s, "main", [edited])
+    assert _ids(s) == [model_store.example_id(edited)]
+    s.close()
+
+
+def test_a_metadata_edit_keeps_the_authored_id(tmp_path):
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    model_store.write_examples(
+        s, "main", [{**AUTHORED, "tables": ["assets"], "status": "confirmed"}]
+    )
+    assert _ids(s) == ["hand-written"]
+    s.close()
+
+
+def test_reverting_an_edit_does_not_give_the_authored_id_back(tmp_path):
+    """A client that read the edited version may still hold an id; one that read the first version
+    holds `hand-written`. Neither may name what the example says now without a re-read, so the
+    reverted example gets its derived id rather than the authored one again."""
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    edited = {**AUTHORED, "sql": SQL + " AND 1 = 1"}
+    model_store.write_examples(s, "main", [edited])
+    model_store.write_examples(s, "main", [AUTHORED])
+    assert _ids(s) == [model_store.example_id(AUTHORED)]
+    s.close()
+
+
+def test_the_doc_keeps_the_authored_id_and_the_column_wins_on_read(tmp_path):
+    """The stored doc is the example as written, which is how the next seed finds the authored id;
+    the id served is the column's."""
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    edited = {**AUTHORED, "sql": SQL + " AND 1 = 1"}
+    model_store.write_examples(s, "main", [edited])
+    row = s.query("SELECT id, doc FROM prompt_example WHERE datasource = ?", ("main",))[0]
+    assert json.loads(row["doc"])["id"] == "hand-written"
+    assert (
+        model_store.select_examples(s, "main")[0]["id"]
+        == row["id"]
+        == model_store.example_id(edited)
+    )
+    s.close()
+
+
+def test_an_authored_id_is_tracked_per_org_and_datasource(tmp_path):
+    """Another datasource's history is not this one's: the same authored id seeded fresh elsewhere
+    is kept verbatim."""
+    s = _store(tmp_path)
+    model_store.write_examples(s, "main", [AUTHORED])
+    model_store.write_examples(s, "main", [{**AUTHORED, "sql": SQL + " AND 1 = 1"}])
+    model_store.write_examples(s, "other", [{**AUTHORED, "sql": SQL + " AND 1 = 1"}])
+    assert _ids(s, "other") == ["hand-written"]
+    s.close()
+
+
 def test_one_example_in_two_areas_is_one_row_not_a_crash(tmp_path):
     """`area` is not in the primary key and is deliberately not in the hash, so the same example
     filed under two subject areas now collapses to one id. A bare INSERT would raise here and take
