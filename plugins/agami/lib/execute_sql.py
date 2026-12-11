@@ -2809,6 +2809,15 @@ def _write_refusal(refusal: Refusal) -> None:
     sys.stderr.write("\n")
 
 
+def _write_authored_failure(message: str) -> None:
+    """Write an authored config failure (exits 2 and 3) for the MCP tool that forked this process:
+    one JSON object, on one line, ``{"failure": {"message": …}}``, which ``tools._child_failure_message``
+    relays and is the only part of the stream it relays. The served child's only: a command line
+    keeps the bare message its readers parse."""
+    json.dump({"failure": {"message": message}}, sys.stderr)
+    sys.stderr.write("\n")
+
+
 def _builtin_catalog_query(sql: str) -> bool:
     """Whether `sql` is one of agami's own catalog queries that call a catalog function (#523).
 
@@ -3843,11 +3852,18 @@ def _main() -> int:
         # Deliberately NOT JSON: the bare message + the classified exit code are today's documented
         # CLI contract, which the agami-query skill's error classifier and `semantic_model.cli`
         # already read. Restructuring it would buy nothing in this slice.
+        code = FAILURE_KIND_TO_EXIT.get(env.failure.kind, _DEFAULT_FAILURE_EXIT)
+        if code in _AUTHORED_EXIT_CODES and _served_child():
+            # Framed for the parent, which relays this text (#592). stderr is shared, so a warning
+            # or a library line before it, or a shutdown line after it, would otherwise ride along;
+            # the frame is how the parent tells our message from theirs, multi-line ones included.
+            _write_authored_failure(env.failure.message)
+            return code
         sys.stderr.write(f"{env.failure.message}\n")
         detail = _local_db_detail()
         if detail:
             sys.stderr.write(f"Database error: {detail}\n")
-        return FAILURE_KIND_TO_EXIT.get(env.failure.kind, _DEFAULT_FAILURE_EXIT)
+        return code
     _emit_result_csv(env.data)
     return 0
 

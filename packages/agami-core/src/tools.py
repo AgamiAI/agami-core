@@ -3430,6 +3430,27 @@ def _stderr_refusal(returncode: int, stderr: str | None) -> dict | None:
     return None
 
 
+def _framed_authored_failure(stderr: str) -> str | None:
+    """The message of the last ``{"failure": {"message": …}}`` line a served child wrote for an
+    authored config failure (`execute_sql._write_authored_failure`), or None when it wrote none.
+
+    The last rather than the first because the child writes its frame as its final act in `main`;
+    anything after it is shutdown noise, and anything before it could only be a library's line."""
+    for line in reversed(stderr.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        failure = payload.get("failure") if isinstance(payload, dict) else None
+        message = failure.get("message") if isinstance(failure, dict) else None
+        if isinstance(message, str) and message.strip():
+            return message
+    return None
+
+
 def _child_failure_message(returncode: int, stderr: str | None) -> str:
     """The `Failure.message` for a forked executor that exited non-zero and did **not** write a
     structured refusal — either the child's own classified diagnostic, or a generic stand-in.
@@ -3441,7 +3462,9 @@ def _child_failure_message(returncode: int, stderr: str | None) -> str:
         from the code instead, below. Any other code — a Python-level crash exiting 1, a signal,
         a code we do not know — means the
         child never got that far, so its stderr is whatever happened to be on the way out.
-      * the text carries no Python traceback. Belt and braces on the rule above, and the concrete
+      * the child framed it: `main` writes the authored text as one `{"failure": {"message": …}}`
+        line, and that line's message is all that is relayed (#592). The rest of the stream —
+        a Python warning, a library's log line, a traceback — never is. A traceback is the concrete
         thing that used to land here: before `execute_guarded` was made total, a malformed
         credentials file raised `configparser.MissingSectionHeaderError` out of the child, and the
         parent put the whole traceback — absolute filesystem paths included — into `failure.message`,
@@ -3529,12 +3552,12 @@ def _child_failure_message(returncode: int, stderr: str | None) -> str:
         if text and text != UNEXPECTED_FAILURE_MESSAGE:
             _LOG.error("forked executor exited %s (other); raw stderr: %s", returncode, text)
         return UNEXPECTED_FAILURE_MESSAGE
-    classified = returncode in EXIT_TO_FAILURE_KIND
-    # `Traceback (most recent call last):` is the stable header of every Python traceback, and a
-    # `  File "…", line N` frame is the line that carries the absolute path. Either one is enough.
-    has_traceback = "Traceback (most recent call last):" in text or '\n  File "' in f"\n{text}"
-    if text and classified and not has_traceback:
-        return text
+    if returncode in _AUTHORED_EXIT_CODES:
+        # Only the framed line, never the stream around it (#592): a warning or a library line
+        # written before it, or a shutdown line after it, is not ours to relay.
+        authored = _framed_authored_failure(text)
+        if authored is not None:
+            return authored
     if text:
         # Not for the caller, but not lost either: the raw stream is exactly what an operator needs
         # to debug a child that died in a way it could not classify.
