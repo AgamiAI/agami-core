@@ -345,6 +345,13 @@ class Dialect:
             "ORDER BY tc.constraint_name, kcu.ordinal_position"
         )
 
+    def sql_create_table(self, schema: str, table: str) -> Optional[str]:
+        """The table's CREATE TABLE text as `ddl`, read for the collation each column declares. None
+        where it is not read. Those engines raise an error on `=` between two columns of different
+        collations (PostgreSQL, SQL Server, Snowflake; MySQL within one character set) instead of
+        silently picking one, so such a join fails rather than quietly matching several rows of a key."""
+        return None
+
     def sql_foreign_keys(self, schema: str) -> str:
         # The referenced column is matched by POSITION (referential_constraints names the key the
         # FK points at, position_in_unique_constraint the column in it). constraint_column_usage
@@ -955,6 +962,12 @@ class DuckDB(Dialect):
             "ORDER BY constraint_index"
         )
 
+    def sql_create_table(self, schema: str, table: str) -> Optional[str]:
+        # information_schema.columns leaves collation_name NULL even for a `COLLATE NOCASE` column;
+        # the table's own DDL is the one place DuckDB states it.
+        return ("SELECT sql AS ddl FROM duckdb_tables() "
+                f"WHERE schema_name = {self.quote_lit(schema)} AND table_name = {self.quote_lit(table)}")
+
 
 class Databricks(Dialect):
     name = "Databricks"
@@ -1334,6 +1347,10 @@ class SQLite(Dialect):
     def sql_check_constraints(self, schema: str, table: str) -> Optional[str]:
         # SQLite keeps no constraint catalog: the CHECKs are read out of the CREATE TABLE text.
         return f"SELECT sql AS check_clause FROM sqlite_master WHERE type = 'table' AND name = {self.quote_lit(table)}"
+
+    def sql_create_table(self, schema: str, table: str) -> Optional[str]:
+        # Nor a column catalog with a collation in it: `pragma_table_info` leaves it out.
+        return f"SELECT sql AS ddl FROM sqlite_master WHERE type = 'table' AND name = {self.quote_lit(table)}"
 
 
 

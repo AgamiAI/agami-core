@@ -510,6 +510,11 @@ class Column(_Base):
     # a native TIMESTAMPTZ may carry an offset; a naive TIMESTAMP is "naive" (no tz
     # stored). Surfaced so answers can state it and SQL converts correctly.
     timezone: Optional[str] = None
+    # The collation the column declares for itself, as the catalog names it (`NOCASE`), when it is
+    # not the engine's default. None is the default, or an engine this is not read on. A key is
+    # unique under the collation it was enforced with, and a join comparing it under another one can
+    # match several of its rows, so the receipt does not take such a join's key on trust (#595).
+    collation: Optional[str] = None
     denormalized_from: Optional[DenormalizedFrom] = None
     caveats: list[str] = Field(default_factory=list)
     placeholders: list[Placeholder] = Field(default_factory=list)
