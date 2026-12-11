@@ -74,6 +74,19 @@ below corresponds to one such version.
   ordering. It took an executor that outlives its own time limit to reach this: an injected executor
   with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
   can outlast the job's server-side `job_timeout_ms` when the client stalls.
+- **The receipt recognises a join declared on a date range** (#483). A relationship declared as
+  `on: orders.order_date BETWEEN periods.start_date AND periods.end_date` and marked `many_to_one`
+  could not be read, because only equalities were, so a statement writing exactly that join was
+  `undetermined` and every total behind it carried a "couldn't confirm" warning. A written range
+  that meets the declared one is now `declared`, and its totals are weighed as they are behind a
+  key join. It is the same range whether written as `BETWEEN`, as a `>=` and `<=` pair, with the
+  operands swapped, with a cast on the date being placed, beside extra conditions, or under any
+  alias. A range that excludes an end the declaration includes also counts, since it joins fewer
+  rows; one that includes an end the declaration excludes does not, since a date on a shared
+  boundary would join two periods. A range on other columns, a single comparison, or one missing a
+  declared filter such as `periods.is_adjustment = 'N'` stays `undetermined`. A range is not checked
+  against the data for overlapping periods: declaring it `many_to_one` is the model author's claim,
+  as it is for any `on:` join.
 
 ## [0.9.34] — 2026-12-05
 

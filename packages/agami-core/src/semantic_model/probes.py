@@ -174,7 +174,7 @@ def _join_status(site, rels: list) -> "tuple[str, str | None]":
     if not site.left_declarable:
         return UNDECLARABLE, ("the left side is a relation the statement computed, which no "
                              "declaration can be about")
-    if not site.pairs:
+    if not site.pairs and not any(RT._is_range(p) for p in site.fixed):
         if site.predicate is None and site.node.args.get("kind") == "CROSS":
             return UNDECLARED, None
         return UNDETERMINED, ("the join wrote no condition this layer can read as column pairs "
@@ -183,6 +183,9 @@ def _join_status(site, rels: list) -> "tuple[str, str | None]":
     written = site.pairs | site.fixed
     if any(pairs <= written for pairs in readable):
         return DECLARED, None
+    if not site.pairs:
+        return UNDETERMINED, ("the join's range condition is not one the model declares, and this "
+                             "layer reads no other condition in it as column pairs")
     if any(pairs is None for _rel, pairs in rels):
         return UNDETERMINED, ("a declared relationship between these tables could not be read, so "
                              "whether the written key is the declared one is not decided")
@@ -284,7 +287,8 @@ def _declared_cardinality(rels: list, site: "RT._JoinSite") -> list[dict[str, An
             "from": RT._tkey(RT._bare(rel.from_table)),
             "to": RT._tkey(RT._bare(rel.to_table)),
             "one_side": _one_side(rel),
-            "matched": pairs is not None and bool(site.pairs) and pairs <= site.pairs | site.fixed,
+            "matched": (pairs is not None and bool(site.pairs or site.fixed)
+                        and pairs <= site.pairs | site.fixed),
         })
     return out
 
