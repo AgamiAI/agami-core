@@ -24,8 +24,12 @@ below corresponds to one such version.
   condition is listed in the item's `restrictions` as the slice whose share it is. This holds only
   for a SUM or a plain COUNT, which add up across slices: a share of a distinct count or an average,
   a running total's share, an upside-down ratio, or a share of another aggregate is still not
-  matched. A share counted under a WHERE is `undetermined` and names the metric it is written as,
-  as a window over filtered rows already was.
+  matched. The FILTER form is matched to the window form only where the two divide alike: always
+  on DuckDB and SQLite, and elsewhere only with a decimal scale such as `100.0`, since on Postgres
+  `COUNT(*)` is bigint where `SUM(COUNT(*))` is numeric, so `100 * COUNT(*) FILTER (…) / COUNT(*)`
+  truncates to 33 where the window form gives 33.33. A share counted under a WHERE, or an actual
+  window under its SELECT's HAVING (which drops groups before the window totals them), is
+  `undetermined` and names the metric it is written as, as a window over filtered rows already was.
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
