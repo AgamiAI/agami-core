@@ -14,6 +14,18 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **The receipt credits a share written the way its metric's calculation describes** (#720). A share
+  metric bound as `100.0 * SUM(sales) / NULLIF(SUM(SUM(sales)) OVER (), 0)` is just as plainly
+  computed by one company's share of each month,
+  `100.0 * SUM(sales) FILTER (WHERE company = 'acme') / NULLIF(SUM(sales), 0)`, or by the window
+  partitioned by month. The receipt read the FILTER form `unmatched`, which says the number is not
+  the agreed definition, and every window form as a window it could not compare, including the
+  declared binding written verbatim. All three now match the metric, and the FILTER form's
+  condition is listed in the item's `restrictions` as the slice whose share it is. This holds only
+  for a SUM or a plain COUNT, which add up across slices: a share of a distinct count or an average,
+  a running total's share, an upside-down ratio, or a share of another aggregate is still not
+  matched. A share counted under a WHERE is `undetermined` and names the metric it is written as,
+  as a window over filtered rows already was.
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
