@@ -147,9 +147,14 @@ def _statement(expr: str, grouped: bool) -> str:
 # --- the receipt's view of the two spellings ----------------------------------
 
 
-def _org(tmp_path: Path, binding: str, extra: dict[str, str] | None = None):
+def _org(
+    tmp_path: Path,
+    binding: str,
+    extra: dict[str, str] | None = None,
+    storage_type: str = "PostgreSQL",
+):
     """A one-table model declaring one metric, `m`, whose binding is `binding`, plus any `extra`
-    metrics by name."""
+    metrics by name, on `storage_type`."""
     root = Path(tempfile.mkdtemp(dir=tmp_path)) / "p"  # one test may build several models
     (root / "subject_areas" / "s" / "tables").mkdir(parents=True)
     (root / "subject_areas" / "s" / "metrics").mkdir(parents=True)
@@ -158,7 +163,7 @@ def _org(tmp_path: Path, binding: str, extra: dict[str, str] | None = None):
             {
                 "datasource": "p",
                 "version": 1,
-                "storage_connections": [{"name": "c", "storage_type": "PostgreSQL"}],
+                "storage_connections": [{"name": "c", "storage_type": storage_type}],
                 "subject_areas": ["subject_areas/s"],
             }
         )
@@ -192,7 +197,7 @@ def _org(tmp_path: Path, binding: str, extra: dict[str, str] | None = None):
                     "calculation": name,
                     "description": name,
                     "source_tables": ["t"],
-                    "bindings": {"PostgreSQL": text},
+                    "bindings": {storage_type: text},
                     "confidence": "proposed",
                     "review_state": "unreviewed",
                 }
