@@ -14,6 +14,19 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **The receipt's fan-trap check follows a chain of joins, and no longer trusts a key compared
+  under another collation** (#595). `SUM(a.balance) FROM accounts a JOIN users u ... JOIN sessions s
+  ON s.user_id = u.id` counts each balance once per session, but the check only looked at
+  one-to-many joins touching `accounts` and reported it `not_multiplied`. It now follows the
+  one-to-one and many-to-one joins the statement wrote out from the measured table, any number of
+  hops, and reports a fan from any table it reaches; a chain that is to-one at every hop stays clean,
+  as does a step that aggregates first. Separately, a key is unique only under the collation it was
+  enforced with: on SQLite, a `COLLATE NOCASE` column joined to a case-sensitive key holding `'a'`
+  and `'A'` matches both, and on DuckDB, where keys are enforced bytewise, so does a join to a NOCASE
+  key. Introspection now records a column's own collation on SQLite and DuckDB (a new optional
+  `collation` field, written only when set), and such a join, declared or not, reads `undetermined`
+  instead of clean. Other engines are not read: PostgreSQL, SQL Server and Snowflake refuse to compare
+  two columns of different collations, and MySQL does when they share a character set.
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
