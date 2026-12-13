@@ -1,9 +1,10 @@
-"""Read-only tools advertise the MCP `readOnlyHint` on both transports, and only they do; every other
-tool states itself as a write, and every tool carries a title.
+"""Every tool advertises a title and all three MCP hints on both transports, and only a claim lowers
+a hint's caution.
 
-Why the hint exists, and the bar a tool must clear to carry it, is stated once at
-`tools.tool_annotations`. These tests hold the wire shape, the opt-in, and that the two MCP servers
-state the same hints. Whether a given client honours them is its policy, observed on that client
+Why the hints exist, and the bar a tool must clear to carry each, is stated once at
+`tools.tool_annotations`. These tests hold the wire shape, the opt-ins, that every listed tool
+states `readOnlyHint`, `destructiveHint` and `openWorldHint` as explicit booleans (ChatGPT's app
+directory rejects a tool that omits one), and that the two MCP servers state the same hints. Whether a given client honours them is its policy, observed on that client
 rather than asserted here.
 """
 
@@ -18,8 +19,17 @@ import sys
 import pytest
 from tools import TOOLS, register, require_thread_id, tool_annotations, tool_title
 
-READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
-WRITE = {"readOnlyHint": False, "destructiveHint": True}
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+# The spec's defaults, stated: what a tool gets for every claim it does not make.
+WRITE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True}
+HINTS = {"readOnlyHint", "destructiveHint", "openWorldHint"}
+
+
+def _assert_all_three_explicit(name: str, hints: dict | None) -> None:
+    assert hints is not None, f"{name} advertises no annotations"
+    assert set(hints) >= HINTS, f"{name} is missing {sorted(HINTS - set(hints))}"
+    for hint in HINTS:
+        assert type(hints[hint]) is bool, f"{name}.{hint} is not an explicit bool"
 
 
 def _consumer_tool() -> dict:
@@ -51,6 +61,39 @@ def test_only_the_literal_true_counts(value):
     assert tool_annotations({**_consumer_tool(), "read_only": value}) == WRITE
 
 
+@pytest.mark.parametrize("flag", ["destructive", "open_world"])
+@pytest.mark.parametrize("value", ["false", 0, 0.0, None, ""])
+def test_only_the_literal_false_lowers_a_caution(flag, value):
+    """The same bar the other way: a falsy string or number is not a claim that a tool only adds,
+    or stays inside the configured datasource."""
+    assert tool_annotations({**_consumer_tool(), flag: value}) == WRITE
+
+
+def test_a_write_can_claim_it_only_adds_and_stays_closed_world():
+    meta = {**_consumer_tool(), "destructive": False, "open_world": False}
+    assert tool_annotations(meta) == {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "openWorldHint": False,
+    }
+
+
+def test_a_read_is_never_destructive_and_still_open_world_unless_it_says_so():
+    """`destructiveHint` only means something for a write, so a read states False whatever the entry
+    says; open-world is a separate claim the read-only flag does not make."""
+    meta = {**_consumer_tool(), "read_only": True, "destructive": True}
+    assert tool_annotations(meta) == {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "openWorldHint": True,
+    }
+
+
+@pytest.mark.parametrize("name", sorted(TOOLS))
+def test_every_core_tool_states_all_three_hints(name):
+    _assert_all_three_explicit(name, tool_annotations(TOOLS[name], name))
+
+
 def test_the_flag_survives_the_thread_id_promotion():
     """`require_thread_id` rebuilds every entry it touches; the hint must not be lost on the way."""
     assert all(tool_annotations(meta) == READ_ONLY for meta in require_thread_id(TOOLS).values())
@@ -58,18 +101,23 @@ def test_the_flag_survives_the_thread_id_promotion():
 
 def test_register_can_opt_a_consumer_read_in_and_defaults_out():
     try:
-        register("t_read", lambda a: "ok", "reads", {"type": "object"}, read_only=True)
+        register(
+            "t_read", lambda a: "ok", "reads", {"type": "object"}, read_only=True, open_world=False
+        )
         register("t_write", lambda a: "ok", "writes", {"type": "object"})
+        register("t_add", lambda a: "ok", "adds", {"type": "object"}, destructive=False)
         assert tool_annotations(TOOLS["t_read"]) == READ_ONLY
         assert tool_annotations(TOOLS["t_write"]) == WRITE
+        assert tool_annotations(TOOLS["t_add"]) == {**WRITE, "destructiveHint": False}
     finally:
-        TOOLS.pop("t_read", None)
-        TOOLS.pop("t_write", None)
+        for name in ("t_read", "t_write", "t_add"):
+            TOOLS.pop(name, None)
 
 
-def test_register_refuses_a_non_bool_flag():
-    with pytest.raises(ValueError, match="read_only must be a bool"):
-        register("t_bad", lambda a: "ok", "reads", {"type": "object"}, read_only="true")
+@pytest.mark.parametrize("flag", ["read_only", "destructive", "open_world"])
+def test_register_refuses_a_non_bool_flag(flag):
+    with pytest.raises(ValueError, match=f"{flag} must be a bool"):
+        register("t_bad", lambda a: "ok", "reads", {"type": "object"}, **{flag: "false"})
     assert "t_bad" not in TOOLS
 
 
@@ -106,15 +154,18 @@ def test_http_lists_the_hint_in_the_spec_field_names():
     assert wire["annotations"] == {"title": "Run read-only SQL", **READ_ONLY}
     note = listed["log_note"].model_dump(by_alias=True, exclude_none=True)
     assert note["annotations"] == {"title": "Log note", **WRITE}
+    for name, tool in listed.items():
+        _assert_all_three_explicit(name, tool.model_dump(by_alias=True).get("annotations"))
 
 
-def test_create_app_refuses_a_non_bool_flag(monkeypatch):
+@pytest.mark.parametrize("flag", ["read_only", "destructive", "open_world"])
+def test_create_app_refuses_a_non_bool_flag(monkeypatch, flag):
     pytest.importorskip("mcp")
     import mcp_http
 
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://agami.example.com")
-    with pytest.raises(ValueError, match="read_only must be a bool"):
-        mcp_http.create_app(extra_tools={"w": {**_consumer_tool(), "read_only": "false"}})
+    with pytest.raises(ValueError, match=f"{flag} must be a bool"):
+        mcp_http.create_app(extra_tools={"w": {**_consumer_tool(), flag: "false"}})
 
 
 # --- stdio transport ---------------------------------------------------------------------------
@@ -142,6 +193,8 @@ def test_stdio_lists_the_same_hints():
     by_id = {m.get("id"): m for m in map(json.loads, filter(str.strip, proc.stdout.splitlines()))}
     tools = by_id[2]["result"]["tools"]
     assert {t["name"] for t in tools} == set(TOOLS)
+    for tool in tools:
+        _assert_all_three_explicit(tool["name"], tool.get("annotations"))
     assert all(
         t["annotations"] == {"title": tool_title(t["name"], TOOLS[t["name"]]), **READ_ONLY}
         for t in tools

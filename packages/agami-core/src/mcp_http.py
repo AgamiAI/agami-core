@@ -1125,8 +1125,9 @@ def create_app(
         # A non-bool here is a config value that leaked in as a string; `tool_annotations` would
         # already ignore it, but silently withholding the hint the consumer meant to set is a worse
         # failure than refusing at construction.
-        if "read_only" in meta and not isinstance(meta["read_only"], bool):
-            raise ValueError(f"extra tool {tool_name!r} read_only must be a bool")
+        for flag in ("read_only", "destructive", "open_world"):
+            if flag in meta and not isinstance(meta[flag], bool):
+                raise ValueError(f"extra tool {tool_name!r} {flag} must be a bool")
         # Same reason, and a worse failure if ignored: a string "true" would leave a tool the consumer
         # meant to exempt declaring `org_id` and refused for every multi-org caller who omits it.
         if "org_free" in meta and not isinstance(meta["org_free"], bool):

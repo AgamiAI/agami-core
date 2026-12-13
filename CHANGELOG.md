@@ -14,11 +14,17 @@ below corresponds to one such version.
 
 ### Changed
 
-- **Every MCP tool now lists a title and says whether it reads or writes.** The four core tools carry
-  plain titles (for example, "Run read-only SQL"), and a tool registered without one gets its name
-  as a sentence. A tool not marked read-only now states `readOnlyHint: false` and
-  `destructiveHint: true` instead of stating nothing, which is the same caution a client already
-  applied. Claude's connector directory requires both on every tool.
+- **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
+  `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
+  directory requires a title and a read or write hint on every tool; ChatGPT's app directory
+  requires all three hints as explicit booleans. The four core tools carry plain titles (for
+  example, "Run read-only SQL") and state `openWorldHint: false`, since each reads only the
+  configured datasource or its semantic model. A tool registered without a title gets its name as
+  a sentence. A tool that claims nothing now states the spec's defaults (`readOnlyHint: false`,
+  `destructiveHint: true`, `openWorldHint: true`) instead of stating nothing, which is the caution
+  a client already applied. `register()` and `create_app(extra_tools=...)` take two new opt-in
+  flags, `destructive=False` for a write that only adds and `open_world=False` for a tool confined
+  to the configured datasource. Like `read_only`, each must be a bool.
 
 ### Fixed
 

@@ -5769,23 +5769,37 @@ def tool_annotations(meta: dict[str, Any], name: str | None = None) -> dict[str,
     """The MCP tool annotations a registry entry advertises, in the spec's field names. Called by
     both MCP servers at list-tools time so the two transports state the same hints.
 
+    All three hints are always stated, because the directories that review them read an omitted
+    hint as a missing one: ChatGPT's app directory requires `readOnlyHint`, `destructiveHint` and
+    `openWorldHint` as explicit booleans on every tool, and Claude's connector directory flags a
+    tool that states neither a read nor a write hint.
+
     `read_only: True` becomes `readOnlyHint` with `destructiveHint` off — the spec defaults that one
     to ON, so leaving it implicit would contradict the read-only claim. The hints are what a client's
     confirmation policy keys off: Gemini Enterprise assumes an un-annotated tool can mutate data and
     asks the person before each call, so a reading tool without the hint costs a prompt per query,
-    per distinct argument set. Opt-in, and only by the literal `True`: an entry without the flag, or
-    with a config-sourced `"false"` string on it, is stated as a write (`readOnlyHint` off,
-    `destructiveHint` on). That is the same caution a client applies to an un-annotated tool, made
-    explicit, because Claude's connector directory requires every tool to state one hint or the
-    other and flags a tool that states neither. Every core tool carries the flag because every one
-    reads — the three model lookups by construction, `execute_sql` by the guard, which admits one
-    SELECT and nothing else.
+    per distinct argument set. `destructive: False` marks a write whose effects only add, and
+    `open_world: False` a tool confined to the configured datasource and model.
+
+    A claim the entry does not make is stated at the spec's own default, the cautious end: not
+    read-only, destructive, open-world. That is deliberate, not a guess about the tool. The server
+    cannot tell a write from a read, or an additive write from an overwrite, except by what the
+    tool's author says, and each hint lowers a client's caution only when it is false (or, for
+    `readOnlyHint`, true). So a missing claim keeps exactly the caution a client applied when
+    nothing was stated, and lowering it takes the literal bool: a config-sourced `"false"` string
+    or a falsy number is not a claim. A consumer write that only adds (feedback, say) passes
+    `destructive=False` rather than being guessed into it. Every core tool carries `read_only`
+    because every one reads — the three model lookups by construction, `execute_sql` by the guard,
+    which admits one SELECT and nothing else — and `open_world: False` for the reason on its entry.
 
     With `name`, the annotations also carry the tool's `title` (see `tool_title`)."""
-    if meta.get("read_only") is True:
-        hints: dict[str, Any] = {"readOnlyHint": True, "destructiveHint": False}
-    else:
-        hints = {"readOnlyHint": False, "destructiveHint": True}
+    read_only = meta.get("read_only") is True
+    hints: dict[str, Any] = {
+        "readOnlyHint": read_only,
+        # A read cannot destroy; for a write, only its author's literal False says it only adds.
+        "destructiveHint": not read_only and meta.get("destructive") is not False,
+        "openWorldHint": meta.get("open_world") is not False,
+    }
     if name is not None:
         hints = {"title": tool_title(name, meta), **hints}
     return hints
@@ -5795,9 +5809,11 @@ TOOLS: dict[str, dict[str, Any]] = {
     "list_datasources": {
         "title": "List datasources",
         "handler": tool_list_datasources,
-        # Advertised as the MCP `readOnlyHint`; see `tool_annotations` for why and for the bar a
-        # tool must clear to carry it.
+        # Advertised as the MCP hints; see `tool_annotations` for why and for the bar a tool must
+        # clear to carry each. Read-only: it lists the datasources the deployment's models name.
+        # Closed-world: the list is this deployment's own configuration, never anything outside it.
         "read_only": True,
+        "open_world": False,
         "description": (
             "List the datasources this deployment serves. Each entry carries `datasource`, "
             "`database_type`, `engine` and `table_count`, plus the `description` its model declares WHEN it "
@@ -5838,7 +5854,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     "get_datasource_schema": {
         "title": "Get datasource schema",
         "handler": tool_get_datasource_schema,
+        # Read-only and closed-world: it returns the configured semantic model for one datasource,
+        # and reads nothing but that model.
         "read_only": True,
+        "open_world": False,
         "description": (
             "Fetch the semantic model for a datasource, sized to fit context. Narrow it two "
             "ways: `area` to one subject area; `dataset_names=[...]` to those tables, which also "
@@ -5961,7 +5980,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     "get_prompt_examples": {
         "title": "Get example queries",
         "handler": tool_get_prompt_examples,
+        # Read-only and closed-world: it ranks the curated examples stored with the model, and
+        # reads nothing else.
         "read_only": True,
+        "open_world": False,
         "description": (
             "Fetch the curated few-shot NL→SQL examples for a datasource, ranked by the question and "
             "capped (`top_k`, default 10), each with its `area`. "
@@ -6032,7 +6054,12 @@ TOOLS: dict[str, dict[str, Any]] = {
     "execute_sql": {
         "title": "Run read-only SQL",
         "handler": tool_execute_sql,
+        # Read-only: the guard admits one SELECT and nothing else (the audit row it writes is the
+        # server's own record, not a change to the caller's data). Closed-world: it runs against
+        # the one configured datasource, and the guard refuses the SQL that reaches past it
+        # (`dblink`, `OPENROWSET`, `EXTERNAL_QUERY`, server-file reads).
         "read_only": True,
+        "open_world": False,
         "description": (
             "Execute a single read-only SELECT / WITH...SELECT against the datasource. "
             "Executed by execute_sql.py — locally on a skill install, on the server for a hosted "
@@ -6293,6 +6320,8 @@ def register(
     inputSchema: dict[str, Any],
     read_only: bool = False,
     org_free: bool = False,
+    destructive: bool = True,
+    open_world: bool = True,
 ) -> None:
     """Add a tool to the shared TOOLS registry — the supported consumer extension point.
 
@@ -6300,7 +6329,9 @@ def register(
     Note create_app merges a consumer's extra tools over a *copy* of TOOLS; register() mutates the
     module global directly (the stdio path uses it), so its dup-guard is the safety net either way.
     `read_only` is the tool's own claim that it never mutates data (see `tool_annotations`); the
-    default keeps a client's confirmation prompt for it. `org_free` marks a tool that concerns no
+    default keeps a client's confirmation prompt for it. `destructive=False` (a write that only adds)
+    and `open_world=False` (a tool confined to the configured datasource and model) are claims of
+    the same kind, and their defaults are the cautious values. `org_free` marks a tool that concerns no
     organization, so a multi-tenant server neither adds `org_id` to it nor places its calls (see
     `require_org_id`)."""
     if name in TOOLS:
@@ -6309,11 +6340,16 @@ def register(
         raise ValueError(f"tool {name!r} read_only must be a bool")
     if not isinstance(org_free, bool):
         raise ValueError(f"tool {name!r} org_free must be a bool")
+    for flag, value in (("destructive", destructive), ("open_world", open_world)):
+        if not isinstance(value, bool):
+            raise ValueError(f"tool {name!r} {flag} must be a bool")
     TOOLS[name] = {
         "handler": handler,
         "description": description,
         "inputSchema": inputSchema,
         "read_only": read_only,
+        "destructive": destructive,
+        "open_world": open_world,
     }
     if org_free:
         # Only when set, so a registered tool's entry is unchanged for every caller that never asks.
