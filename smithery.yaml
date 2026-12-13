@@ -13,7 +13,7 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: 'uvx',
-      args: ['--from', 'agami-core[model]', 'agami-core'],
+      args: ['--with', 'agami-core[model]==0.9.35', 'agami-core==0.9.35'],
       env: config.agamiProfile ? { AGAMI_PROFILE: config.agamiProfile } : {}
     })
   exampleConfig:

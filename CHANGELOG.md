@@ -12,6 +12,13 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **An `agami-core` command starts the local stdio MCP server**, so an MCP registry or client can
+  launch it from the package alone: `uvx --with "agami-core[model]" agami-core`.
+  `python -m mcp_harness` works as before. The repo also carries the listing manifests for the
+  official MCP registry (`server.json`), Smithery (`smithery.yaml`) and Glama (`glama.json`).
+
 ### Fixed
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
