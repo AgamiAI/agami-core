@@ -138,14 +138,18 @@ def test_a_finding_is_only_a_question_until_a_person_answers(shop):
     assert c.caveats == [] and c.served_placeholders() == []
     q = curate.review_queue(org)
     assert q["counts"]["placeholders"] == 5
-    assert any(it["question"].startswith("date_dim.date_key holds '-99999' on 1 row") for it in q["placeholders"])
+    # the card's question names the column in plain words; the identifier stays in name/column
+    item = next(it for it in q["placeholders"] if it["column"] == "date_key")
+    assert item["question"].startswith("The Date key column on Date dim holds '-99999' on 1 row")
+    assert "date_dim" not in item["question"] and item["label"] == "Date key on Date dim"
     served = get_table_context(org, ["date_dim"], include=["caveats"])["tables"]["date_dim"]["columns"]
     assert not any("placeholders" in col for col in served)
 
 
 def test_the_scan_is_bounded_and_skips_the_big_fact_table(shop):
     scans = _scans(shop["seen"])
-    assert scans and all(q.rstrip().endswith("LIMIT 10") for q in scans)
+    # a table's columns share a statement (`placeholder_scan_many_sql`), each its own bounded read
+    assert scans and all(q.count("LIMIT 10") == q.count("CROSS JOIN") for q in scans)
     assert not any('"sales"' in q for q in scans)
     assert not any(line.startswith("sales.") for line in shop["report"].placeholders)
     # one read per checked column, never a second sample of a table
@@ -516,7 +520,10 @@ def test_columns_whose_names_differ_only_by_case_keep_their_own_findings():
     rep = I.IntrospectReport(profile="shop", db_type="postgres", out_dir="", dry_run=True)
     I._scan_placeholders(D.get_dialect("postgres"), run, [t], [], {("public", "orders"): (sample, 60)},
                          I._ReadBudget(10), rep, None)
-    assert sum("STATUS" in q.upper() for q in seen) == 2
+    # this runner answers only one column at a time, so the combined read falls back to two
+    assert sum("UNION ALL" in q for q in seen) == 1
+    assert sum("STATUS" in q.upper() and "UNION ALL" not in q for q in seen) == 2
+    assert rep.read_column_by_column == ["orders"]
     assert [p.value for p in t.get_column("status").placeholders] == ["-"]
     assert [p.value for p in t.get_column("STATUS").placeholders] == ["N/A"]
 
@@ -557,11 +564,11 @@ def test_a_dropped_column_or_table_leaves_the_review_pile(shop, tmp_path, monkey
         assert sorted(json.loads(proc.stdout.strip().splitlines()[-1])) == [
             "date_dim.calendar_date", "date_dim.date_key", "date_dim.fiscal_year"]
 
-    # with those answered, nothing is left to review: the page opens on Tables, not Review
+    # with those answered, nothing is left to review: the page opens on Datasource, not Review
     _answer(shop["root"], [("reject", "date_dim", c, v, None) for c, v in
                            (("date_key", "-99999"), ("calendar_date", "2099-12-31"), ("fiscal_year", "2099"))])
     out = tmp_path / "page"
     monkeypatch.setattr(sys, "argv", ["r", "--profile", "shop", "--artifacts-dir", str(shop["art"]),
                                       "--out", str(out / "x.html"), "--manifest-out", str(out / "m.json")])
     assert R.main() == 0
-    assert json.loads((out / "m.json").read_text())["initial_tab"] == "tables"
+    assert json.loads((out / "m.json").read_text())["initial_tab"] == "datasource"

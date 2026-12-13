@@ -6,8 +6,8 @@ The transport's discovery metadata points here; this module is the actual provid
 the issued JWT is what the transport will trust once a follow-up change wires the token validator in.
 
 Security invariants enforced here: authorization codes are single-use + short-lived; PKCE (S256) is
-required; redirect URIs are allow-listed (the claude.ai callback, the public base URL, or a URI the
-client registered) so a code can't be sent to an attacker; the signing secret and tokens are never
+required; redirect URIs are allow-listed (see `_redirect_uri_acceptable`) at registration AND at every
+use, so a code can't be sent to an attacker; the signing secret and tokens are never
 logged or echoed in an error body. This module makes NO network call — it only mints/validates
 locally and tells the browser where to redirect.
 """
@@ -15,19 +15,23 @@ locally and tells the browser where to redirect.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
+import inspect
+import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, urlencode, urlsplit
+from typing import TYPE_CHECKING, Callable
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 import jwt
 import ui
-from async_offload import run_blocking
-from ports import Principal
+from async_offload import run_blocking, run_refresh_check
+from ports import Principal, RefreshRefused, clean_client_name
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from store import Store
@@ -44,6 +48,7 @@ if TYPE_CHECKING:
     from oidc import Identity  # for type hints only — runtime imports oidc lazily (egress module)
 
 _CODE_TTL = timedelta(minutes=10)  # authorization codes are short-lived
+_log = logging.getLogger(__name__)
 
 
 def _ttl_from_env(var: str, default: timedelta) -> timedelta:
@@ -91,6 +96,23 @@ _CLAUDE_CALLBACKS = (
     "https://claude.com/api/mcp/auth_callback",
 )
 
+# ChatGPT's connector callbacks (OpenAI Apps SDK, "Authentication"). It uses the stable URI only for an
+# authorization server that returns RFC 9207's `iss` in every authorization response; this one does
+# not, so today ChatGPT sends the per-connection form `/connector/oauth/{callback_id}`. The id is one
+# opaque path segment, held to URL-safe characters so nothing can ride along after it.
+_CHATGPT_CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
+_CHATGPT_CALLBACK_ID = re.compile(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]+")
+
+# RFC 8252 §7.3: a native app (Cursor, VS Code, a desktop MCP client) listens on a loopback port it
+# picks at run time, so any port is allowed. Only plain http: loopback traffic never leaves the
+# machine, and there is no certificate for these names. Any other http host is refused.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+# An operator's extra redirects: exact URIs, or https origins (`https://host[:port]`, which admit any
+# path on that origin). Separated by commas and/or whitespace. No wildcards — an entry containing `*`
+# is ignored rather than guessed at.
+_EXTRA_REDIRECTS_ENV = "AGAMI_OAUTH_REDIRECT_URIS"
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -115,13 +137,18 @@ def _signing_secret() -> str:
     return secret
 
 
-def issue_jwt(subject: str, *, sid: str | None = None) -> str:
+def issue_jwt(subject: str, *, sid: str | None = None, client: dict[str, str] | None = None) -> str:
     """A self-signed HS256 JWT for `subject` — the Bearer token the transport will accept.
 
     `sid` identifies the CLIENT AUTHORIZATION this token belongs to, so one login driving two clients is
     distinguishable per request (see `_session_id`). Omitted when there is none — a token minted outside
     the OAuth flow (a script, a test, an operator's hand-rolled bearer) carries exactly the claims it
     always did, and consumers must treat its absence as "no session", never as an error.
+
+    `client` is the registered app this token was issued to (#737), as `_client_claim` builds it:
+    `{"id": <client_id>, "name": <display name>}`, with `name` absent when the app registered none.
+    Signed with everything else, so it cannot be altered without failing validation, and read back
+    without a database lookup. Omitted outside the OAuth flow, exactly like `sid`.
     """
     from mcp_http import public_base_url  # lazy: mcp_http imports these handlers at module load
 
@@ -137,6 +164,8 @@ def issue_jwt(subject: str, *, sid: str | None = None) -> str:
     # on the way back in — a claim that exists on the wire but never reaches a consumer.
     if isinstance(sid, str) and sid.strip():
         payload["sid"] = sid
+    if client:
+        payload["client"] = client
     return jwt.encode(payload, _signing_secret(), algorithm="HS256")
 
 
@@ -171,8 +200,21 @@ class JwtAuthProvider:
         # one degrades to None (no session) rather than rejecting an otherwise-valid token.
         sid = claims.get("sid")
         return Principal(
-            subject=sub, session_id=sid if isinstance(sid, str) and sid.strip() else None
+            subject=sub,
+            session_id=sid if isinstance(sid, str) and sid.strip() else None,
+            client=_client_from_claims(claims),
         )
+
+
+def _client_from_claims(claims: dict) -> str | None:
+    """The calling app's display name off a validated token's `client` claim, or None.
+
+    Optional for the reason `sid` is: a token minted before the claim existed, or outside the OAuth
+    flow, has none and must keep validating. Cleaned again on the way out even though this server
+    cleaned it on the way in, so a malformed claim degrades to "not recorded" and never to a raw
+    value or a rejected token."""
+    client = claims.get("client")
+    return clean_client_name(client.get("name")) if isinstance(client, dict) else None
 
 
 def _b64url_nopad(raw: bytes) -> str:
@@ -194,18 +236,113 @@ def _same_origin(a: str, b: str) -> bool:
     return bool(pa.scheme) and pa.scheme == pb.scheme and pa.netloc == pb.netloc
 
 
-def _redirect_allowed(redirect_uri: str, registered: str | None) -> bool:
-    """Allow only the claude.ai callback, a same-origin URI under PUBLIC_BASE_URL, or one the client
-    registered (exact match) — so an authorization code can never be redirected to an attacker host."""
+def _parses(uri: str) -> bool:
+    try:
+        urlsplit(uri).port  # noqa: B018 — raises on a malformed host or port
+    except ValueError:
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=8)
+def _parse_extra_redirects(raw: str) -> tuple[str, ...]:
+    """The usable entries of one value of the setting. Cached per value: the setting is read on every
+    request, and an unparseable entry is warned about once rather than on each of them."""
+    entries = [e for e in re.split(r"[\s,]+", raw) if e and "*" not in e]
+    usable = tuple(e for e in entries if _parses(e))
+    if len(usable) < len(entries):
+        # A typo in one entry must not turn every registration and sign-in into a 500, so it is
+        # dropped and the rest still apply. The entry itself is not logged: an operator may have
+        # pasted a URI with credentials in it.
+        _log.warning(
+            "%s: ignoring %d entry(ies) that do not parse as a URI",
+            _EXTRA_REDIRECTS_ENV,
+            len(entries) - len(usable),
+        )
+    return usable
+
+
+def _extra_redirect_entries() -> tuple[str, ...]:
+    return _parse_extra_redirects(os.environ.get(_EXTRA_REDIRECTS_ENV, ""))
+
+
+def _is_https_origin(entry: str) -> bool:
+    parts = urlsplit(entry)
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and "@" not in parts.netloc
+        and parts.path in ("", "/")
+        and not parts.query
+        and not parts.fragment
+        and "?" not in entry
+        and "#" not in entry
+    )
+
+
+def _operator_allows(redirect_uri: str) -> bool:
+    for entry in _extra_redirect_entries():
+        if redirect_uri == entry:
+            return True
+        if _is_https_origin(entry) and _same_origin(redirect_uri, entry):
+            return True
+    return False
+
+
+def _is_loopback(parts: SplitResult) -> bool:
+    return parts.scheme == "http" and parts.hostname in _LOOPBACK_HOSTS
+
+
+def _redirect_uri_acceptable(redirect_uri: str) -> bool:
+    """The one allow-list for where an authorization code may be sent. `/oauth/register` is
+    unauthenticated, so the fact that a client registered a URI says nothing about who owns it: both
+    registration and every use of a registered URI must pass this.
+
+    Accepted: Claude's callbacks; ChatGPT's connector callbacks; a URI on PUBLIC_BASE_URL's origin; an
+    http loopback URI on any port (RFC 8252 §7.3); and the operator's `AGAMI_OAUTH_REDIRECT_URIS`.
+    Always refused: a fragment (RFC 6749 §3.1.2), userinfo (`https://trusted@evil/` reads as trusted),
+    whitespace (the stored list is space-separated), and anything that does not parse."""
     from mcp_http import public_base_url
 
-    if not redirect_uri:
+    if not redirect_uri or "#" in redirect_uri or any(c.isspace() for c in redirect_uri):
+        return False
+    if not _parses(redirect_uri):  # a malformed host or port must refuse, not 500
+        return False
+    parts = urlsplit(redirect_uri)
+    if "@" in parts.netloc:
+        return False
+    if redirect_uri in _CLAUDE_CALLBACKS or redirect_uri == _CHATGPT_CALLBACK:
+        return True
+    if _CHATGPT_CALLBACK_ID.fullmatch(redirect_uri):
+        return True
+    if _is_loopback(parts):
+        return True
+    if _same_origin(redirect_uri, public_base_url()):
+        return True
+    return _operator_allows(redirect_uri)
+
+
+def _redirect_allowed(redirect_uri: str, registered: str | None) -> bool:
+    """May an authorization code for this client go to `redirect_uri`? Claude's callback and a
+    same-origin URI under PUBLIC_BASE_URL need no registration; anything else must be one the client
+    registered (exact match). Either way it must pass `_redirect_uri_acceptable` — a registered URI is
+    never trusted on its own, so a client registered with an attacker's URI before the allow-list
+    existed stops working here instead of receiving codes."""
+    from mcp_http import public_base_url
+
+    if not _redirect_uri_acceptable(redirect_uri):
         return False
     if redirect_uri in _CLAUDE_CALLBACKS:
         return True
     if registered and redirect_uri in registered.split():
         return True
     return _same_origin(redirect_uri, public_base_url())
+
+
+def _client_redirect_allowed(store: Store, client_id: str, redirect_uri: str) -> bool:
+    """`_redirect_allowed` against the redirect URIs `client_id` registered (none if it is unknown)."""
+    rows = store.query("SELECT redirect_uris FROM oauth_client WHERE client_id = ?", (client_id,))
+    return _redirect_allowed(redirect_uri, rows[0]["redirect_uris"] if rows else None)
 
 
 async def _form(request: Request) -> dict[str, str]:
@@ -234,15 +371,32 @@ async def register(request: Request) -> Response:
             body = await request.json()
         except Exception:
             body = {}
+        # Valid JSON need not be an object; an array, string, number or null would otherwise raise on
+        # `.get` and answer 500. Treated as no fields, so it is refused below for naming no redirect_uri.
+        if not isinstance(body, dict):
+            body = {}
         redirect_uris = body.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not all(
             isinstance(u, str) for u in redirect_uris
         ):
             return _oauth_error("invalid_request", "redirect_uris must be a list of strings")
+        # RFC 7591 §2: the authorization code is the only flow served here, so a client must name
+        # where its codes go — one with none could never be sent a code.
+        if not redirect_uris:
+            return _oauth_error("invalid_redirect_uri", "at least one redirect_uri is required")
+        if not all(_redirect_uri_acceptable(u) for u in redirect_uris):
+            # Refuse the whole registration (RFC 7591 §3.2.2) rather than silently drop a URI the
+            # client will later try to use. The description never echoes the submitted value.
+            return _oauth_error("invalid_redirect_uri", "a redirect_uri is not on the allow-list")
         client_id = uuid4().hex
+        # The app's own name for itself (#737), kept so each call can say which app made it. Cleaned
+        # rather than validated: a missing, malformed or over-long name is no reason to refuse a
+        # connector, and nothing about it is echoed back — the response below never carries it.
+        client_name = clean_client_name(body.get("client_name"))
         store.execute(
-            "INSERT INTO oauth_client (client_id, redirect_uris, created) VALUES (?, ?, ?)",
-            (client_id, " ".join(redirect_uris), _now().isoformat()),
+            "INSERT INTO oauth_client (client_id, redirect_uris, created, client_name) "
+            "VALUES (?, ?, ?, ?)",
+            (client_id, " ".join(redirect_uris), _now().isoformat(), client_name),
         )
         store.commit()
         return JSONResponse(
@@ -339,12 +493,8 @@ async def authorize(request: Request) -> Response:
     try:
         redirect_uri = form.get("redirect_uri", "")
         client_id = form.get("client_id", "")
-        client = store.query(
-            "SELECT redirect_uris FROM oauth_client WHERE client_id = ?", (client_id,)
-        )
-        registered = client[0]["redirect_uris"] if client else None
         # Validate the redirect target BEFORE authenticating — never send a code to an unvetted URL.
-        if not _redirect_allowed(redirect_uri, registered):
+        if not _client_redirect_allowed(store, client_id, redirect_uri):
             return _oauth_error("invalid_request", "redirect_uri not allowed")
         # PKCE is mandatory: reject a missing challenge now rather than persist a code that could
         # never be redeemed (the token step requires a verifier that matches it).
@@ -390,6 +540,13 @@ def _cleanup_spent_codes(store: Store) -> None:
     )
 
 
+def _with_query(redirect_uri: str, query: str) -> str:
+    """Append our parameters to a client redirect. The allow-list admits a redirect that already has a
+    query string, and a second `?` would fold our parameters into its last value, so the client would
+    see no `code` or `error` at all (RFC 6749 §3.1.2 keeps the registered query and adds to it)."""
+    return f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{query}"
+
+
 def _issue_authorization_code(
     store: Store,
     *,
@@ -398,9 +555,16 @@ def _issue_authorization_code(
     code_challenge: str,
     username: str,
     client_state: str,
-) -> RedirectResponse:
+) -> Response:
     """Mint a fresh authorization code for an authenticated user and 302 back to the client. Shared
-    by the password path and the OIDC callback so both resume the same OAuth token exchange."""
+    by the password path and the OIDC callback so both resume the same OAuth token exchange.
+
+    The redirect is checked again here, at the one place a code is minted, so no caller can deliver a
+    code without the allow-list: the OIDC callback's redirect comes from a state signed up to ten
+    minutes earlier, under whatever allow-list was in force then. A refusal is a plain error body,
+    never a redirect to the URI that was refused."""
+    if not _client_redirect_allowed(store, client_id, redirect_uri):
+        return _oauth_error("invalid_request", "redirect_uri not allowed")
     code = secrets.token_urlsafe(32)
     _cleanup_spent_codes(store)  # clear spent/expired tickets while we're here (ACE-050)
     store.execute(
@@ -418,7 +582,7 @@ def _issue_authorization_code(
     )
     store.commit()
     query = urlencode({"code": code, "state": client_state})
-    return RedirectResponse(f"{redirect_uri}?{query}", status_code=302)
+    return RedirectResponse(_with_query(redirect_uri, query), status_code=302)
 
 
 def _hash_token(token: str) -> str:
@@ -482,14 +646,37 @@ def _cleanup_expired_revoked(store: Store) -> None:
     )
 
 
-def _token_body(username: str, refresh_token: str, family: str) -> JSONResponse:
+def _client_claim(store: Store, client_id: str) -> dict[str, str] | None:
+    """The `client` claim for a token issued to `client_id`: its id and registered name (#737).
+
+    Read from `oauth_client` at every issue — the first one and every refresh — because the refresh
+    row keeps the `client_id` and registration never changes the name, so a renewed token names the
+    same app its predecessor did without the claim having to be copied anywhere. None when there is no
+    client id or it was never registered: an authorize can name an id nobody registered, and that
+    caller-chosen text has no business riding a signed token as though the server vouched for it."""
+    if not client_id:
+        return None
+    rows = store.query("SELECT client_name FROM oauth_client WHERE client_id = ?", (client_id,))
+    if not rows:
+        return None
+    claim = {"id": client_id}
+    name = clean_client_name(rows[0]["client_name"])
+    if name:
+        claim["name"] = name
+    return claim
+
+
+def _token_body(
+    username: str, refresh_token: str, family: str, client: dict[str, str] | None = None
+) -> JSONResponse:
     """The OAuth token response body: a fresh access JWT + the given refresh token.
 
     `family` is the refresh lineage this token belongs to; it rides the JWT as a hashed `sid` so the
-    server can tell one client authorization from another on a later request."""
+    server can tell one client authorization from another on a later request. `client` is the app it
+    was issued to (`_client_claim`)."""
     return JSONResponse(
         {
-            "access_token": issue_jwt(username, sid=_session_id(family)),
+            "access_token": issue_jwt(username, sid=_session_id(family), client=client),
             "token_type": "Bearer",
             "expires_in": int(_access_ttl().total_seconds()),
             "refresh_token": refresh_token,
@@ -498,18 +685,28 @@ def _token_body(username: str, refresh_token: str, family: str) -> JSONResponse:
 
 
 def _token_response(
-    store: Store, *, username: str, client_id: str, family: str | None
+    store: Store,
+    *,
+    username: str,
+    client_id: str,
+    family: str | None,
+    client: dict[str, str] | None,
 ) -> JSONResponse:
     """The shared token body for the INSERT path (initial issue + 'rotate' refresh): mint a NEW
     refresh row, then commit it together with whatever the caller already staged (code burn /
-    rotate / expired-revoked cleanup)."""
+    rotate / expired-revoked cleanup).
+
+    `client` is the claim the caller resolved with `_client_claim` BEFORE staging anything: a lookup
+    that fails after the commit would answer 500 with the code already burned or the old refresh token
+    already revoked, so the retry is refused — and in 'rotate' mode trips reuse detection and burns the
+    family. Resolved first, a failed lookup changes nothing."""
     refresh_token, resolved_family = _issue_refresh_token(
         store, client_id=client_id, username=username, family=family
     )
     store.commit()
     # `resolved_family`, not `family`: on the authorization_code path the caller passes None and the
     # lineage is minted inside — so this is the only frame that knows it.
-    return _token_body(username, refresh_token, resolved_family)
+    return _token_body(username, refresh_token, resolved_family, client=client)
 
 
 async def token(request: Request) -> Response:
@@ -524,7 +721,7 @@ async def token(request: Request) -> Response:
         if grant == "authorization_code":
             return _grant_authorization_code(store, form)
         if grant == "refresh_token":
-            return _grant_refresh_token(store, form)
+            return await _grant_refresh_token(store, form)
         return _oauth_error(
             "unsupported_grant_type", "only authorization_code and refresh_token are supported"
         )
@@ -552,6 +749,8 @@ def _grant_authorization_code(store: Store, form: dict[str, str]) -> Response:
     except RuntimeError:
         return _oauth_error("server_error", "token signing is not configured", status=500)
 
+    # Read before the code is burned, so a failed lookup leaves the code usable (see _token_response).
+    client = _client_claim(store, row["client_id"] or "")
     # Single-use, atomically: only the request that flips used 0→1 may issue a token. The
     # conditional UPDATE + rowcount check closes the read-then-write race two concurrent exchanges
     # would otherwise win together (double-issued tokens for one code). Committed with the refresh
@@ -563,16 +762,33 @@ def _grant_authorization_code(store: Store, form: dict[str, str]) -> Response:
         store.commit()
         return _oauth_error("invalid_grant", "code is invalid or already used")
     return _token_response(
-        store, username=row["username"], client_id=row["client_id"] or "", family=None
+        store,
+        username=row["username"],
+        client_id=row["client_id"] or "",
+        family=None,
+        client=client,
     )
 
 
-def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
+async def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
     """Renew an access token from a refresh token (RFC 6749 §6), replacing the presented token with a
     successor. How that successor is persisted is set by `AGAMI_REFRESH_TOKEN_MODE` (ACE-050):
     'overwrite' (default) updates the row in place (one row per session); 'rotate' revokes-old +
     issues-new and keeps OAuth 2.1 reuse detection (a replay of a revoked token burns the family).
-    Validation (lookup, revoked/expiry/client checks) is identical for both."""
+    Validation (lookup, revoked/expiry/client checks) is identical for both, and so is the consumer's
+    refresh check, asked between validation and renewal (`set_refresh_check`)."""
+    checked = _check_refresh_token(store, form)
+    if isinstance(checked, Response):
+        return checked
+    refused = await _ask_refresh_check(store, checked)
+    if refused is not None:
+        return refused
+    return _renew_refresh_token(store, checked)
+
+
+def _check_refresh_token(store: Store, form: dict[str, str]) -> Response | dict:
+    """The presented token's row once it is known, live, unexpired and the caller's, or the error to
+    answer. Changes nothing, except burning the family when a revoked token is replayed."""
     presented = form.get("refresh_token", "")
     if not presented:
         return _oauth_error("invalid_request", "refresh_token is required")
@@ -593,7 +809,7 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         # stolen) and is being replayed *after* that rotation committed. Burn the whole family so a
         # thief and the victim both lose it. NOTE this is a different case from a truly-concurrent
         # double-use (two requests that both read revoked=0): that loser never reaches here — it's
-        # caught by the atomic rowcount guard below and gets a plain invalid_grant, no family kill. A
+        # caught by the atomic rowcount guard in `_renew_refresh_token` and gets a plain invalid_grant, no family kill. A
         # client that loses a rotation response and retries the old token DOES land here — one re-login
         # is the accepted cost of theft detection (see ACE-033 Decisions; OAuth 2.1 reuse detection).
         store.execute(
@@ -613,6 +829,15 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
     stored_client = row["client_id"] or ""
     if client_id and stored_client and client_id != stored_client:
         return _oauth_error("invalid_grant", "client mismatch")
+    return row
+
+
+def _renew_refresh_token(store: Store, row: dict) -> Response:
+    """Replace the validated `row` with a successor and answer the new token pair."""
+    stored_client = row["client_id"] or ""
+    # Read before either mode rewrites or revokes the presented token, so a failed lookup leaves it
+    # usable (see _token_response).
+    client = _client_claim(store, stored_client)
 
     if _refresh_token_mode() == "overwrite":
         # Overwrite in place: the presented row BECOMES the successor (new hash + expiry), so a
@@ -631,7 +856,7 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         store.commit()
         # The UPDATE above rewrites only token_hash + expires_at, so the lineage is unchanged — the
         # renewed access token keeps the same `sid` its predecessor carried.
-        return _token_body(row["username"], new_token, row["family"])
+        return _token_body(row["username"], new_token, row["family"], client=client)
 
     # 'rotate' mode: revoke the presented token and issue a successor in the same family, keeping the
     # revoked row for stolen-token reuse detection. Atomic: only the request that flips revoked 0→1
@@ -647,8 +872,104 @@ def _grant_refresh_token(store: Store, form: dict[str, str]) -> Response:
         return _oauth_error("invalid_grant", "refresh token is invalid")
     _cleanup_expired_revoked(store)
     return _token_response(
-        store, username=row["username"], client_id=row["client_id"] or "", family=row["family"]
+        store,
+        username=row["username"],
+        client_id=row["client_id"] or "",
+        family=row["family"],
+        client=client,
     )
+
+
+# The composition-root refresh check. None (the default) means a valid refresh token renews with no
+# further question, exactly as before the seam existed. Process-global like `tools._INJECTED_EXECUTOR`:
+# the check is a composition-root singleton, while the answer it gives is per grant.
+_REFRESH_CHECK: Callable[[str], None] | None = None
+
+
+def set_refresh_check(check: Callable[[str], None] | None) -> None:
+    """Register (or clear) the check every refresh-token grant asks before it renews.
+
+    `check(username)` runs after core has validated the presented refresh token (known, unrevoked,
+    unexpired, the caller's) and before it rotates or issues anything. Returning None means allow;
+    returning anything else is a fault (below), so a check that answers `False` cannot be read as a
+    yes. Raising
+    `ports.RefreshRefused` means refuse: the grant answers `invalid_grant`, which sends the client
+    back through sign-in, and the presented token's family is revoked. Any other exception is a fault,
+    not a decision: the grant answers 500 `server_error`, issues nothing and revokes nothing, so the
+    client can retry with the same token.
+
+    It must be a plain synchronous function: it runs on a worker thread from a small pool of its own
+    (`async_offload.run_refresh_check`), so it may make a blocking network call without holding the
+    threads token validation runs on, and an `async def` or async generator is refused here because
+    nothing on that thread would iterate or await it. Core reads no database row while it runs, so a
+    slow check holds no transaction open, and the renewal re-checks the token after it returns: a
+    token revoked meanwhile is still refused. **It must fail open:** a provider that times out, errors or cannot be
+    reached says nothing about the person, and treating that as a refusal would sign everyone out
+    whenever the provider has a bad minute. Raise `RefreshRefused` only on a definite answer that the
+    person no longer qualifies, and let a transient failure return (allow). Called by
+    `mcp_http.create_app` from `adapters.refresh_check`; an embedder with no HTTP app may call it
+    directly."""
+    global _REFRESH_CHECK
+    if check is not None and not callable(check):
+        # Fail at registration, like `tools.set_statement_limits_provider`: a malformed adapter should
+        # stop the app being built, not surface as a 500 on every renewal.
+        raise TypeError("refresh check must be callable: (username) -> None")
+    if check is not None and _is_async_callable(check):
+        # Called on a worker thread, an async check returns a coroutine nobody awaits: its body never
+        # runs and the renewal is allowed. Refuse it now rather than fail open on every grant.
+        raise TypeError(
+            "refresh check must be a plain synchronous function: (username) -> None, not async"
+        )
+    _REFRESH_CHECK = check
+
+
+def _is_async_callable(fn: object) -> bool:
+    """Whether calling `fn` yields a coroutine or an async generator: an `async def`, an object with
+    such a `__call__`, or a `functools.partial` around either."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    call = getattr(fn, "__call__", None)
+    return any(inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f) for f in (fn, call))
+
+
+async def _ask_refresh_check(store: Store, row: dict) -> Response | None:
+    """None to proceed with the renewal, or the error to answer because the registered check refused
+    the grant or failed. With no check registered this returns at once, without awaiting anything."""
+    check = _REFRESH_CHECK
+    if check is None:
+        return None
+    # Postgres opened a transaction for the validating SELECT, and it would sit idle-in-transaction
+    # for as long as the provider takes. Nothing was written, so ending it loses nothing; the renewal
+    # starts a fresh one and its `revoked = 0` guard re-checks the token after the gap.
+    store.commit()
+    try:
+        result = await run_refresh_check(check, row["username"])
+        if result is not None:
+            # Only None is an allow. A sync wrapper can still hand back a coroutine whose body never
+            # ran, and a `return False` meant no: either way this is no answer, so a fault.
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError(
+                f"refresh check returned {type(result).__name__}; it must return None or raise"
+            )
+    except RefreshRefused as exc:
+        # The whole family, not just this row: the refusal is about the person, so no token in this
+        # lineage should renew again. Other lineages (other apps) are asked on their own renewal.
+        store.execute(
+            "UPDATE oauth_refresh_token SET revoked = 1 WHERE family = ?", (row["family"],)
+        )
+        store.commit()
+        # The reason is the consumer's and may name a group or a provider; it stays in the log.
+        # The family is the session's lineage id, which correlates this line with the grant's other
+        # log lines without naming the person.
+        _log.info("refresh refused by the refresh check (family %s): %s", row["family"], exc)
+        return _oauth_error("invalid_grant", "sign in again to continue")
+    except Exception:
+        # Not a refusal, so not a reason to revoke anything; and not an allow, so a broken check
+        # cannot quietly renew everyone. The client keeps its token and may retry.
+        _log.exception("refresh check failed")
+        return _oauth_error("server_error", "could not renew the session", status=500)
+    return None
 
 
 def revoke_refresh_tokens_for(store: Store, username: str, *, commit: bool = True) -> int:
@@ -698,7 +1019,7 @@ def _oidc_callback_uri() -> str:
 
 
 def _safe_provider(key: str):
-    """`oidc.provider`, but a misconfigured provider (e.g. an unpinned Microsoft tenant, which raises)
+    """`oidc.provider`, but a misconfigured provider (e.g. a Microsoft `organizations` tenant, which raises)
     resolves to None so the handler answers a clean 400 instead of an unhandled 500."""
     import oidc
 
@@ -751,13 +1072,10 @@ async def oidc_start(request: Request) -> Response:
     if store is None:
         return _oauth_error("server_error", "no datastore configured", status=500)
     try:
-        client = store.query(
-            "SELECT redirect_uris FROM oauth_client WHERE client_id = ?", (q.get("client_id", ""),)
-        )
-        registered = client[0]["redirect_uris"] if client else None
+        allowed = _client_redirect_allowed(store, q.get("client_id", ""), redirect_uri)
     finally:
         store.close()
-    if not _redirect_allowed(redirect_uri, registered):
+    if not allowed:
         return _oauth_error("invalid_request", "redirect_uri not allowed")
     if not code_challenge:
         return _oauth_error("invalid_request", "code_challenge is required (PKCE)")
@@ -802,6 +1120,10 @@ async def admin_oidc_start(request: Request) -> Response:
     p = _safe_provider(request.query_params.get("provider", ""))
     if p is None:
         return _oauth_error("invalid_request", "unknown or unconfigured provider")
+    # The admin login is the most powerful one, so it needs a provider pinned to one organization;
+    # Microsoft on `consumers` admits any personal account.
+    if not p.pinned:
+        return _oauth_error("invalid_request", "admin sign-in needs a tenant-pinned provider")
     nonce = secrets.token_urlsafe(16)
     csrf = secrets.token_urlsafe(16)
     state = _mint_oidc_state({"purpose": "admin_login", "provider": p.key, "nonce": nonce}, csrf)
@@ -822,10 +1144,34 @@ async def admin_oidc_start(request: Request) -> Response:
     return resp
 
 
+# The errors a provider returns on the callback when it, not the person, failed (RFC 6749 §4.1.2.1).
+_PROVIDER_OUTAGE_ERRORS = {"temporarily_unavailable", "server_error"}
+
+
+def _refuse_to_client(claims: dict, description: str, error: str = "access_denied") -> Response:
+    """Send a refused connector sign-in back to the client that started it, the way RFC 6749 §4.1.2.1
+    returns an authorization error: `error=access_denied` (or `temporarily_unavailable` when the
+    provider could not be reached) and the client's own `state`. A bare JSON
+    body here is a dead end in a browser. The client turns this into its own page (Claude its error,
+    the web app its "not authorized" screen), and it matches the refusal to a flow it started by the
+    state. Only called once the redirect has passed the allow-list in this same request."""
+    query = urlencode(
+        {
+            "error": error,
+            "error_description": description,
+            "state": claims.get("client_state", ""),
+        }
+    )
+    resp = RedirectResponse(_with_query(claims.get("redirect_uri", ""), query), status_code=302)
+    resp.delete_cookie(_CSRF_COOKIE)
+    return resp
+
+
 async def oidc_callback(request: Request) -> Response:
     """Complete OIDC: verify state + CSRF, exchange the code, verify the ID token, resolve the user
     **onboarded-only**, then either mint an **admin session** (when the state's `purpose=admin_login`)
-    or resume the OAuth code mint. Any verification failure is a generic 403 — never an auto-created
+    or resume the OAuth code mint. A connector refusal goes back to the client as `access_denied` (an
+    admin one stays a 403) — never an auto-created
     account. The `purpose` marker keeps the two flows from crossing: an admin-login state can only mint
     a session, a connector state can only mint a bearer code."""
     import oidc
@@ -837,8 +1183,40 @@ async def oidc_callback(request: Request) -> Response:
     p = _safe_provider(claims.get("provider", ""))
     if p is None:
         return _oauth_error("invalid_request", "unknown or unconfigured provider")
+    # `admin_oidc_start` already refuses an unpinned provider; checked again here so a state minted
+    # before the tenant setting changed cannot finish an admin sign-in.
+    if claims.get("purpose") == "admin_login" and not p.pinned:
+        return _oauth_error(
+            "access_denied", "admin sign-in needs a tenant-pinned provider", status=403
+        )
+    is_admin_login = claims.get("purpose") == "admin_login"
+    if not is_admin_login:
+        # `_issue_authorization_code` refuses this too; checking before the IdP exchange as well means a
+        # stale state costs no IdP round trip and can't self-provision a user on its way to a refusal.
+        # It also comes first because every refusal below is sent back to this redirect, and only a
+        # redirect the allow-list still holds may receive one.
+        store = _open_store()
+        if store is None:
+            return _oauth_error("server_error", "no datastore configured", status=500)
+        try:
+            allowed = _client_redirect_allowed(
+                store, claims.get("client_id", ""), claims.get("redirect_uri", "")
+            )
+        finally:
+            store.close()
+        if not allowed:
+            return _oauth_error("invalid_request", "redirect_uri not allowed")
     if not q.get("code"):
-        return _oauth_error("invalid_request", "missing code")
+        # The provider sent the person back without a code: they declined, it turned them away, or it
+        # was down. An outage is not a refusal of the person, so it is reported as one the client can
+        # retry; the provider's own description is never passed on.
+        if is_admin_login:
+            return _oauth_error("invalid_request", "missing code")
+        if q.get("error") in _PROVIDER_OUTAGE_ERRORS:
+            return _refuse_to_client(
+                claims, "the sign-in provider could not be reached", "temporarily_unavailable"
+            )
+        return _refuse_to_client(claims, "sign-in was not completed at the provider")
     try:
         # The IdP token exchange (a network round-trip, up to a 10 s timeout) + the JWKS-backed ID-token
         # verification run off the event loop so a slow/unreachable IdP never freezes other requests (ACE-048).
@@ -848,14 +1226,31 @@ async def oidc_callback(request: Request) -> Response:
         identity = await run_blocking(
             oidc.verify_id_token, p, id_token, nonce=claims.get("nonce", "")
         )
-    except Exception:
-        # Bad signature/aud/iss/sub/nonce/unverified-email/exchange error — all collapse to one verdict.
-        return _oauth_error("access_denied", "OIDC verification failed", status=403)
+    except Exception as exc:
+        # Bad signature/aud/iss/sub/nonce/unverified-email/exchange error — all collapse to one verdict
+        # for the caller, but the operator needs to know which, or "Microsoft sign-in doesn't work" has
+        # no answer. Only our own and PyJWT's messages are logged: they name a check, never a claim
+        # value. Anything else is logged by class alone: an HTTP error can quote a URL, and a JWKS
+        # lookup error quotes the token's `kid`, which whoever sent the token chose.
+        named = isinstance(exc, (ValueError, jwt.PyJWTError))
+        reason = (
+            type(exc).__name__ if not named or isinstance(exc, jwt.PyJWKClientError) else str(exc)
+        )
+        _log.warning("oidc sign-in refused (%s): %s", p.key, reason)
+        if is_admin_login:
+            return _oauth_error("access_denied", "OIDC verification failed", status=403)
+        if not named:
+            # The provider could not be reached or answered badly. The person's account is fine, so
+            # telling them it is not authorized would be wrong; the client says the sign-in did not
+            # complete instead.
+            return _refuse_to_client(
+                claims, "the sign-in provider could not be reached", "temporarily_unavailable"
+            )
+        return _refuse_to_client(claims, "OIDC verification failed")
 
     store = _open_store()
     if store is None:
         return _oauth_error("server_error", "no datastore configured", status=500)
-    is_admin_login = claims.get("purpose") == "admin_login"
     try:
         # Admin login is strictly onboarded-only — never self-provision a user as a side effect of an
         # admin sign-in attempt (even on a public-signup demo instance).
@@ -868,7 +1263,7 @@ async def oidc_callback(request: Request) -> Response:
 
             resp = admin.complete_admin_oidc_login(username)
         elif username is None:
-            return _oauth_error("access_denied", "this account is not authorized", status=403)
+            resp = _refuse_to_client(claims, "this account is not authorized")
         else:
             resp = _issue_authorization_code(
                 store,

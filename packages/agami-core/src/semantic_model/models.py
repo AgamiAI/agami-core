@@ -553,6 +553,19 @@ class IndexHint(_Base):
     is_unique: bool = False
 
 
+# A table the catalog cannot size (a view keeps no statistics) is counted by the build only up to this
+# many rows, the largest line any size guard draws. Past it, the model records ROW_COUNT_CAP + 1: a lower
+# bound, never a measured size, so every guard reads the table as large and nothing says it holds exactly
+# that many rows. When the count fails, the build treats the table as large but writes no size, so it
+# reads as "size unknown" rather than "at least". No key of its own, so an older reader takes the model.
+ROW_COUNT_CAP = 5_000_000
+
+
+def rows_text(rows: int) -> str:
+    """A table's recorded size in words: `about 1,234 rows`, or `at least 5,000,000 rows` for the cap."""
+    return f"at least {ROW_COUNT_CAP:,} rows" if rows == ROW_COUNT_CAP + 1 else f"about {rows:,} rows"
+
+
 class PerformanceHints(_Base):
     estimated_row_count: Optional[int] = None
     # ISO-8601 UTC timestamp of when `estimated_row_count` was last measured (introspection
@@ -777,6 +790,18 @@ class Entity(_Base):
 # ---------------------------------------------------------------------------
 
 
+MetricJoinKind = Literal["left", "inner"]
+
+
+class MetricJoin(_Base):
+    """How one of a metric's tables joins the others (`Metric.joins`). `table` is the side a
+    `left` join keeps the other tables' rows without: a ticket never handed off still counts when
+    `handoffs` is joined `left`. The key is a declared relationship's, never restated here."""
+
+    table: str
+    kind: MetricJoinKind
+
+
 class Metric(_Base):
     name: str
     description: str = ""
@@ -813,6 +838,12 @@ class Metric(_Base):
     # `inner_grain`, then apply the outer aggregate) — illegal AVG(SUM(...)) is never emitted.
     # Empty for first-order / case-(a) metrics.
     inner_grain: list[str] = Field(default_factory=list)
+    # How the metric's tables join, when the binding reads more than one: the binding names
+    # columns, not joins, and an outer join's null-extended rows can change the figure, so without
+    # this a receipt cannot credit a statement that joined them (#42). Each entry names one of
+    # `source_tables` and the kind of join that brings it in; the key is the declared
+    # relationship's. Empty = not said, and an outer join over the binding stays unconfirmed.
+    joins: list[MetricJoin] = Field(default_factory=list)
     business_question: Optional[str] = None
     # what the formula does not cover ("gives no value when the start date is missing"), kept out
     # of description/calculation so it is served as a warning rather than read as the definition
@@ -841,13 +872,31 @@ class Metric(_Base):
         return v
 
     @model_serializer(mode="wrap")
-    def _omit_empty_caveats(self, handler: Any) -> Any:
-        # A metric without caveats dumps as before the field existed, so the file still loads on an
+    def _omit_empty_optional_lists(self, handler: Any) -> Any:
+        # A metric without caveats or joins dumps as before those fields existed, so the file still loads on an
         # older agami-core, which forbids unknown keys.
         data = handler(self)
-        if isinstance(data, dict) and not data.get("caveats"):
-            data.pop("caveats", None)
+        if isinstance(data, dict):
+            for key in ("caveats", "joins"):
+                if not data.get(key):
+                    data.pop(key, None)
         return data
+
+    @model_validator(mode="after")
+    def _joins_name_own_tables(self) -> "Metric":
+        # A join kind for a table the metric does not read says nothing about its figure, and two
+        # kinds for one table cannot both hold.
+        own = {t.lower() for t in self.source_tables}
+        seen: set = set()
+        for j in self.joins:
+            key = j.table.lower()
+            if key not in own:
+                raise ValueError(f"metric {self.name!r}: joins names {j.table!r}, which is not "
+                                 f"one of its source_tables {self.source_tables}")
+            if key in seen:
+                raise ValueError(f"metric {self.name!r}: joins may name {j.table!r} only once")
+            seen.add(key)
+        return self
 
     @model_validator(mode="after")
     def _semi_additive_coherent(self) -> "Metric":
@@ -1299,7 +1348,12 @@ class Datasource(_Base):
     datasource: str  # this datasource's display name (used as the model title in the explorer/context)
     version: int = 1
     description: str = ""
-    fiscal_year_start_month: int = 1
+    # None until someone says (ACE-182): a January written by default was never questioned, and an
+    # organisation whose year starts in another month was answered on the calendar year.
+    fiscal_year_start_month: Optional[int] = None
+    # True once a person gave it. Older builds wrote January unasked, so a January on file without
+    # this is still a question; any other month on file was someone's answer.
+    fiscal_year_start_confirmed: bool = False
     storage_connections: list[StorageConnection] = Field(default_factory=list)
     subject_areas: list[SubjectArea] = Field(default_factory=list)
     cross_subject_area_relationships: list[CrossSubjectAreaRelationship] = Field(
@@ -1321,16 +1375,24 @@ class Datasource(_Base):
     def _omit_empty_ambiguities(self, handler: Any) -> Any:
         # Left out of every dump when empty, so a model with none declared serializes exactly as it
         # did before this field existed. An older agami-core forbids unknown keys, and a stored model
-        # carrying `ambiguities: []` would stop it loading after a rollback.
+        # carrying `ambiguities: []` would stop it loading after a rollback. An unasked fiscal start
+        # is left out for the same reason: an older core reads a missing one as January, a null not at all.
         data = handler(self)
         if isinstance(data, dict) and not data.get("ambiguities"):
             data.pop("ambiguities", None)
+        if isinstance(data, dict) and data.get("fiscal_year_start_month", 0) is None:
+            data.pop("fiscal_year_start_month")
+        if isinstance(data, dict) and not data.get("fiscal_year_start_confirmed", True):
+            data.pop("fiscal_year_start_confirmed")
         return data
+
+    def fiscal_year_start_unasked(self) -> bool:
+        return not self.fiscal_year_start_confirmed and self.fiscal_year_start_month in (None, 1)
 
     @field_validator("fiscal_year_start_month")
     @classmethod
-    def _fy_month(cls, v: int) -> int:
-        if not 1 <= v <= 12:
+    def _fy_month(cls, v: Optional[int]) -> Optional[int]:
+        if v is not None and not 1 <= v <= 12:
             raise ValueError("fiscal_year_start_month must be 1..12")
         return v
 
@@ -1391,6 +1453,9 @@ class OrgRecord(_Base):
     # Same home as the bridges (and for the same reason): a metric spanning datasources can't belong to a
     # single per-profile model. Deduped by `name` on load.
     cross_datasource_metrics: list[CrossDatasourceMetric] = Field(default_factory=list)
+    # Accepted ahead of being written, so a later core can stamp them without breaking this one (#635).
+    written_by: Optional[str] = None
+    rewrite_needs: Optional[str] = None
 
     @field_validator("fiscal_year_start_month")
     @classmethod
@@ -1429,6 +1494,8 @@ __all__ = [
     "EntityMapping",
     "Entity",
     "Metric",
+    "MetricJoin",
+    "MetricJoinKind",
     "Relationship",
     "CrossSubjectAreaRelationship",
     "CrossDatasourceRelationship",

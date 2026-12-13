@@ -2,7 +2,7 @@
 
 `introspect.discover_inventory` must be CHEAP — it lists tables + columns and
 nothing else (no grain count-distincts, no FK-overlap probes, no row-count
-scans). `render_prune` turns that inventory into the standalone prune HTML.
+scans). `sm discover` writes that inventory and no page: tables are picked on a card.
 """
 
 from __future__ import annotations
@@ -19,11 +19,8 @@ pytest.importorskip("sqlglot")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "agami" / "scripts"))
 
-import render_prune  # noqa: E402
 from semantic_model import cli  # noqa: E402
 from semantic_model import introspect as I  # noqa: E402
-
-PLUGIN_DIR = REPO_ROOT / "plugins" / "agami"
 
 # --- canned runners ---------------------------------------------------------
 
@@ -122,78 +119,154 @@ def test_discover_raises_when_no_tables():
         I.discover_inventory("main", "postgres", runner=lambda sql: [])
 
 
-# --- render_prune -----------------------------------------------------------
+# --- cmd_discover writes the inventory and no page ---------------------------
 
 
 def _inventory():
     return {
-        "profile": "main", "db_type": "postgres", "schemas": ["public", "billing"],
-        "table_count": 3, "column_mode": "catalog-bulk",
-        "tables": [
-            {"schema": "public", "table": "customers",
-             "columns": [{"name": "id", "type": "integer"}, {"name": "email", "type": "text"}]},
-            {"schema": "billing", "table": "invoices",
-             "columns": [{"name": "id", "type": "integer"}]},
-            {"schema": "public", "table": "orders",
-             "columns": [{"name": "id", "type": "integer"}, {"name": "total", "type": "decimal"}]},
-        ],
+        "profile": "main", "db_type": "postgres", "schemas": ["public"], "table_count": 1,
+        "column_mode": "catalog-bulk",
+        "tables": [{"schema": "public", "table": "orders", "columns": [{"name": "id", "type": "integer"}]}],
     }
 
 
-def test_build_manifest_groups_by_schema():
-    man = render_prune.build_manifest(_inventory())
-    names = [s["name"] for s in man["schemas"]]
-    assert names == ["public", "billing"]   # engine schema order preserved
-    public = next(s for s in man["schemas"] if s["name"] == "public")
-    assert [t["table"] for t in public["tables"]] == ["customers", "orders"]
-    assert man["totals"] == {"tables": 3, "columns": 5}
+@pytest.mark.parametrize("out", [None, "prune.html"])
+def test_discover_writes_the_inventory_and_no_page(tmp_path, monkeypatch, capsys, out):
+    monkeypatch.setattr(I, "make_execute_sql_runner", lambda *a, **k: None)
+    monkeypatch.setattr(I, "discover_inventory", lambda *a, **k: _inventory())
+    argv = ["discover", "--profile", "main", "--db-type", "postgres", "--artifacts", str(tmp_path)]
+    if out:
+        argv += ["--out", str(tmp_path / out)]
+    args = cli.build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["prune_html"] is None
+    assert json.loads((tmp_path / "main" / ".introspect" / "inventory.json").read_text())["table_count"] == 1
+    assert not list(tmp_path.rglob("*.html"))
+    assert ("note" in printed) == bool(out)
 
 
-def test_render_writes_prunable_html(tmp_path):
-    inv_path = tmp_path / "inventory.json"
-    inv_path.write_text(json.dumps(_inventory()))
-    out = tmp_path / "prune.html"
-    rc = render_prune.main(["--inventory", str(inv_path), "--out", str(out)])
-    assert rc == 0
-    html = out.read_text()
-    # the manifest is embedded and the table names are present
-    assert "const MANIFEST =" in html
-    assert "customers" in html and "invoices" in html
-    # it's the prune page — title + the prune call-to-action are present
-    assert "Prune tables" in html
-    assert "Generate for Claude" in html
-    assert "Uncheck any table you don't need" in html
-    # shares the explorer's chrome: logo + theme tokens are injected
-    assert "dashboard-header" in html and "--accent" in html
-    # {{...}} tokens all substituted
-    assert "{{" not in html
+# --- row estimates for the table picker (#654) -------------------------------
+
+from semantic_model import dialects as D  # noqa: E402
 
 
-# --- _load_render_prune: the AGAMI_PLUGIN_ROOT locator --------------------------
-# render_prune lives in the plugin, not the installed package. The production caller (`sm discover` →
-# `python -m semantic_model.cli`) can only find it via AGAMI_PLUGIN_ROOT — a package-relative import
-# ModuleNotFound'd on every real install. These drive that locator (the DB-driven cmd_discover doesn't).
+def _estimating_runner(calls, estimates):
+    base = _bulk_runner(calls)
+
+    def run(sql):
+        if "estimated_rows" in sql:
+            calls.append(" ".join(sql.split()))
+            if isinstance(estimates, Exception):
+                raise estimates
+            return estimates
+        return base(sql)
+    return run
 
 
-def _force_relocate(monkeypatch):
-    """Undo this module's top-level `render_prune` preload so `_load_render_prune` must genuinely locate
-    + insert + import it — otherwise the test would pass even if the locator no-op'd (it wouldn't need to
-    do anything, since `render_prune` is already importable)."""
-    monkeypatch.delitem(sys.modules, "render_prune", raising=False)
-    scripts = str(PLUGIN_DIR / "scripts")
-    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != scripts])
+@pytest.mark.parametrize("unknown", [-1, 0, "n/a", None])
+def test_row_estimates_are_one_catalog_read_and_never_a_count(unknown):
+    calls = []
+    est = [{"table_schema": "public", "table_name": "orders", "estimated_rows": "1200"},
+           {"table_schema": "public", "table_name": "customers", "estimated_rows": unknown}]
+    inv = I.discover_inventory("main", "postgres", runner=_estimating_runner(calls, est),
+                               row_estimates=True)
+    reads = [s for s in calls if "estimated_rows" in s]
+    assert len(reads) == 1 and "reltuples" in reads[0] and "COUNT(" not in reads[0]
+    by = {t["table"]: t.get("rows") for t in inv["tables"]}
+    assert by == {"orders": 1200, "customers": None}  # -1 (never analysed), 0 or junk: unknown, not empty
 
 
-def test_load_render_prune_via_plugin_root(monkeypatch):
-    _force_relocate(monkeypatch)
-    monkeypatch.setenv("AGAMI_PLUGIN_ROOT", str(PLUGIN_DIR))
-    mod = cli._load_render_prune()
-    assert hasattr(mod, "build_manifest") and hasattr(mod, "render")
+def test_row_estimates_are_off_unless_asked():
+    calls = []
+    inv = I.discover_inventory("main", "postgres", runner=_estimating_runner(calls, []))
+    assert not [s for s in calls if "estimated_rows" in s]
+    assert all("rows" not in t for t in inv["tables"])
 
 
-def test_load_render_prune_raises_without_plugin_root(monkeypatch):
-    # No AGAMI_PLUGIN_ROOT → a clear, named error (not a bare ImportError).
-    _force_relocate(monkeypatch)
-    monkeypatch.delenv("AGAMI_PLUGIN_ROOT", raising=False)
-    with pytest.raises(RuntimeError, match="AGAMI_PLUGIN_ROOT"):
-        cli._load_render_prune()
+def test_a_refused_estimate_read_leaves_the_sizes_unknown():
+    inv = I.discover_inventory("main", "postgres", runner=_estimating_runner([], RuntimeError("denied")),
+                               row_estimates=True)
+    assert inv["table_count"] == 2 and all("rows" not in t for t in inv["tables"])
+
+
+@pytest.mark.parametrize(("db", "source", "rows"), [
+    ("postgres", "pg_class", "reltuples"),
+    ("supabase", "pg_class", "reltuples"),
+    ("redshift", "svv_table_info", "tbl_rows"),
+    ("mysql", "information_schema.tables", "table_rows"),
+    ("snowflake", "information_schema.tables", "row_count"),
+])
+def test_each_catalog_with_estimates_reads_them_in_one_query(db, source, rows):
+    sql = D.get_dialect(db).sql_row_estimates_bulk(["sales", "o'brien"])
+    assert source in sql and rows in sql and "COUNT(" not in sql.upper()
+    assert "'o''brien'" in sql  # names are quoted as literals
+    assert D.get_dialect(db).sql_row_estimates_bulk([]) is None
+
+
+@pytest.mark.parametrize("db", ["sqlite", "duckdb", "bigquery", "oracle", "sqlserver", "trino", "databricks"])
+def test_a_catalog_without_a_bulk_estimate_offers_none(db):
+    assert D.get_dialect(db).sql_row_estimates_bulk(["sales"]) is None
+
+
+def test_discover_passes_row_estimates_on(tmp_path, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(I, "make_execute_sql_runner", lambda *a, **k: None)
+    monkeypatch.setattr(I, "discover_inventory", lambda *a, **k: seen.update(k) or _inventory())
+    argv = ["discover", "--profile", "main", "--db-type", "postgres", "--artifacts", str(tmp_path),
+            "--row-estimates"]
+    args = cli.build_parser().parse_args(argv)
+    assert args.func(args) == 0 and seen["row_estimates"] is True
+
+
+
+def _routing_runner(calls, by_source):
+    """Answers an estimate read from whichever catalog it names (`svv_table_info` or `pg_class`)."""
+    def run(sql):
+        calls.append(" ".join(sql.split()))
+        for source, rows in by_source.items():
+            if source in sql:
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+        return []
+    return run
+
+
+def _redshift_sizes(runner):
+    tables = [{"schema": "public", "table": "orders"}, {"schema": "public", "table": "customers"}]
+    I._add_row_estimates(D.get_dialect("redshift"), runner, ["public"], tables)
+    return {t["table"]: t.get("rows") for t in tables}
+
+
+def test_redshift_falls_back_to_pg_class_for_what_svv_table_info_hides():
+    """#678: `svv_table_info` shows a non-superuser only the tables it owns, so a read-only role got
+    no rows and the picker showed no sizes. `pg_class.reltuples` is readable by any role."""
+    calls = []
+    runner = _routing_runner(calls, {
+        "svv_table_info": [],
+        "pg_class": [{"table_schema": "public", "table_name": "orders", "estimated_rows": 1200.0}],
+    })
+    assert _redshift_sizes(runner) == {"orders": 1200, "customers": None}
+    assert len(calls) == 2 and "svv_table_info" in calls[0] and "reltuples" in calls[1]
+    assert "COUNT(" not in calls[1].upper()
+
+
+def test_redshift_keeps_svv_table_info_figures_and_skips_the_fallback_when_all_are_sized():
+    calls = []
+    runner = _routing_runner(calls, {
+        "svv_table_info": [{"table_schema": "public", "table_name": "orders", "estimated_rows": 5},
+                           {"table_schema": "public", "table_name": "customers", "estimated_rows": 7}],
+        "pg_class": RuntimeError("must not be read"),
+    })
+    assert _redshift_sizes(runner) == {"orders": 5, "customers": 7} and len(calls) == 1
+
+
+def test_redshift_fallback_refused_leaves_sizes_unknown():
+    runner = _routing_runner([], {"svv_table_info": RuntimeError("denied"),
+                                  "pg_class": RuntimeError("denied")})
+    assert _redshift_sizes(runner) == {"orders": None, "customers": None}
+
+
+def test_postgres_offers_no_second_estimate_read():
+    assert D.get_dialect("postgres").sql_row_estimates_bulk_fallback(["public"]) is None

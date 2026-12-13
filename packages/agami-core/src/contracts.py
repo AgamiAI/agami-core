@@ -175,7 +175,7 @@ class DatasourceSchemaResult(_Contract):
     # and the tables big enough to matter.
     metric_index: dict[str, Any] | None = None
     metrics_without_description: int | None = None
-    large_tables: dict[str, int] | None = None  # {table: estimated_row_count}
+    large_tables: dict[str, int | str] | None = None  # {table: estimated_row_count, or "at least N"}
     note: str | None = None
     truncated: bool | None = None
     # The scope this response was built for: {"level", "area", "tables"}. Declared rather than
@@ -417,4 +417,10 @@ class ToolCallRecord(_Contract):
     miss_count: int | None = None
     result_chars: int | None = None
     result_tokens_est: int | None = None
+    # The app that made the call (029, #737): the name it gave at client registration, carried on the
+    # access token as a signed claim. Server-observed in that the client cannot change it per call,
+    # but self-declared at registration like a User-Agent — a label for administrators, never an
+    # authorization input. NULL means "not recorded" (a token minted before 029, a client that sent
+    # no name, an auth path with no client) and must never be shown as a guess.
+    client_app: str | None = None
     org_id: str = "local"  # the tenant this call ran for; defaults to the single-tenant org

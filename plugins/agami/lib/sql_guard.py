@@ -57,7 +57,27 @@ _REMEDIATION: dict[str, str] = {
     "mysql_exec_comment": (
         "Remove the `/*! … */` executable comment; a plain `/* … */` comment is fine."
     ),
-    "multi_statement": "Send exactly one statement.",
+    "nested_comment": (
+        "Remove the `/*` inside the block comment; block comments cannot be nested here."
+    ),
+    "backslash_quote": (
+        "Do not put a backslash directly before a quote inside a string or quoted name. Write a "
+        "quote in a string by doubling it (`'it''s'`), and an E'…' string as a plain one."
+    ),
+    "quote_run": (
+        "Do not write three quotes in a row: no triple-quoted strings, and no string that starts "
+        "or ends with a doubled quote. Compare with CHR(39) or the like instead."
+    ),
+    "q_quote": "Rewrite the q'…' alternative-quoted string as an ordinary '…' string.",
+    "backtick_escape": "Write the backtick-quoted name without a backslash.",
+    "unicode_escape": (
+        "Write the name or string plainly, without the U& prefix and its escapes; use CHR(n) for a "
+        "character that cannot be typed."
+    ),
+    "multi_statement": (
+        "Send exactly one statement, with a `;` only at its end — not inside a string, name or "
+        "comment either. Write a semicolon in a string as CHR(59)."
+    ),
     "not_a_select": "Rewrite as a read-only SELECT or WITH…SELECT.",
     "denied_keyword": (
         "Rewrite as a read-only SELECT — this connection executes no writes, DDL, "
@@ -83,6 +103,54 @@ _REMEDIATION: dict[str, str] = {
 # would execute — it just refuses to let a `$1$`-looking region desync the scan.
 _DOLLAR_OPEN_RE = re.compile(r"\$\w*\$")
 
+# Characters a comment in the trailing run may not hold. With none of them in it, no engine can be
+# inside a string, name or dollar quote there and find its end, so the run is only separators and
+# comments on every reading — which is what lets the `;` rule stay free of any lexing.
+_TAIL_FORBIDDEN = frozenset(";'\"`$\\")
+
+
+def _without_trailing_separators(sql: str) -> str:
+    """`sql` with its trailing run of whitespace, `;` and plain comments removed.
+
+    A `-- ` comment on the last line and a `/* */` comment count only when their text holds none of
+    `_TAIL_FORBIDDEN`, no newline (for `--`) and no `/*`, and the block is not MySQL's `/*!`. Peeled
+    from the end one piece at a time with `rfind`, never a regex anchored at the end, which would
+    retry from every position and go quadratic on a long run of whitespace.
+    """
+    text = sql
+    while True:
+        text = text.rstrip().rstrip(";")
+        if text != text.rstrip():
+            continue
+        if text.endswith("*/"):
+            start = text.rfind("/*", 0, len(text) - 2)
+            body = text[start + 2 : -2] if start != -1 else ""
+            # No newline in the body: a `/*` that sits inside an earlier line's `--` comment is no
+            # opener, and peeling from it would strip a live line (and its `;`) on engines this
+            # scan cannot read, such as SQL Server's `[…]` names.
+            if (
+                start != -1
+                and not body.startswith("!")
+                and "\n" not in body
+                and "\r" not in body
+                and not _TAIL_FORBIDDEN & set(body)
+            ):
+                text = text[:start]
+                continue
+        # The leftmost `-- ` on the last line, not the last `--`: in `-- note --x` the comment
+        # starts at the first marker and the second is its text.
+        # The body may hold none of `_TAIL_FORBIDDEN`, so the opener must come after the last
+        # such character on the line; finding that once keeps the search linear.
+        line = max(text.rfind("\n"), text.rfind("\r")) + 1
+        floor = max([line] + [text.rfind(ch, line) + 1 for ch in _TAIL_FORBIDDEN])
+        start = text.find("--", floor)
+        while start != -1 and text[start + 2 : start + 3] not in ("", " ", "\t"):
+            start = text.find("--", start + 1)
+        if start != -1:
+            text = text[:start]
+            continue
+        return text
+
 
 class _GuardReject(Exception):
     """Raised from the scan when SQL uses a construct whose meaning is
@@ -96,6 +164,95 @@ class _GuardReject(Exception):
         self.detail = detail
         self.remediation = remediation
         super().__init__(detail)
+
+
+def _scan_quoted(sql: str, i: int) -> tuple[int, bool, str]:
+    """Read the quoted span that opens at `sql[i]`, and refuse one whose end is not agreed.
+
+    Returns `(end, closed, content)`: the index just past the span, whether its closing delimiter
+    was found, and its content with each doubled delimiter collapsed to one. The delimiter is
+    `sql[i]` itself — `'` for a string, `"` or a backtick for a quoted name.
+
+    **Where a span ends must be the same on every engine, or the statement is refused.** This scan
+    reads only the doubled-delimiter escape, while MySQL, Redshift, Snowflake, BigQuery, Databricks,
+    and Postgres in an `E'…'` string (or anywhere with `standard_conforming_strings` off) also read
+    a backslash as an escape. Where they differ, text this scan blanks as "inside a string" is SQL
+    to the engine — a second statement included. The guard cannot know the engine's setting, so it
+    refuses on every dialect:
+
+      - a delimiter preceded by an ODD run of backslashes. One reading ends the span there and the
+        other does not. An even run (`'C:\\\\'`) pairs off and ends it on both, so it passes, as
+        does a backslash anywhere else (`'a\\_b'`, `'\\n'`).
+      - three delimiters in a row, at the opening or inside. BigQuery reads `'''`/`\"\"\"` as a
+        triple-quoted string that runs to the next triple; this scan reads a doubled escape. The
+        cost is a string that starts or ends with an escaped quote (`''''`), which is rare.
+    """
+    q, n = sql[i], len(sql)
+    if sql.startswith(q * 3, i):
+        raise _GuardReject(_QUOTE_RUN_DETAIL, _REMEDIATION["quote_run"])
+    j, buf, slashes = i + 1, [], 0
+    while j < n:
+        c = sql[j]
+        if c == q:
+            if slashes % 2:
+                raise _GuardReject(_BACKSLASH_QUOTE_DETAIL, _REMEDIATION["backslash_quote"])
+            if sql.startswith(q * 3, j):
+                raise _GuardReject(_QUOTE_RUN_DETAIL, _REMEDIATION["quote_run"])
+            if j + 1 < n and sql[j + 1] == q:  # doubled-delimiter escape
+                buf.append(q)
+                j += 2
+                slashes = 0
+                continue
+            return j + 1, True, "".join(buf)
+        slashes = slashes + 1 if c == "\\" else 0
+        buf.append(c)
+        j += 1
+    return n, False, "".join(buf)
+
+
+def _unicode_escape_prefix(sql: str, i: int) -> bool:
+    """Whether the quote at `sql[i]` is prefixed by `U&` (Postgres unicode-escape form).
+
+    Postgres decodes `U&"pg_sl\\0065ep"` to `pg_sleep` before it resolves the name, and `U&'…'`
+    before it reads the string, so this scan would match deny patterns against escaped text the
+    engine never sees. The prefix must be a whole word: `menu&'1'` is a bitwise and.
+    """
+    if i < 2 or sql[i - 1] != "&" or sql[i - 2] not in "uU":
+        return False
+    return i == 2 or not (sql[i - 3].isalnum() or sql[i - 3] in "_$")
+
+
+_UNICODE_ESCAPE_DETAIL = (
+    "a U&-prefixed name or string is decoded by the engine before it is read, so what it names "
+    "cannot be checked here"
+)
+
+
+def _opens_q_quote(sql: str, i: int) -> bool:
+    """Whether the `'` at `sql[i]` opens an Oracle alternative-quoted string (`q'[…]'`, `nq'{…}'`).
+
+    Oracle ends one of those at the chosen bracket followed by `'`, so a `'` inside it is data:
+    `q'[a']'` is one string to Oracle and a string, a `]` and an unterminated string to this scan.
+    The prefix must be a whole word, so a name that merely ends in `q` is not one.
+    """
+    k = i
+    while k > 0 and (sql[k - 1].isalnum() or sql[k - 1] == "_"):
+        k -= 1
+    return sql[k:i].lower() in ("q", "nq")
+
+
+# Static on purpose: a refusal never echoes the statement, so neither detail names the text.
+_BACKSLASH_QUOTE_DETAIL = (
+    "a quote inside a string or quoted name follows a backslash, and engines disagree about "
+    "whether that backslash escapes it (MySQL, Redshift, Snowflake, BigQuery, Databricks and "
+    "Postgres E'' strings say yes), so where the string ends cannot be read the same way on all "
+    "of them; write that backslash as CHR(92) or that quote as CHR(39) and join the pieces with ||"
+)
+_QUOTE_RUN_DETAIL = (
+    "three quotes in a row open a triple-quoted string in BigQuery but an escaped quote "
+    "elsewhere, so where the string ends cannot be read the same way on all engines; write a "
+    "quote character as CHR(39) instead, e.g. CHR(39) for '''' and 'abc' || CHR(39) for 'abc'''"
+)
 
 
 class _Neutralized(NamedTuple):
@@ -122,6 +279,10 @@ class _Neutralized(NamedTuple):
 
     text: str
     quoted: tuple[tuple[int, int], ...]
+    # The same spans for backtick-quoted names, kept apart so the niladic matcher never reads
+    # them. Only the keyword deny's identifier test does (#492): wherever a backtick quotes at all,
+    # what it quotes is a name, and where it doesn't the engine refuses the statement itself.
+    backticked: tuple[tuple[int, int], ...] = ()
 
 
 def _neutralize(sql: str) -> _Neutralized:
@@ -153,8 +314,13 @@ def _neutralize(sql: str) -> _Neutralized:
 
     Escapes: `''` inside a single-quoted literal and `""` inside a double-quoted
     identifier are treated as doubled-delimiter escapes (standard SQL). Backslash is
-    deliberately NOT an escape here — engines disagree (MySQL yes, standard PG no),
-    and not honoring it can only stop a literal *early* (fail safe), never late.
+    NOT an escape here, and that is NOT safe on its own: an engine that honours it reads
+    `'a\\' … '` as one literal running past the quote this scan stops at, so the text
+    between would be blanked here and executed there. `_scan_quoted` therefore refuses
+    every span whose end depends on the backslash reading, and the same for the other
+    places where engines disagree about where a span ends: three quotes in a row
+    (BigQuery), Oracle's `q'[…]'`, and a nested `/*` (Postgres and Databricks nest block
+    comments, MySQL does not).
 
     Returns a `_Neutralized` — the stripped text plus the quoted-identifier spans. See
     that type for why the strip happens here rather than at the call site.
@@ -173,6 +339,7 @@ def _neutralize(sql: str) -> _Neutralized:
 
     out: list[str] = []
     spans: list[tuple[int, int]] = []
+    tick_spans: list[tuple[int, int]] = []
     width = 0  # running len("".join(out)), so a span can be recorded as it is emitted
 
     def emit(chunk: str) -> None:
@@ -210,6 +377,18 @@ def _neutralize(sql: str) -> _Neutralized:
                     _REMEDIATION["mysql_exec_comment"],
                 )
             end = sql.find("*/", i + 2)
+            # Postgres (and Databricks) nest block comments; MySQL ends at the first `*/`. A
+            # `/*` inside a comment therefore moves where it ends on one engine and not the
+            # other, and `/* /* */ ' */ ; DROP …` runs the DROP on a stock Postgres while this
+            # scan sees a literal. Refuse rather than pick a reading.
+            inner = sql.find("/*", i + 2)
+            if inner != -1 and (end == -1 or inner < end):
+                raise _GuardReject(
+                    "a block comment contains another '/*', and engines disagree about whether "
+                    "block comments nest, so where it ends cannot be read the same way on all "
+                    "of them",
+                    _REMEDIATION["nested_comment"],
+                )
             i = n if end == -1 else end + 2
             emit(" ")
         elif sql[i] == "#":  # MySQL line comment, and nothing of the sort elsewhere
@@ -229,8 +408,8 @@ def _neutralize(sql: str) -> _Neutralized:
             #                                         intersection, and the jsonb path
             #                                         operators, which are ordinary analytics SQL)
             #   - a temp-table prefix                (SQL Server: `#local`, `##global`)
-            #   - a character inside a backtick or bracket quoted identifier, since this scan
-            #     consumes neither quoting form (that gap is ACE-079's, not fixed here)
+            #   - a character inside a bracket quoted identifier, since this scan does not
+            #     consume that form (a backtick-quoted one is consumed now, so `#` there is data)
             # Only the first is a comment, which is why neither this refusal's detail nor its
             # remediation calls it one. All four were allowed before this branch and are refused
             # now; a repo-wide grep found no golden query using any of them.
@@ -244,32 +423,32 @@ def _neutralize(sql: str) -> _Neutralized:
                 "carrying one outside a string literal cannot be read the same way on all of them",
                 _REMEDIATION["hash_ambiguous"],
             )
+        elif sql[i] in "'\"`" and _unicode_escape_prefix(sql, i):
+            raise _GuardReject(_UNICODE_ESCAPE_DETAIL, _REMEDIATION["unicode_escape"])
         elif sql[i] == "'":  # single-quoted string literal
-            j = i + 1
-            while j < n:
-                if sql[j] == "'":
-                    if j + 1 < n and sql[j + 1] == "'":  # doubled '' escape
-                        j += 2
-                        continue
-                    j += 1
-                    break
-                j += 1
+            if _opens_q_quote(sql, i):
+                raise _GuardReject(
+                    "Oracle q'…' strings end at a bracket chosen by the writer rather than at a "
+                    "quote, so where one ends cannot be read the same way on all engines",
+                    _REMEDIATION["q_quote"],
+                )
+            i, _, _ = _scan_quoted(sql, i)
             emit(" ")
-            i = j
-        elif sql[i] == '"':  # double-quoted identifier — keep content, drop quotes
-            j, buf = i + 1, []
-            closed = False
-            while j < n:
-                if sql[j] == '"':
-                    if j + 1 < n and sql[j + 1] == '"':  # doubled "" escape
-                        buf.append('"')
-                        j += 2
-                        continue
-                    j += 1
-                    closed = True
-                    break
-                buf.append(sql[j])
-                j += 1
+        elif sql[i] in '"`':  # quoted identifier — keep content, drop quotes
+            # Backtick is the identifier quote of MySQL, Databricks, BigQuery, SQLite and DuckDB,
+            # and a syntax error on every other engine the executor speaks. Reading it as a quote is
+            # what stops `` `a'` , SLEEP(9) -- ' `` passing: as bare text, its `'` opened a
+            # literal here that blanked the SLEEP call those engines run. The content stays
+            # visible, as with `"`, so nothing inside one is hidden from the checks below.
+            j, closed, content = _scan_quoted(sql, i)
+            # BigQuery decodes escapes inside a backtick name, so `EXTERNAL_QUE\u0052Y` names a
+            # denied function this scan cannot see. No real name needs a backslash.
+            if sql[i] == "`" and "\\" in content:
+                raise _GuardReject(
+                    "a backslash inside a backtick-quoted name is an escape on some engines, so "
+                    "what the name refers to cannot be checked here",
+                    _REMEDIATION["backtick_escape"],
+                )
             # A pathological identifier like "a;b" reduces to a;b and trips the
             # multi-statement check — a deliberate, safe-direction hardening choice.
             #
@@ -294,16 +473,20 @@ def _neutralize(sql: str) -> _Neutralized:
             # Record the span AROUND the content only, between the two separator emits, so
             # `quoted` names the identifier and never the boundary this branch re-supplied.
             start = width
-            emit("".join(buf))
+            emit(content)
             # Record a span ONLY for an identifier whose closing delimiter we actually consumed.
             # An unterminated `"` swallows the rest of the statement into `buf`, and a span over
             # that tail would tell the niladic matcher to skip every keyword inside it — an
-            # UNDER-refusal, the one direction this design must never fail in. It is reachable:
-            # MySQL's default sql_mode treats `"` as a string delimiter with backslash escapes, so
-            # `SELECT "a\"b" , current_user FROM t` re-opens a runaway identifier here while MySQL
-            # executes it and returns CURRENT_USER(). No span means no skip, so the gate refuses.
-            if closed:
+            # UNDER-refusal, the one direction this design must never fail in. (MySQL's
+            # `SELECT "a\"b" , current_user FROM t` once reached here as a runaway identifier;
+            # `_scan_quoted` now refuses it first, for the backslash before the quote.)
+            #
+            # Backtick spans are not recorded: only a double-quoted bare word is known to be an
+            # identifier on every engine, and an unrecorded span can only over-refuse.
+            if closed and sql[i] == '"':
                 spans.append((start, width))
+            elif closed:
+                tick_spans.append((start, width))
             nxt = sql[j] if j < n else ""
             if nxt.isalnum() or nxt == "_":
                 emit(" ")
@@ -314,7 +497,15 @@ def _neutralize(sql: str) -> _Neutralized:
             # `; DROP ...` from the multi-statement check (fail-open). Treating it as a
             # bare `$` instead leaves everything after it visible, so the scan fails safe
             # (the DB rejects an unterminated dollar-quote anyway).
-            m = _DOLLAR_OPEN_RE.match(sql, i)
+            # `$` also continues an identifier in Postgres, Redshift and Snowflake, so `x$a$` is
+            # one name and opens nothing. Reading its `$a$` as an opener blanked everything up to
+            # the next `$a$`, a whole `; INSERT …;` included, while the engine ran it. A dollar
+            # quote opens only where a name cannot be continuing.
+            prev = sql[i - 1] if i else ""
+            # Any non-ASCII character counts as a name character: engines continue identifiers
+            # with combining marks (U+0301) that `isalnum` does not call letters.
+            continues = prev.isalnum() or prev in "_$" or (prev != "" and ord(prev) > 127)
+            m = None if continues else _DOLLAR_OPEN_RE.match(sql, i)
             close = sql.find(m.group(0), m.end()) if m else -1
             if m and close != -1:
                 i = close + len(m.group(0))
@@ -333,10 +524,10 @@ def _neutralize(sql: str) -> _Neutralized:
     # than clamping it. Dropping is the safe direction: a missing span means the niladic
     # matcher does not skip that token, so the gate over-refuses. Clamping a span that ran
     # off either end would instead widen the skipped region and could hide a live keyword.
-    kept = tuple(
-        (s - lead, e - lead) for s, e in spans if 0 <= s - lead < e - lead <= limit
-    )
-    return _Neutralized(text, kept)
+    def kept(found: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+        return tuple((s - lead, e - lead) for s, e in found if 0 <= s - lead < e - lead <= limit)
+
+    return _Neutralized(text, kept(spans), kept(tick_spans))
 
 
 # Allowed opening keyword. `WITH` covers CTEs whose final clause is a SELECT.
@@ -367,6 +558,57 @@ _DENY_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A column NAMED like a denied keyword (#492: ServiceNow's `incident.notify`; `lock`, `set`, `into`
+# elsewhere) is an identifier, and refusing it told the caller a read was a write. A deny match is
+# let through only where no engine could read it as the keyword, and everywhere else it refuses:
+#   - inside a quoted identifier: a double-quoted or backtick-quoted span from `_neutralize`, which
+#     drops both delimiters from the text and reports where their content landed. Quoting makes a
+#     word a name.
+#   - straight after `name.` with no space: a qualified column. The qualifier must START with a
+#     letter or `_`, so `1.` and `1e5.` (numeric literals, after which `INTO` is the keyword) do not
+#     count.
+#   - alone as a select-list item: after `SELECT` / `DISTINCT` / `,` and before `,` / an unquoted
+#     `FROM`. **Never `INTO`:** Postgres and Redshift accept an empty select list, so
+#     `SELECT INTO "from" FROM t` creates a table named `from`. A column named `into` is written
+#     `t.into` or quoted instead. No other denied keyword has a statement form in that position.
+# `WHERE notify = 1` and other positions still refuse — the narrow rule is the conservative one.
+_QUALIFIER_BEFORE_RE = re.compile(r"(?<![\w$])[A-Za-z_][\w$]*\.$")
+_SELECT_ITEM_BEFORE_RE = re.compile(r"(?:\bSELECT|\bDISTINCT|,)\s*$", re.IGNORECASE)
+_SELECT_ITEM_AFTER_RE = re.compile(r"\s*(?:,|FROM\b)", re.IGNORECASE)
+
+
+def _keyword_is_identifier(text: str, quoted: tuple[tuple[int, int], ...], start: int, end: int) -> bool:
+    """Whether the deny match at `text[start:end]` stands where only an identifier can."""
+    if any(q_start <= start and end <= q_end for q_start, q_end in quoted):
+        return True
+    before = text[:start]
+    if _QUALIFIER_BEFORE_RE.search(before):
+        return True
+    if text[start:end].upper() == "INTO" or not _SELECT_ITEM_BEFORE_RE.search(before):
+        return False
+    after = _SELECT_ITEM_AFTER_RE.match(text, end)
+    # The FROM must be the clause, not a quoted name `"from"` that `_neutralize` unwrapped.
+    return bool(after and not any(q_start < after.end() <= q_end for q_start, q_end in quoted))
+
+
+def _denied_keyword(sql: str, stripped: str) -> re.Match[str] | None:
+    """The first deny-list keyword in `stripped` that is not an identifier, else None.
+
+    Re-runs `_neutralize` for the quoted spans rather than threading them through the caller, so
+    the change stays inside the keyword deny. `stripped` is the neutralized text with at most one
+    trailing `;` removed, so the spans (measured from its start) still line up.
+    """
+    quoted: tuple[tuple[int, int], ...] | None = None  # scanned only when a keyword is present
+    for match in _DENY_KEYWORD_RE.finditer(stripped):
+        if quoted is None:
+            neutral = _neutralize(sql)
+            # In `` `a`INTO`b` `` the spans are `a` and `b`, so the INTO between them still refuses.
+            quoted = neutral.quoted + neutral.backticked
+        if not _keyword_is_identifier(stripped, quoted, match.start(), match.end()):
+            return match
+    return None
+
+
 # Row-level lock clauses inside an otherwise-valid SELECT. `FOR UPDATE`,
 # `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE` — none belong in analytics.
 _ROW_LOCK_RE = re.compile(r"\bFOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b", re.IGNORECASE)
@@ -394,8 +636,10 @@ _DANGEROUS_FN_RE = re.compile(
     # Time wasters / DoS
     r"pg_sleep|pg_sleep_for|pg_sleep_until|"
     # Server-side file I/O
+    # `pg_ls_\w+` as a family: the named five left out `pg_ls_archive_statusdir`,
+    # `pg_ls_logicalsnapdir`, `pg_ls_logicalmapdir` and `pg_ls_replslotdir`.
     r"pg_read_file|pg_read_binary_file|pg_read_server_files|pg_write_server_files|"
-    r"pg_ls_dir|pg_stat_file|pg_ls_logdir|pg_ls_waldir|pg_ls_tmpdir|"
+    r"pg_ls_\w+|pg_stat_file|"
     # Large objects — full set including legacy `loread`/`lowrite` and the
     # open/seek/tell/close API that lets an attacker chain `lo_open` -> `loread`
     # to read arbitrary LO content without using `lo_export`.
@@ -430,7 +674,9 @@ _DANGEROUS_FN_RE = re.compile(
     # `pg_replication_origin_\w+` is a prefix for the same reason as `SYSTEM$…`: it takes the
     # read-only members (`_oid`, `_progress`, `_session_progress`) with the mutating ones, and
     # replication administration is not a query over the tables the model declares.
-    r"pg_logical_emit_message|pg_logical_slot_get_\w+|pg_replication_origin_\w+|"
+    # `pg_logical_slot_\w+` rather than `_get_\w+`: the `_peek_` members do not advance the slot,
+    # but they return the decoded row changes, which is table data read without naming the table.
+    r"pg_logical_emit_message|pg_logical_slot_\w+|pg_replication_origin_\w+|"
     # Notification — `pg_notify` is the function spelling of the denied `NOTIFY` keyword,
     # and the keyword deny cannot see it: `\bNOTIFY\b` does not fire inside `pg_notify`
     # because `_` is a word character. A SELECT that wakes a LISTENer is a side effect.
@@ -441,9 +687,33 @@ _DANGEROUS_FN_RE = re.compile(
     # rather than the four names that were here: the family is 11 functions once the
     # `try_` and `_shared` variants are counted, and `pg_try_advisory_lock(1)` passed.
     r"pg_(?:try_)?advisory_\w+|"
-    # Nested-SQL execution via XML/JSON conversion — these execute the SQL passed
-    # as a string argument server-side, bypassing the outer gate.
-    r"query_to_xml|query_to_xmlschema|query_to_json|cursor_to_xml|"
+    # Functions that run a nested query, or read a whole table / schema / database, named by a
+    # STRING argument. `_neutralize` blanks literals, so neither the scope gates nor anything else
+    # downstream ever sees the relation or the query inside — `table_to_xml('s.t', …)` returns every
+    # column of `s.t`, declared or not. The table-function forms (`FROM query(…)`, `FROM
+    # crosstab(…)`) are also refused by the model pass as unscopable; a scalar call is not, and the
+    # model pass can be switched off per deployment while this gate cannot.
+    #
+    # Matched as FAMILIES, not names. Every entry is anchored on `\s*\(`, so an entry matches its
+    # exact name only: `query_to_xml` never covered `query_to_xml_and_xmlschema(`, which passed.
+    # `<kind>_to_\w+` takes the whole SQL/XML export family (table_, query_, cursor_, schema_,
+    # database_ × xml / xmlschema / xml_and_xmlschema) plus any spelling a later release adds.
+    r"(?:query|table|cursor|schema|database)_to_\w+|"
+    # Full-text: `ts_stat(sqlquery)` runs its argument; `ts_rewrite(query, select)` runs its second.
+    # The all-tsquery form of `ts_rewrite` is refused with it — the name cannot tell them apart.
+    r"ts_stat|ts_rewrite|"
+    # tablefunc: `crosstab(source_sql …)` / `connectby(relname …)` read by string. xml2's
+    # `xpath_table(…, relname, …)` and pgRouting's `pgr_*(edges_sql …)` likewise, and a `pgr_` call
+    # is legal in the select list.
+    r"crosstab\w*|connectby|xpath_table|pgr_\w+|"
+    # Raw heap pages, B-tree pages by index name (pageinspect) and WAL block images (pg_walinspect)
+    # are row data by another road.
+    r"get_raw_page|bt_(?:multi_)?page_\w+|bt_metap|pg_get_wal_\w+|"
+    # SQL Server's XML `.query('…')` method on a column is refused too, by the bare `query` entry
+    # below — a chosen over-refusal of the same kind as a CTE named `query (…)`.
+    # DuckDB: `query(sql)` / `query_table(name)` run or read by string, and
+    # `json_execute_serialized_sql` executes a serialized statement.
+    r"query|query_table|json_execute_serialized_sql|"
     # --- MySQL / MariaDB ---------------------------------------------------------------
     # `SLEEP`/`BENCHMARK` burn a worker; the lock family survives the connection's return
     # to the pool exactly as the Postgres advisory locks do; `LOAD_FILE` is the MySQL
@@ -507,9 +777,15 @@ _DANGEROUS_FN_RE = re.compile(
     # about a package costs six tokens. `OPENXML` above is NOT this case and is left out — its
     # single entry point is unreachable by construction (the handle needs `EXEC
     # sp_xml_preparedocument`), which no Oracle release can change.
-    r"dbms_(?:lock|pipe|scheduler|job|aq|xmlgen|xslprocessor)\s*\.\s*\w+|"
+    # `DBMS_XMLQUERY.GETXML(sql)` is the older `DBMS_XMLGEN`; `DBMS_SQL` runs dynamic SQL;
+    # `DBMS_XMLSTORE` / `DBMS_XMLSAVE` write. `DBURITYPE('/SCHEMA/TABLE')` reads a whole table by
+    # path, so the URI types are denied as a family beside `HTTPURITYPE`, and so is `URIFACTORY`,
+    # which builds one from a string without the type's name appearing.
+    r"dbms_(?:lock|pipe|scheduler|job|aq|xmlgen|xmlquery|xmlstore|xmlsave|sql|xslprocessor)\s*\.\s*\w+|"
+    r"urifactory\s*\.\s*\w+|"
     r"utl_(?:http|smtp|tcp|file|inaddr)\s*\.\s*\w+|"
-    r"httpuritype|"
+    # Constructor or static member: `DBURITYPE.createURI('…')` builds the same object.
+    r"(?:http|db|xdb)?uritype\w*(?:\s*\.\s*\w+)?|"
     # --- SQLite ------------------------------------------------------------------------
     # Loading a shared library from a SELECT is code execution in the database process.
     # SQLite only: DuckDB has no such scalar function — it loads extensions with the
@@ -555,6 +831,21 @@ def check_read_only(sql: str | None) -> Refusal | None:
             remediation=_REMEDIATION["too_long"],
         )
 
+    # A `;` anywhere but the very end is refused on the RAW text, before any lexing. Every
+    # statement-stacking bypass this gate has had was a lexer that disagreed with an engine about
+    # where a string, name or comment ended, and each was closed one shape at a time. This closes
+    # the class: whatever the neutralizer gets wrong, it cannot hide a separator that is not
+    # there. The cost is a `;` inside a string or comment, which analytics SQL rarely carries.
+    if ";" in _without_trailing_separators(sql):
+        return refuse(
+            RULE_READ_ONLY,
+            detail=(
+                "a semicolon may only end the statement — one inside a string, name or comment "
+                "is refused too, so no reading of the statement can find a second one there"
+            ),
+            remediation=_REMEDIATION["multi_statement"],
+        )
+
     # Blank out comments and string / dollar literals, and unwrap double-quoted
     # identifiers (`"pg_sleep"(10)` -> `pg_sleep(10)`), in one lexer-faithful pass so
     # nothing hidden inside a literal or comment can reach the checks below. See
@@ -586,7 +877,7 @@ def check_read_only(sql: str | None) -> Refusal | None:
             remediation=_REMEDIATION["not_a_select"],
         )
 
-    deny = _DENY_KEYWORD_RE.search(stripped)
+    deny = _denied_keyword(sql, stripped)
     if deny:
         return refuse(
             RULE_READ_ONLY,

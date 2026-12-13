@@ -12,6 +12,1153 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
+  server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
+  wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
+  was recorded, so the commonest client mistake never appeared in `tool_calls`. The server now makes
+  the same check itself and records the call with `success=0`, `error_kind` `schema_invalid` and its
+  arguments, bounded as on any other call. The handler still never runs, and the client gets the
+  same "Input validation error" reply. A parameter with a column of its own sent in a shape that
+  column cannot hold (`sql` as a list) is kept with the other arguments instead of dropped. A tool
+  hidden from the caller now answers `Unknown tool` whatever arguments it is sent; before, a call
+  with bad arguments could get a schema error instead, which told the caller the tool exists. The
+  `server` extra now needs `mcp>=1.10`, the first release that lets the server turn the SDK's check
+  off.
+- **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
+  JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
+  include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now
+  listed for both joined tables, the way `ON o.email = c.email` is, including several keys, outer
+  joins, joins inside a subquery or CTE, and a chain of joins. A `NATURAL JOIN` lists the columns both
+  tables share when the model declares both, reading each table's columns from the schema it names;
+  when it cannot tell (a CTE or subquery on one side, or a name declared in two schemas), the columns
+  section says so instead of listing nothing. When a table left of a USING may hold the key but the
+  model does not declare it, the read is counted on the same marker. A USING key projected
+  unqualified (`SELECT email ... USING (email)`) is now flagged `sensitive` when the model marks it
+  so, and a sensitive column read only as a USING or NATURAL JOIN key withholds the values of a
+  condition holding a subquery, as a sensitive column named anywhere else does.
+- **A value with a quote or a backslash in it now stays one string literal on Redshift, BigQuery
+  and Databricks** (#647). Redshift reads a backslash as an escape, so a value ending in one left
+  the literal open; it is now doubled there, as on MySQL and Snowflake. BigQuery and Databricks do
+  not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
+  written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
+  now cut a long condition knowing that a backslash escapes there too.
+- **Text on a local page can no longer change the page, and another user on the machine can't read
+  it** (#652). A model description, a question or a chart section holding a placeholder name such as
+  `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
+  the examples page and the chart died on load. Every page renderer now fills its template in one
+  pass, so such text is shown as written. The title and the profile name are escaped as text in
+  the HTML and written as a JSON string inside a script (the examples page had
+  `const profile = "<profile>";`), on the model explorer, examples, chart and golden pages. The
+  view-only server (`serve_page.py` without `--decisions`) now serves the page and the files beside
+  it only under a random token, `http://localhost:<port>/<token>/<name>`, as the saving mode does,
+  and every rendered page is written owner-only (0600) where the chart, golden-run, golden-datasets
+  and reconcile pages were written at the default umask.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
+
+## [0.9.34] — 2026-12-05
+
+### Added
+
+- **`oidc.verify_refreshed_id_token(p, id_token, *, subject)`** verifies an ID token an identity
+  provider returned from a refresh-token grant. It makes every check sign-in makes except the nonce,
+  which a refreshed token never carries, and requires `sub` to equal the subject the account is
+  already bound to. `verify_id_token` is unchanged.
+- **An optional refresh check on the OAuth token endpoint** (`Adapters.refresh_check`, or
+  `oauth_server.set_refresh_check`). A consumer's synchronous `check(username)` (an async function
+  or async generator is refused at registration) is asked on every refresh-token grant after the
+  token is validated and before anything is issued, on a small worker pool of its own, so a slow
+  identity provider cannot hold the threads token validation runs on. No transaction is held open
+  while it runs. Returning None allows; raising `ports.RefreshRefused` answers `invalid_grant` and
+  revokes that token's lineage; any other exception, or any other return value (`False` included),
+  answers 500 and changes nothing. A token revoked while the check runs is still refused. With no
+  check registered, renewal is unchanged.
+
+## [0.9.33] — 2026-12-02
+
+### Added
+
+- **Every connector tool call writes one INFO line** to the server log: the tool, the organization
+  it ran as, the calling app (its registered name, else the User-Agent's product token), the outcome
+  (`ok`, `refused:<rule>`, `failed:<kind>`, `unknown_tool`, `exception`) and the latency. Never the
+  arguments, the statement or any row.
+- **A /mcp request the transport rejects is logged with its reason** (WARNING, on a 400 or 404):
+  an unsupported protocol version, a missing or unknown session, a body that would not parse. The
+  protocol-version header is logged; the session id only as present or absent; the bearer never.
+- **The execute_sql refusal line carries more**: the surface the call came through (`mcp` for a
+  /mcp call, settable by an in-process consumer), the table or column a scope refusal names, and the
+  first 12 hex digits of the statement's SHA-256. Never the statement itself.
+- **list_datasources returns `count`**, so a client says how many datasources there are from the
+  server rather than by counting the list.
+
+### Changed
+
+- **A call to the removed `select_organization` tool now says what to do**: "This Agami connection is
+  out of date. Remove Agami from your apps and add it again (signing in again is not enough), then
+  start a new chat." It used to get the bare "Unknown tool", and a stale ChatGPT connection then
+  searched the web for its numbers. Logged at WARNING with the app's name and User-Agent. The tool is
+  not brought back: it kept one organization for every chat.
+- **A call refused because it named no organization (`org_required`) logs one WARNING line.**
+- **The `org_id` description says a call without it is refused** when the person can reach more
+  than one organization, and to call list_organizations first when the id is unknown. Still
+  optional in the schema, so no connector has to reconnect.
+- **The connector's instructions say any ranking, ratio, gap or difference in an answer must come
+  from a column the query computed**, not from arithmetic on the returned table.
+- **The markdown table execute_sql returns has readable headers** (`claim_count` → `Claim count`).
+  The `columns` and `rows` fields keep the raw aliases. `units.format_table` takes
+  `humanize_headers=True` for this; it is off by default, so the skill's tables are unchanged.
+- **Postgres store connections time out after 10 seconds** (`store.PG_CONNECT_TIMEOUT_S`) instead
+  of waiting on the network indefinitely. A `connect_timeout` in the URL still wins.
+
+### Fixed
+
+- **A database failure while reading the model is no longer reported as "no semantic model could be
+  resolved."** The read is retried once; if the store still fails, execute_sql refuses with the new
+  rule `store_unavailable` ("The service is busy — try again in a moment.") and the exception's class
+  is logged at WARNING, never its text. `model_unavailable` keeps its meaning: no model is deployed
+  for this datasource. A model that loads but will not rebuild, or a database never migrated, is
+  still `model_unavailable`.
+
+## [0.9.32] — 2026-12-01
+
+### Added
+
+- **The activity log records which app made each call** (#737). The hosted server now keeps the
+  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into each access
+  token it issues, reading it from the registration every time a token is issued or refreshed, and
+  stamps it on every tool call's audit row in a new `client_app` column. Consumers read it as
+  `Principal.client`. The name is the app's own label, cleaned and capped at 100 characters, and
+  nothing grants access by it. A connection registered before this change keeps working but shows no
+  app name until the app registers again; no tool input changes, so no one has to reconnect.
+  Migration `029_oauth_client_name.sql` adds the two columns.
+  Token checks now run off the event loop: the server calls `AuthProvider.validate_token` on a
+  worker thread, from a small pool tool calls do not share, so a provider that reads a database on
+  every call delays only its own request instead of stalling the server, and slow queries cannot
+  stop a request from signing in. The port now says an implementation may block and must be
+  thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
+  resolver may own a connection only its opening thread can use, so it must answer from memory.
+
+### Changed
+
+- **The model explorer takes the admin console's look and its section names.** The page wears the
+  warm "Paper" palette with Geist type where it is installed, rounded buttons and white cards, and
+  its tabs move into a sidebar under the logo. Each subject area gets a page of its own there. The
+  Datasource tab is now the Overview, with the admin console's sections in its order: Subject areas,
+  What your company calls things (the glossary, still editable), Metrics across every area,
+  Questions with more than one meaning, and Storage connections. After those come your own note
+  (datasource.md, still editable) and what agami worked out from your schema. An area's page lists
+  its Tables, Metrics, the questions with more than one meaning that reach it, Entities and Joins.
+  A table's card adds Always filtered by, Columns, Defining SQL and Joins. Review, editing and
+  saving work as before.
+- **The model explorer shows the questions you declared as having more than one meaning.** Each one
+  shows when it applies, its options with the default marked, what agami does ("Asks the person
+  first" or "Answers with the default and offers the others") and the metrics, tables or columns
+  it concerns. The list is read-only. When none are declared, one quiet line says so.
+
+## [0.9.31] — 2026-12-01
+
+### Changed
+
+- **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
+  Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
+  full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and
+  "Approve selected" and "Reject selected" queue the same changes as each row's own buttons. Every
+  metric and join says who approved it and when, or that agami approved it itself. A strip under the
+  header counts what is approved. The tabs now start with Review, and the page opens on Datasource
+  when nothing is waiting for review (it used to open on Tables). The Review count is red while
+  anything waits. A read-only page still hides every control that changes something.
+
+### Added
+
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`call_organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
+- **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
+  datasource and another one, read from `organization.yaml`. They are shown but not changed from the
+  page.
+
+### Fixed
+
+- **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
+  differently, so the answer lost the fact that a person signed the metric off. Rounding to a
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
+
+- **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
+  like personal data", adding columns flagged as personal data to ones only suspected from their
+  name or a sampled value. It now says the two apart, and leaves out either when it is 0. The skills,
+  the model explorer's PII tab, the model spec format and the README also stop saying a flag hides a
+  column's values: it steers answers toward counts and filters, and only hiding a column keeps its
+  values out of queries.
+
+- **A page that saves its decisions always gets its link in the chat.** The model explorer was
+  served in the background and the reply never printed its URL, so the person had to find it in the
+  task's output. Question-cards rule 6a now requires the reply to print the URL as a link, with the
+  time it expires, before the card that waits for the save, and to keep it out of logs, files and
+  shell commands. `/agami-model`'s full view and `/agami-connect`'s table picker, open questions page,
+  full view and examples page each point at that rule.
+
+- **The model explorer's tables keep their text in a narrow window.** In a browser about 900 to
+  1,100 pixels wide, the Review table squeezed "Why it's here" to nothing and its "more" link wrapped
+  one letter to a line, and Metrics, Joins and Cross datasource could do the same. Every column now
+  has a minimum width, the table scrolls sideways instead of shrinking, and the Actions column stays
+  pinned at the right edge.
+
+- **The approval date in the explorer's Status column is never cut off.** It read
+  "you@example.com · 12 Nov 20…" in a wide window. Who and when now wrap to a second line inside
+  the cell, the date always shows in full, and "✓ Approved" stays on one line.
+
+## [0.9.30] — 2026-11-25
+
+### Security
+
+- **Functions that run a nested query or dump a table are refused.** The read-only gate denied
+  `query_to_xml` and a few siblings, but not the rest of the family: `table_to_xml`, `schema_to_xml`,
+  `database_to_xml`, the `_xmlschema` and `_and_xmlschema` forms, `ts_stat`, `ts_rewrite`,
+  `crosstab`, `connectby`, `xpath_table` and pgRouting's `pgr_*`. Each of these names its table or query inside a string, which no scope
+  check can see, so a call in the select list could return columns the model leaves out. These
+  function families are now denied by prefix rather than one name at a time, because each entry
+  matched only its exact name. The same pass covers DuckDB `query()`, `query_table()` and
+  `json_execute_serialized_sql`, Oracle `DBURITYPE` / `XDBURITYPE` / `URIFACTORY`, `DBMS_XMLQUERY` and `DBMS_SQL`,
+  Postgres `get_raw_page` and the B-tree page readers, `pg_get_wal_*` and peeked logical slots, and every `pg_ls_*`
+  directory listing.
+
+## [0.9.29] — 2026-11-23
+
+### Fixed
+
+- **A refused Google or Microsoft sign-in goes back to the app that started it.** The OIDC callback
+  used to end a connector sign-in that was turned away (an account nobody invited, a failed
+  verification, or a person declining at the provider) on a bare JSON error page. It now redirects
+  to the client's redirect URI with `error=access_denied` and the client's own `state`, as RFC 6749
+  §4.1.2.1 returns an authorization error. Claude and the web app can then show their own message.
+  A provider that could not be reached sends `temporarily_unavailable` instead, because the person
+  was not refused.
+  That happens only once the redirect has passed the allow-list in the same request; one the list no
+  longer holds still gets the bare error. Admin sign-in is unchanged.
+
+## [0.9.28] — 2026-11-23
+
+### Added
+
+- **Microsoft sign-in for any Microsoft account.** `AGAMI_OIDC_MICROSOFT_TENANT=common` admits
+  personal accounts and work or school accounts from any organization. Before, a server could take
+  personal accounts (`consumers`) or one organization's accounts, never both. A work account is
+  admitted only when its token carries `xms_edov`, Microsoft's statement that the organization has
+  verified the address's domain. The app registration has to request that optional claim, and without
+  it every work account is refused. Each token's issuer must be its own organization's, because
+  Microsoft signs for every organization with the same keys. The new
+  `AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS` limits `common` to the listed organizations (and personal
+  accounts when it lists `consumers`). The list only narrows: a listed organization's work accounts
+  still need `xms_edov`, so `Provider.require_email_verified` is true on `common` either way. A
+  setting that is not valid hides the Microsoft button and logs a warning. `Provider` gains
+  `any_tenant` and `allowed_tenants`. Admin sign-in still needs a pinned tenant, and `organizations`
+  is still refused. Because `pinned` is false on `common`, a caller that maps roles or groups from the
+  token has to refuse them there: any organization's administrator can assign their own people the
+  app's roles.
+
+### Changed
+
+- **Microsoft sign-in shows the account picker** (`prompt=select_account`). Before, Microsoft reused
+  whichever account the browser was signed in to, so a person with a personal and a work account
+  could not choose.
+- **A refused Google or Microsoft sign-in logs why.** The callback still answers one generic 403, but
+  it now logs `oidc sign-in refused (<provider>): <check>`. The message names the check that failed and
+  never a claim value. Errors from outside the verifier, such as a failed token exchange, are logged by
+  class name only.
+
+## [0.9.27] — 2026-11-20
+
+### Security
+
+- **OAuth redirect URIs are allow-listed at registration and at every use.** `/oauth/register` is
+  unauthenticated, and it used to store any redirect URI it was sent; the authorize step then
+  trusted it. Anyone could register their own page and send a person a real sign-in link that
+  delivered the sign-in code to that page. Registration now refuses (`400 invalid_redirect_uri`) a
+  URI that is not Claude's or ChatGPT's connector callback, on `PUBLIC_BASE_URL`'s origin, an
+  `http://127.0.0.1` / `[::1]` / `localhost` loopback URI on any port (RFC 8252), or listed in the new
+  optional `AGAMI_OAUTH_REDIRECT_URIS` (exact URIs or https origins, no wildcards; an entry that does
+  not parse is ignored with a warning, never fatal). A registration with no redirect URI is refused
+  too. A client registered earlier with any other URI is refused at sign-in, so it never receives a
+  code. The check runs again when a Google or Microsoft sign-in
+  returns, so a sign-in started before the upgrade, or before an operator removed an entry from
+  `AGAMI_OAUTH_REDIRECT_URIS`, cannot finish at a URI that is no longer allowed.
+- **The server sends HSTS and an anti-framing policy from one layer.** A new `SecurityHeaders`
+  layer wraps the whole HTTP app, outside Starlette's own error handler, so every response carries
+  the headers, a 500 from an unhandled error and the auth layer's 401 included. When
+  `PUBLIC_BASE_URL` is https it sends `Strict-Transport-Security: max-age=31536000` (no
+  `includeSubDomains`, no `preload`; a loopback http deployment gets none). Every response gets
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. Every
+  HTML page (the OAuth sign-in, the admin sign-in and console, the landing page), recognised
+  however its content type is spelled, gets a `Content-Security-Policy` with `frame-ancestors
+  'none'`, `base-uri 'none'`, `object-src 'none'` and `script-src 'self'` plus hashes of core's
+  inline scripts, and `X-Frame-Options: DENY`. Every HEAD response gets `frame-ancestors 'none'`
+  and `X-Frame-Options: DENY` too, because `/oauth/authorize` answers HEAD with a JSON error rather
+  than the page. There is deliberately no `form-action`, which would break the OAuth sign-in's
+  redirect to the client. A header a route already set is never replaced.
+- **`/admin/login` shows the password form only when a password can sign the admin in**: always
+  with no identity provider configured, and with one only when the admin's account has a password
+  (the way back in when the provider is down). A provider-only admin no longer sees a form that
+  could only ever say "invalid".
+
+## [0.9.26] — 2026-11-19
+
+### Fixed
+
+- **Link and UNC hardening after 0.9.25** (#699). The permission hook reads every link on a model,
+  scratch or plugin path as text before following it, so a link to a network share is refused
+  without being opened, and it no longer approves a Read of a hard-linked plugin file. Under
+  `AGAMI_SCRATCH_ONLY`, folders are checked outside in without following links (a dangling link
+  at `local/samples` is refused instead of the sample being written where it points), the examples
+  dashboard reads its items files link-safe, the model explorer checks its output paths before
+  resolving them, and the open-questions page and table picker take their inputs only from scratch
+  (or, for the inventory, the profile's own `.introspect/inventory.json`). `connect_helper` refuses
+  a linked `local/` or credentials file before writing. When `local/` can't be kept private, the
+  refusal names a folder change that works. The hook also approves nothing on a path, or through a
+  link target, with a `..` segment, which it once normalized away before reading the link in front
+  of it. `sm seed-examples` with no `--area` now runs every area under the guard instead of exiting
+  2 with no output.
+
+### Added
+
+- **A metric over two tables can say how they join, and a query that joins them that way is
+  credited** (#42 on the running list). A metric takes an optional `joins: [{table, kind}]`, each
+  `table` one of its `source_tables` and `kind` `left` or `inner`; the key is the declared
+  relationship's. A figure written as the binding over that join (same tables, a declared
+  relationship's key, the same kind, the declared table on a LEFT join's optional side) is now
+  `matched`, and the declared LEFT join is not listed as a restriction. Another kind, a different
+  key, a FULL join or a window stays `undetermined` with `unconfirmed`, as before. The model
+  rejects an unknown kind, a table outside `source_tables` and a table named twice; the validator
+  warns (`metric_join_unrelated`) when no relationship links the table to the metric's others.
+  `sm curate` edits the field (an edit sends an approved metric back to review; clearing it removes
+  the key), and the schema reply serves it beside the binding. A declared `inner` join is credited
+  only on exactly the declared key, like a `left` one: another key or an extra ON condition stays
+  `undetermined` with `unconfirmed`. A second-order metric over a base that declares a `left` join
+  is synthesized with that LEFT JOIN, and refused when the declared optional side is the table the
+  base measures; a base with no `joins` synthesizes as before.
+
+- **A model of more than 12 tables is described in parallel** (#662). agami-connect hands
+  describing the tables to one `agami-enricher` subagent per chunk of at most 12 tables, and
+  drafting example questions to one `agami-example-writer` per subject area, when the session has an
+  Agent tool. The subagents run no commands and ask nothing: they read files the main chat prepared
+  with agami's own commands (`sm bundle --out`, and the new `sm profile --out`) and write `agami-`
+  result files in the scratch folder, which the main chat applies one at a time through existing
+  verbs. An enricher's edits go through the new `sm curate --allow <fields> --area <area> --tables
+  <t1,t2>`, which refuses the whole batch if one op does anything but edit a description, a value
+  list or a wide table's column groups on the chunk's own tables. At 12 tables or fewer, or with no
+  Agent tool, the phases run inline as before.
+
+### Changed
+
+- **Each join candidate says which answer its card recommends** (ported from #662). Every entry
+  in `join_candidates.json` carries `recommend`: `add` only when the data clears the match bar and
+  either the column's name reads as a reference to the table (named for the key, or the table's word
+  with at most one of `id`/`ref`/`key`/`no`/`num`/`fk`, or `code` against a code key) or the
+  dictionary states the join (a dictionary-stated join the data does not bear out is never
+  recommended); `leave_out` for anything else (`store_visits`, `seats_taken`, a type-only match, a near
+  miss). The join cards put that answer first with "(Recommended)", and the one-by-one cards add
+  only the remaining recommended joins, so the first answer is no longer the chance match.
+
+- **Long text ends its turn** (from #662). In Claude apps, prose over about 200 characters written
+  before a card or another tool call reached the person only as a one-sentence summary, so tables
+  and summaries went missing. The rule is now one shared file (`long-text.md`) and each skill's last
+  message follows it: onboarding ends on one closing message (the summary and the starter
+  questions, with typed replies for review, the model and the full view) and no card; an answer ends
+  on a typed-reply line ("looks right", what is off, "chart", "sign off") with no card after it, and
+  the one-time star ask is asked first, at the start of the next turn, before that reply is
+  handled; in agami-connect the credentials hand-off, the schema summary, the join list, the sign-off
+  list and the seed results each end on a typed-reply line ("approve all", "review each" or "later"
+  for sign-off); and nothing a person needs to answer a card lives only in an option's preview.
+
+## [0.9.25] — 2026-11-18
+
+### Added
+
+- **Joins the data dictionary states are offered, even past the probe cap** (#694). A dictionary
+  applied to the model that says where a column points (`FK -> parent.pkey`, `FK to
+  parent(pkey)`, "Foreign key referencing parent.pkey", "Foreign key reference to parent" (its
+  one-column key), "references parent.pkey", or "Reference to the parent" when exactly one table
+  holds that entity) now becomes a join candidate: `sm dictionary-joins` checks each stated
+  pair once on the data, outside the join-candidate scan's 300-probe cap, and offers it in
+  `join_candidates.json` with `found_by: dictionary` and the dictionary line as evidence when at
+  least 95% of the column's filled rows find their key and that key never repeats. One that doesn't
+  hold is listed with its numbers, never offered; a name the model doesn't have is never checked. A
+  column offered several matching keys keeps one: the table the dictionary names, else the fullest
+  match. `--unjoined` lists the stated references that still have no join, and the closing summary
+  says how many. Nothing is written to the model.
+
+- **Fewer permission prompts.** A plugin hook approves, with no prompt, only agami's own harmless
+  calls: the read-only model commands `areas`, `coverage`, `review-queue`, `review-items`,
+  `model-tree`, `bundle`, `steps`, `progress`, `summary`, `overview` and `batch-id`, written with
+  plain paths (`steps --mark` only on a model folder that already exists, `--out` only into agami's
+  scratch folder), agami's own `agami-*` scratch files under `<artifacts_dir>/local/tmp/`, and
+  reads of the plugin's own files. Anything else asks as before, and those commands never install
+  the library themselves: they stop with an exit code of their own, which the skills turn into the
+  `sm install` step, so a stale library is never mistaken for a missing model.
+- **A join through a step names the relationship it is keyed on.** A step that only lists one
+  table's key column (de-duplicated or filtered), joined to another table on exactly a declared
+  relationship's key, now carries `follows` on its receipt join item: that relationship's name, its
+  two tables and its review state. The join's status stays `undeclarable`, so the double-counting
+  check is unchanged. A computed or renamed key, or a declaration with a condition on the step's
+  side, follows nothing.
+- **A figure written as a metric but joined differently names it.** When a value is written as a
+  metric's binding but its tables are joined in a way the check cannot compare (an outer join whose
+  unmatched rows still count, a FULL join, a window over filtered rows), its receipt column item
+  stays `undetermined` and now carries `unconfirmed`: the one metric it is written as. It is never
+  a match.
+- **A live task list for onboarding.** `sm steps <root>` prints the ten onboarding steps as a short
+  list to copy into the session's task list, each marked done, in progress or not started, with its
+  numbers read from disk (*"Read the tables and joins — 21 tables, 19 joins"*), never typed by hand.
+  `--mark <id>=<status>` records a step first, in `<root>/.introspect/timeline.jsonl`; what was last
+  printed is kept in `.introspect/steps.last`, so `changed` and `then` say when the list moved. A
+  build that failed, or stopped with no word for 30 minutes, is said once as a `problem`, and a
+  reload reopens the steps from where it starts; a batched build with batches left is not read as
+  finished. On the sample, the steps it never runs are left off from the first list.
+  agami-connect marks each step where it really starts and ends; agami-query marks the last one
+  done when the first question is answered.
+- **Build progress in the person's words.** `sm progress <root> --wait N` returns as soon as this
+  build's log moves on (a log an earlier attempt left is not this build's), with a line ready to
+  post (*"Reading columns ▰▰▱▱▱▱▱▱ 12/34 tables"*, the bar from the log's own counts, rounded down)
+  and the step list. agami-connect runs every build in the background and loops on it, so the turn
+  stays open; a build that raises, or fails before the engine starts, ends its log with
+  `failed: <reason>`.
+- **`sm summary`, `sm overview`.** The closing summary as markdown ready to post (totals, the
+  per-area table, what waits for sign-off, and *"Set up in 6 min 40 s"* from the step marks) and
+  the numbers an overview card shows. Every sign-off count is the card's own
+  (`review-items --scope preseed`: metrics, named filters and entities; joins have no card), and
+  only what the person signed in this run.
+- **`sm batch-id`, `--out` and text from a file.** A fresh stamp for scratch file names, and
+  `--out <path>` on `model-tree`, `bundle`, `org-draft`, `open-questions` and `seed-validate`,
+  written atomically in place of a redirect, only to one of agami's scratch files or a model's own
+  `datasource.md`. `set-org`, `set-description` and `remove-example` take the person's text from a
+  scratch file (`--name-file`, `--description-file`, `--question-file`), used as written.
+- **`sm init-local` and `sm set-config`.** agami writes its own first-run files: `init-local
+  <artifacts_dir>` makes `local/` (0700) and its scratch folder and has `.gitignore` ignore
+  `local/`, and with `--sample` writes the sample database's credential for the promoter;
+  `set-config <artifacts_dir>` writes `.config` (0600) from checked fields (a tier, a profile name,
+  interpreter and tool paths, the reviewer's identity from a scratch file), keeping every other key.
+  Both act only on agami's own artifacts folder. agami-model saves the reviewer's identity the same
+  way.
+
+### Changed
+
+- **A whole-number column is no longer offered as a join on its values alone** (#694). Sequential
+  ids overlap by accident (one 52-table schema had about 3,400 such pairs), so the join-candidate
+  scan now tests an integer column only when its name points at the other table or key: the key's
+  own name, `<table>_id`, a name starting with the table's (`cust_ref`), an abbreviation with a key
+  suffix (`acct_no` -> accounts, `prd_key` -> products), or `<table>id` (`orderid` -> orders).
+  **Now found only through the dictionary or a declared foreign key:** an integer reference named
+  for its role rather than its table, such as `manager_id` -> employees, `created_by` -> users or
+  `bill_to_customer_id` -> customers; `sm dictionary-joins` checks one the data dictionary calls a
+  reference. Text and UUID columns are tested by type as before.
+- **Every agami-connect command is one literal call.** The skill and the shared files it links
+  write each command as the launcher and its arguments, every path in full: no `$ROOT` or `$PY`, no
+  pipe, `;`, `&&` or redirect (the DuckDB heredocs in `connection-reference.md` are left for a
+  follow-up), so agami's permission hook can recognise the read-only ones. Native-CLI SQL is read
+  from a scratch file. `sm` no longer accepts an abbreviated option (`--o` for `--out`).
+- **agami-connect pre-approves nothing; only the hook approves without a prompt.** The skill no
+  longer declares `allowed-tools`. A pre-approved command list was tried during this release and
+  dropped before shipping: argument-blind rules let a call steered by unvetted rows or documents
+  read files outside agami's folders, write under another profile, point later calls at another
+  interpreter, or sign off under any name, with no prompt. The plugin hook (above) is the only
+  auto-approval: read-only model commands and agami's own scratch files. Setup's writing and
+  connecting commands (the build, `curate`, `set-config`, `approve-queue`, the page scripts, `sm
+  install` and the rest) ask as before. Pre-approval is planned to return with per-argument checks.
+- **A plugin script writes only agami's own files under `AGAMI_SCRATCH_ONLY=1`.** The page
+  renderers, the page parsers, `serve_page.py`, `progress_page.py`, `inventory_summary.py`,
+  `model_spec_workbook.py` and the sample builder run with that prefix, and the `sm` verbs that read
+  a JSON or table-list file (`curate`, `add`, `add-example`, `seed-examples`, `set-terminology`,
+  `introspect`, `discover`) too. Under it every path such a call reads, writes or serves (`--out`,
+  `--tables-out`, `--ops-out`, `--out-dir`, `--manifest-out`, the served page and its decisions
+  file, the progress log, the files it reads) must be an `agami-*` file directly in
+  `<artifacts_dir>/local/tmp/`, not a link or a hard link, or the one model file that call writes
+  (the sample's `local/samples/store.db`, the converted workbook's `local/model-spec/<profile>/`
+  files, a model's `.introspect/progress.log` or `join_candidates.json`); anything else is refused
+  in one line and nothing is written, and a link planted at an allowed name is replaced, never
+  written through. The examples page is now rendered into the scratch folder, and its parsed keeps
+  and fixes land there directly, where `sm add-example` under the same guard can read them.
+- **A choice that needs the person is not a failure.** `inventory_summary.py` exits 0 with
+  `status: needs_choice` and a `then` for a name that matches nothing or several, or a choice that
+  keeps no tables; the table picker's `page:` keeps its exit 1. `connect_resolve.py` says where the
+  artifacts folder came from and whether `.gitignore` already ignores `local/`, and the password
+  helper prints its own `pid`.
+
+### Fixed
+
+- **A failed native-CLI query is a failure.** `psql -f` gets `-v ON_ERROR_STOP=1` and `snowsql`
+  `-o exit_on_error=true`; without them a statement the database refused exited 0 and read as an
+  empty result.
+- **`<artifacts_dir>/local/` is 0700 whoever creates it.** `sm` and `py` create `local/tmp` before
+  every call and did it under the usual umask, so `local/` came out readable by others. They, the
+  connect helper, the sample builder and the settings writer now make it 0700 and tighten an
+  existing one; `.config` is written 0600.
+- **`py <name>.py` runs only the plugin's own script of that name**, never a file of that name in the
+  current folder.
+- **A grouping label is never a figure on the receipt.** An output column the final query groups by
+  (by name, position or the same expression) is `aggregate: false` even when a step took its `MAX`
+  to collapse duplicates, so a consumer no longer describes the label as a computed number.
+- **agami-connect uses `$AGAMI_PYTHON` exactly as set, as `sm` does** (#692). It used to pass over a
+  pinned Python missing the model deps for another one carrying an older agami-core, without saying
+  so. Now it keeps the pinned one and reports `agami_python_lacks`: the path, what it lacks (e.g.
+  agami-core without its `[model]` extra, or the driver) and the exact install line, and the skill
+  stops there. `sm` names the missing `[model]` extra instead of saying agami-core can't be installed.
+- **`introspect --append` finishes a join-candidate scan the 300-probe cap stopped** (#693). On
+  Postgres and every engine but SQLite, a table with no schema reached a catalog read as None and
+  crashed (`'NoneType' object has no attribute 'replace'`): a bare name in `--tables`, or a
+  `--tables-file` line split at a space inside a table name. A bare name now takes the one schema the
+  catalog lists it in, or is refused by name; a file line is one name. Once it ran, each append tested
+  the same first pairs, so `unchecked_tables` never emptied: a round now tests a column against one
+  key at a time, and while tables stay unchecked `join_candidates.json` keeps the pairs already tested
+  (`tested_pairs`), so the next append starts where the last stopped. Each run reports
+  `pairs_tested_this_run` (the report's header line and `join_candidates.json`); agami-connect
+  repeats the append while that is above 0, since a wide table can make progress while the list stays
+  the same, and says how many tables weren't checked for joins when it can't finish.
+
+## [0.9.24] — 2026-11-17
+
+### Security
+
+- **A new metric from the model explorer is always a proposal.** A saved page, or a pasted block,
+  could send a new metric already marked approved and signed by anyone it named, and it was stored
+  that way. The parser now drops a new metric's or example's sign-off and provenance fields (and any
+  confidence other than proposed) and lists what it dropped. Approval comes only from an approve,
+  signed as the saved reviewer.
+- **A stricter read-only check.** It now reads quotes, comments and names the same way on every
+  database it supports, and refuses the few forms that databases read differently. A `;` is
+  allowed only at the end of a statement. Each refusal says how to rewrite the SQL: a `;` inside a
+  string, such as `STRING_AGG(a, '; ')`, becomes `CHR(59)`; `ESCAPE '\'` becomes `ESCAPE '!'`; three
+  quotes in a row become `CHR(39)`. Nested block comments, Oracle `q'…'` strings and `U&` names and
+  strings are refused too.
+
+### Added
+
+- **A build checks every join on the data, and profiles what the columns hold (#448).** A join was
+  confirmed on 50 distinct values with one match enough, and a join card said "100% of 38 sampled
+  values match" without saying whether 38 was every value. Now each join is checked on the whole key
+  when its table is under 500,000 rows and on 5,000 rows otherwise, spread across the table where
+  the database samples whole pages; a key into a table too big to read whole is looked up for the
+  keys read. The card says which: "all 38 values" or "4,812 of 5,000 sampled (96%)". The check also
+  counts rows with no partner, which an inner join drops, and a key that repeats on the side it
+  points at, which multiplies totals. A declared key on a database that doesn't enforce it now needs
+  95% of its rows to find their partner. Each table is also profiled, whole or sampled the same way:
+  how full each column is, its distinct count, range, the most frequent values of a coded column,
+  and findings such as a column that is always empty or one value, a date after today on a column
+  named for something that already happened, two dates in the reverse of their names' order, and a
+  text column mixing date formats. Personal columns, and columns named like a person's name or a tax
+  or contact number, get counts only, and the file is cut to what the model serves on every write
+  and read. The profile and the join checks are written to `.introspect/profile.json` (`sm profile
+  <root> --table <t>` reads it), and enrichment describes columns from it instead of five sample
+  rows. The checks run eight to a statement and four statements at once (one for a browser sign-in),
+  and a join checked on the whole key needs no separate uniqueness probe: on a 42-table Postgres
+  behind a cloud pooler, checking its 73 joins took 2.2 seconds instead of 73 one at a time, and the
+  join-candidate scan 15 seconds instead of 205.
+
+- **Onboarding asks what the data can't settle, and proposes ambiguities (#486).** The "What can
+  you share" card now opens with **Ask me as you go**, the default, for people with no document to
+  hand over. After the descriptions, a new step asks on cards, in plain words, only what the data
+  can't answer: which date "sales last month" means, which statuses "completed" covers, whether an
+  amount includes tax, which of two joins to the same table is meant, whether past rows count, a
+  fiscal year, codes nobody could decode, unreadable columns and look-alike tables. `sm
+  open-questions` finds the candidates from patterns in the model, runs every reading as a bounded
+  aggregate (one statement per table, one more for its dates and two for a fiscal-year check;
+  never a personal column, never a table whose estimated size is above the guard) and keeps only
+  those whose answers differ. Each question comes with its card, ready to ask unchanged; a check
+  that fails is reported by its error's class, and the step never calls a failed run settled. At most 12 are asked, with
+  **Skip the rest** on every card. Nothing is declared until the person answers: `sm curate`'s new
+  `add` op for an ambiguity is refused without `--signer` and `--role`, and the curation log records
+  who answered and when.
+
+- **Add your own examples at the examples step (#645).** The connect examples card now always
+  offers **Add my own**, and "add an example" in `/agami-model` or `/agami-reconcile` reaches the
+  same procedure (`shared/own-examples.md`). It reads a `.sql` file or a folder of them, a CSV or
+  `.xlsx` sheet of questions and SQL, a question and SQL typed in, a screenshot, or a dashboard
+  export: a Tableau workbook (`.twb`, `.twbx`: each worksheet's custom SQL or table, fields and
+  filters), a Power BI template (`.pbit`: each table's native SQL) or LookML views (`.lkml`: derived
+  tables and plain measures). Calculated fields, DAX and LookML measures are listed, never turned
+  into SQL. Every statement goes through reconcile's part-by-part check and agami answers the same
+  question cold; `reconcile.py own-examples` then sorts the run: the ones that agree are added as
+  examples signed as the person's, the ones that disagree with a definition are asked as "which
+  should be the default?" and kept as open questions in the shape of a declared ambiguity, and the
+  ones with a measured mistake are sent back. Workbook XML that declares a DTD or an entity is
+  refused, zip members are size-limited, a folder walk never follows a link out of the folder, an
+  example already kept under the same question is never overwritten without a yes, and connection
+  details in an export never reach the output.
+
+- **Pick the tables to model from a list (#654).** Connecting a 46-table schema offered "keep
+  everything" or typing the names. The tables card now offers **Pick from a list** (recommended
+  past 10 tables): a one-time page on `127.0.0.1`, served by the same helper as the review pages,
+  listing every table by schema with its row estimate and column count, a search box, select all /
+  none per schema, and the likely staging and backup copies marked (unticked when each copies
+  another table). **Save tables** sends the pick to the helper; `inventory_summary.py --keep
+  page:<file>` checks it (the picker's page and database, no other keys, only tables the inventory
+  holds) and writes the same `agami-keep.txt` as the card's other answers, and the chat says
+  "Keeping N of M tables." Where a page can't open, `--numbered` lists the tables in the chat and
+  `--keep pick:<file>` reads numbers, ranges and patterns typed in Other (`1-12, 15`, `all crm_*`,
+  `everything except audit_*`); numbers are read only up to the last one the list showed, so none
+  on the main card, where typed names go the same way. A name that is both a schema and a table, or
+  several tables that differ only in case, is asked about rather than guessed; `all <name>` means the
+  schema. `sm discover --row-estimates` reads every table's size from one catalog-statistics query
+  on Postgres, Supabase, Redshift, MySQL and Snowflake (never a count); elsewhere the size shows as
+  unknown. On Redshift, `svv_table_info` lists only tables the login can see in it, so a login
+  without that access sees sizes as unknown. A pick is one post under the helper's 1 MiB cap, about
+  20,000 table names. Every table name reaches the page as escaped data and is shown as text.
+
+- **Review pages save their own decisions, like the password page (#651).** Every review or
+  sign-off question now offers **Review on a page** (the seed examples card: **Mark them on a
+  page**), on every question of a card rather than the first. The model explorer opens on the list
+  the card asked about (`--initial-tab review --section metrics|entities|joins`, or
+  `--initial-tab pii`, whose columns can now be hidden there); the person decides the whole list
+  and presses **Save decisions**. The page posts to `serve_page.py --decisions`, a one-time helper
+  on `127.0.0.1` (random port, a token in the URL, one JSON post of at most 1 MiB from the page's
+  own origin, 30 minutes), which writes the decisions to a file and exits; the chat applies them
+  with the same commands a card uses (`parse_model_feedback.py` and `sm curate` for the explorer,
+  `sm add-example` / `sm remove-example` / `sm seed-validate` for the examples), signed as the
+  saved sign-off identity, which the page shows and cannot change, and says back what changed in
+  one line. Nothing is copied or pasted. A remote or SSH session, or a helper that can't start,
+  stays on the cards and says why. A page that only shows something keeps its banner, which now
+  says nothing on it is saved. The helper allows only the page's own scripts (by hash), gives a
+  post 10 seconds in all and serves at most 8 connections; what a page saved is checked before it
+  is applied (`parse_model_feedback.py --expect-profile`, the new `parse_examples_decisions.py`),
+  and neither a page nor its post can choose the signer. The password helper's credentials rewrite
+  no longer follows a link planted at its temporary file's name.
+
+- **A number is followed through every step of the query (#621).** A number computed in a CTE or a
+  subquery in FROM, or counted over rows a step filtered, read `undetermined` in the receipt's
+  `columns` section. The receipt now follows it to the SELECT that computes it — through a column a
+  step only passes on, through a per-row expression a step computes (`closed - opened AS days`),
+  through a one-row lookup step whose value a condition compares with — and collects the
+  restrictions on its rows from every step on the way, innermost first. A filter on a grouped
+  step's key outside the step is a restriction on its rows; any other condition after a step
+  counted is a `result_filters` entry. A WITH name binds by the scope gate's own rule. New output
+  item keys: `joins_not_declared` (a matched number counted through a join the model does not
+  declare, outer query included; a plain match is `restrictions == []` and
+  `joins_not_declared == []`), `built_from` (an aggregate over a per-group number that is a
+  metric, as in an average of a per-day total: the metric, the aggregate, the grouping; a declared
+  second-order metric with that grain and aggregate is matched instead), and `reason` (why a number
+  is `undetermined`, in one fixed phrase: a recursive step, a pivot, row order, a UNION, a step
+  that groups or de-duplicates, numbers from different steps, `*`, an undeclared relation, an
+  unattributable column, nesting too deep, a sampled table, an unread binding, or several metrics
+  alike). `aggregate` now also counts a number computed in a step. When a statement names a
+  sensitive column, every value in a condition that reads a step's column (or an output alias, or
+  holds a subquery) is withheld, so a rename in a step cannot carry one out; a whole-row reference
+  (`CAST(c AS TEXT)`) has its values withheld whenever the model declares a sensitive column. Not
+  modelled, so `undetermined` with its reason: one step read through two references, a step
+  projecting a set-returning or unknown function (never a one-row lookup), a name a `WITH
+  RECURSIVE` sibling defined later could bind, and `DISTINCT ON`. A step body is entered once per
+  number, so steps that fan out stay linear. `joins_not_declared` lists are capped and charged to
+  the receipt's condition budget, a cut list counted on the section's marker.
+
+- **A metric matches only a number that read all its tables (#630).** The expression alone matched
+  `SUM(amount) FROM orders` to a metric declared on `payments`. A metric whose `source_tables` the
+  number did not all read is not its match, and `missing_tables` names the metric and the table. A
+  number that read an extra table can still match, with that table's joins and conditions shown;
+  of a one-table metric and its two-table twin, the twin wins when both tables were read.
+
+- **The joins, aggregates and tables sections read a WITH step by one rule (#204, #200, #462,
+  #429).** Each section answered "what does this name read" its own way, so one receipt could
+  describe one step two ways. Every section now binds a WITH name where it is written, by the scope
+  gate's rule, and a step stands for a declared table only when it hands that table back row for
+  row with every column under its own name. A join to such a step is reported as the join to the
+  table: `o → order_items` over `WITH o AS (SELECT * FROM orders)` reads `declared`, with a new
+  `resolves_to` key on the joins item (`orders → order_items`; null when nothing was resolved), the
+  same edge the aggregates section names, and a number counted through it no longer lists it in
+  `joins_not_declared`. A step that renames or computes a column no longer stands for its table in
+  the aggregates section either: one that renamed its join key read `not_multiplied` over a real
+  fan. A grouped step named like a declared table no longer borrows that table's relationships, so
+  a step grouped to the join key reads `not_multiplied` instead of a fan it does not have. A join
+  inside a step only downgrades the numbers of the query arms that read that step. A `tables` item
+  resolves its own reference by schema: `staging.orders` gets staging's row estimate and filters,
+  a schema-qualified table read beside a WITH of its name is the table, and an unqualified name the
+  model declares in two schemas borrows no row and is counted on the section's marker. A table
+  name told apart from a WITH of the same name only by quoting (`"orders"` beside `WITH orders`),
+  a table whose alias renames its columns (`orders AS t(customer_id, id)`), and a name a `WITH
+  RECURSIVE` sibling defined later may bind are read as neither the table nor the step in every
+  section: the number is `undetermined` with its reason, the join `undeclarable`, the table item
+  borrows no row. Which steps reach which query arms, and what each step stands for, are worked
+  out once per statement, and a statement's WITH bindings are kept on its own parse tree rather
+  than in one module-wide entry two threads evicted from each other.
+
+- **A receipt claims no more than it can show, from an audit of 100 real receipts.** Seven shapes
+  read as more than they were. A condition looser than AND (`a OR b`) is listed in brackets in
+  `restrictions`, `result_filters`, `missing_conditions` and `built_from`, since a reader joins
+  each list with AND. A condition line is bounded at 500 characters, link and join wording
+  included, and a cut backs out of a string or quoted name it ends inside (doubled quotes,
+  backslash escapes and T-SQL `[names]` understood) and closes every bracket it left open
+  (`(a OR b …)`), so a cut never reads as a different, complete condition. Each arm of a UNION is
+  its own item, matched (or not) on its own and keyed by the column it lands in; the right arm of
+  an EXCEPT or INTERSECT, which adds no rows, is never `matched`. A filter on a step's column is
+  listed over the tables the step reads, each substituted column named by its table (`WHERE
+  p.is_open` over `status = 'open' AS is_open` lists `orders.status = 'open'`), a grouping step's
+  key included; a number filtered on a value no condition over the tables can state, or that would
+  need a table the statement reads twice, a whole-row reference, a subquery naming the step, or
+  more than a bounded amount of text, is `undetermined`. A condition on a table reached by one of
+  several relationships the model declares between two tables names the one used, beside the
+  query's own join keys, once, with every condition reached through it (`only assets rows that
+  have a matching users row (on users.id = assets.assigned_to_id) via assets.assigned_to_id →
+  users.id: u.active = FALSE`), through a step too, and is `undetermined` when the join fits more
+  than one or is a comma join. A join that drops the counted rows with no partner is listed in table names,
+  never a step's or a query alias (`only orders rows that have a matching customers row (on
+  customers.id = orders.customer_id)`): a plain, INNER, NATURAL, or equated comma or CROSS join,
+  and an outer join whose optional side the number reads or a later inner join needs, whose own ON
+  conditions are then listed too; a join to a step lists what the step requires over its tables,
+  and a number joined to one whose join columns come from no one table is `undetermined`. A join
+  after a step counted is said that way among the result filters. The model records nothing
+  saying every row has a partner; a join between two of the metric's own tables is not listed. A
+  negation is shown as the most readable SQL it is (`x IS NOT NULL`, `x NOT IN (…)`, `a <> b`,
+  and `u.active = FALSE` for a column the model types boolean), and a subquery reading a step
+  shows the step's own SELECT, or is withheld whole when the step would carry a withheld value, is
+  recursive or nests too deep. `joins_not_declared` names tables, never a step's alias. Read
+  `undetermined`: a join key a step hands on renamed, arms matched BY NAME, an anti-join, an outer
+  join keyed by something other than a plain `=` or required beside a RIGHT join.
+
+- **A matched metric says which rows it was counted over (#656).** The receipt's `columns`
+  section compared an output column's expression with each metric's binding and nothing else, so
+  `COUNT(DISTINCT number) … WHERE state = 'open'` read `matched` to the metric counting every row,
+  with nothing saying it was one slice. A matched item now carries `restrictions` (the WHERE,
+  inner-join ON and the column's own FILTER or CASE conditions beyond the metric's own; `[]` means
+  the metric's whole definition) and `result_filters` (HAVING, QUALIFY). A metric's own condition is
+  compared as part of the match, so a curated `SUM(amount) FILTER (WHERE status = 'paid')` now
+  matches a statement filtering to paid rows, and a statement leaving that condition out carries
+  `missing_conditions` naming it; one filtering the same column another way reads
+  `computed_differently`. An outer join's ON condition is listed for a number that reads the joined
+  table, and a SEMI or ANTI join is listed as the join. Only a bare `column = column` between two
+  references counts as a join condition; anything else naming two tables is listed. A metric's own
+  condition counts only on a reference the number reads, so a self-join's other side never stands
+  for it. An applied declared default filter is not listed. Every value in a condition naming a
+  sensitive column reads `<withheld>`, as does every value in a condition holding a subquery when the
+  statement names a sensitive column anywhere. Each list shows ten conditions and the receipt one
+  hundred in all; the section's `undetermined` sentence counts the columns cut short. A number read
+  through a CTE or subquery, or from a sampled or time-travelled table, now reads `undetermined`
+  where it used to read `matched` with that filter unseen, and so does a number in a shape the check
+  does not model: a FULL join, a window over filtered rows, an outer-join condition its aggregate
+  lets NULL rows past, or two references whose names differ only by case. The receipt's echo bound also strips
+  invisible characters (zero-width, word joiner, byte-order mark, tag characters).
+
+- **Reference joins found on a ServiceNow warehouse exported as renamed views (#670).** A build of
+  such a warehouse (link columns ending `_sys_id`) found few of its joins: the preset knew only the
+  platform's own table names and keyed a reference field by name alone, so a field two classes point
+  at different tables was dropped. The build now finds the platform's dictionary tables in any
+  schema, renamed or not, maps each modelled view to its platform class, and proposes joins from the
+  dictionary, from parent classes and from a scan of link columns nothing explains. Every one is
+  checked on the data, within a cap. A declared join that checks out is written approved; one the
+  data confirms but the dictionary does not declare is written usable and unreviewed; only a
+  borderline match (70–95%), a column that fits two targets, or two links between the same pair goes
+  to the review list, with its reason. Renamed views also get descriptions and value labels. The
+  dictionary tables are read, never added to the model, and only when the model has the platform's
+  shape (a `sys_id` column) or `--preset` is given.
+
+- **Connect says what to have ready, then asks about the organisation and the source system first
+  (#673).** A before-you-start checklist opens `/agami-connect` and the README. The company and the
+  source system are the first two questions; they steer descriptions and switch on a named
+  product's metadata preset, and are never copied into the model as text. A fiscal year start given
+  up front is held and recorded after the build, so it is not asked again.
+
+- **Personal data the warehouse already protects (#675).** When the warehouse's own row- and
+  column-level security keeps people from personal values, `sm set-personal-data` records that as a
+  local build setting (not part of the deployed model). A build then clears the personal-data flags
+  it found, after every value read has run, keeps flags the model already had, and says so in one
+  line; `sm sensitive` reports the setting and the skills skip the personal-data question. The
+  card's last option now reads "Keep them queryable". Detection improves too: a request, ticket or
+  order number with phone-shaped digits is an identifier, a column that points at a person
+  (`assigned_user`, `opened_by`, `assigned_to`, `owner`) is flagged when its values look like names
+  or login ids, however often each one repeats, and `last_login` or `is_user` are not people. Such a
+  column never gets a value list unless every value is a code (Yes/No, "Created Date"), with the
+  setting on or off: the model files are not the warehouse.
+
+- **Review the open questions on a page that saves (#676).** `sm open-questions --all` lists every
+  open item, uncapped, ordered by how much it changes answers, together with the build's own guesses
+  to confirm: a code list it labelled alone, or a column it described alone (never one a person
+  signed). The page shows each question with its evidence and a choice of readings, "Ask each time"
+  or "Don't know"; a code list with the guess filled in; an unclear column with up to five sample
+  values. Saving applies one `sm curate` batch signed by the person who saved, and the file with
+  the sample values is deleted afterwards. Yes/No flags, plain numbers and codes that carry their
+  own label are no longer asked.
+
+- **Build progress you can see (#677).** Every progress line starts with its UTC time. A step that
+  writes nothing for a minute adds "waiting on the database for N min: …", and join checks log
+  "joins checked k/N", so a slow step no longer looks hung. Long builds open a live, read-only
+  progress page on `127.0.0.1` (batch n of N, stages, tables read, elapsed time); `sm introspect
+  --batch n/N` names the batch. Columns, keys and samples are read for up to four tables at once
+  (one at a time for a sign-in that prompts, such as a browser or MFA login) and folded in table
+  order, so the model is the same as a one-at-a-time build. A failing table or Ctrl-C cancels the
+  tables still queued.
+
+### Changed
+
+- **Receipts and schema replies say only whether a definition is approved, not who approved it.**
+  The `execute_sql` receipt's joins and metrics no longer carry `signed_off_by`, `signed_off_role`
+  or `signed_off_at` (nor does the copy the audit trail stores), and neither do the schema reply's
+  joins and metrics or the `sm context` / `sm bundle` payloads; `review_state` is unchanged. The
+  signer stays in the model files, curation, `sm history` and the model explorer.
+- **Connect no longer guesses how long a build takes.** The per-database time table and every
+  duration claim are gone from the connect skill; it says what the build does and reports progress
+  from the engine's own counts (`joins: checking 78 on the data`, `profiled 20/42 tables`).
+
+- **A bulk sign-off never signs an unseen item (#651).** "Approve all remaining", and "Approve
+  all" over more than the 15 rows its table shows, first list the items not yet shown and ask once
+  more. Each op of a bulk sign-off, on a card or the page's "Approve N", carries `"bulk": true`
+  into `curation_log.jsonl`.
+
+- **Building a model is about 7x faster.** Each statement the build sends ran in its own process
+  that imported the semantic-model runtime only to report that no model was loaded. The receipt
+  now answers "no model" first and looks the runtime up without importing it, so the bundled
+  sample builds in 9.1 s instead of 66.4 s (median of three, 181 statements), with the same
+  model. A missing runtime is still reported as missing. One cause changes: a runtime module
+  that is installed but raises when imported, on a call with no model, is now reported as "no
+  model" rather than "could not be built", because the module is no longer run to find out.
+
+- **"Ask me as you go" reaches the large tables and asks in business words (#672).** It skipped
+  every table above the size guard, so the busiest tables got no questions; it stopped at 12; it
+  offered readings no one would mean (a "completed" status that says the work failed); and some
+  questions named a table. A large table is now read on its recent rows (since the first of the
+  month three months back), the largest tables go first, every question is returned in order of
+  how much its readings' answers differ, a failure-like status is offered only as "also include",
+  and questions name rows by what they are. Cards come four at a time, each page with its evidence,
+  and the skill says which tables it did not check and which it read on recent rows. In the
+  `open-questions` output, `more` is gone and `windowed` is new.
+
+- **Connect cards ask business questions only (#674).** A card asks what the data means, in plain
+  words with an example. Safety flags, appending, batches and mapping thresholds are decided
+  conservatively and reported in one line, and a card never names a file or table without saying
+  what it is. Answers that come back the same for a whole column are confirmed in one line before
+  they are signed. The examples card reads "Mark them on a page (Recommended) / Review one by one /
+  Add my own / Keep all", and "Keep all" lists every example not yet seen before signing.
+
+- **Builds send far fewer statements.** A table's per-column reads (value lists, grain and key
+  checks, the placeholder scan) went one statement per column, each a new process and connection,
+  and on a view the view ran again each time. They now go up to 25 columns to a statement, falling
+  back to one column at a time when a combined read fails or times out. Columns of a type a database
+  cannot compare (CLOB, arrays, JSON) are still read alone.
+
+- **A view is sized with one capped count.** A view has no row estimate, so every cost guard read it
+  as small, and grain checks, value reads and overlap probes ran over the biggest views. A table the
+  catalog cannot size now gets one `COUNT` that stops at 5,000,001 rows; past that it is treated as
+  "at least 5,000,000", and a count that fails or runs out of time is treated as large. The model
+  page shows such a view as "≥ 5M", and the schema reply says "at least 5,000,000". A view whose
+  count failed is treated as large during the build but gets no size in the model, so the model page
+  says "size unknown" rather than claiming 5,000,000 rows.
+
+### Fixed
+
+- Suggested "average days" metrics keep the fraction of a day. Some warehouses, Redshift among them, average whole numbers to a whole number, so 2.7 days read as 2.
+- A table measured at 5,000,000 rows or more reads as "at least 5,000,000 rows" in the receipt and in what Claude is told about the table, not as one exact number.
+- No metric is suggested on a record key that was removed from the model.
+- The table picker no longer unticks a table that exists only in two backup or staging schemas. Each was named a copy of the other, so a default save left the table out.
+- **A receipt names a `GROUP BY 1` grouping by what it groups.** A number built from a metric per group (an
+  average of a per-day count) reported its grouping as `by: ["1"]`. A position is now read as the
+  expression it points at in that query's own select list; when it points at nothing, or the list
+  holds a `*`, `by` is null (the grouping could not be read) instead of a number.
+
+- **A running total over a metric is undetermined, not "not the agreed definition".** A window
+  calculation (`SUM(COUNT(*)) OVER (ORDER BY month)`, a share of a total, a `LAG`) came back
+  `unmatched` with no reason. What the window is computed over is now compared on its own: when
+  that is the metric, the item is `undetermined` and its reason names the window and the metric;
+  when it is not (another table, a missing condition, `COUNT(*)` for `COUNT(DISTINCT …)`), the item
+  says so exactly as the plain aggregate would. A plain aggregate is unaffected.
+
+- **A receipt says which link a join went through.** When the model declares several relationships
+  between the same two tables (two different people on one record), a declared join item now carries
+  `via`, the column(s) the join goes through, and `summary`, "<table> linked to <table> through
+  <column>". Both are null when there is one link, or when the links cannot be told apart by
+  their columns.
+
+- **A row count on a table whose rows repeat says so.** `COUNT(*)` (or a COUNT without DISTINCT)
+  over a table the model records as repeating each record on several rows, where the agreed metric
+  counts `COUNT(DISTINCT <key>)` on it, now carries the reason "counts rows; each record appears
+  several times on this table; the agreed metric counts each record once". Read from the repeat
+  fact a build writes on the table; without it the item is unchanged. Reconcile reports such a row
+  as open with that reason, never as a gap or a count by design.
+
+- **`sm examples --metric` works on its own.** The query skill names `--metric`, but the command
+  refused any call without `--query`. `--metric` alone now lists the examples tagged with that
+  metric (the most tags first); with neither flag the command says to give one.
+
+- **`sm suggest-metrics` proposes a count for a table whose rows repeat each record.** Introspection
+  measures the repeat and rightly leaves such a table without a one-column grain, but nothing was
+  then proposed on it, so the tables people ask about most often had no count. It now proposes a
+  distinct-record count on the measured record key (`COUNT(DISTINCT <key>)`), test-run like the
+  others, alongside the distinct-record flag rates; still no duration average over the repeats. A
+  table that holds each record once is unchanged.
+
+- **`sm enrich-metadata` reads a dictionary of any size it can, without a row cap from the caller.** The
+  skill told it to run under a 200,000-row cap, and a platform dictionary larger than that was refused
+  outright. The command now counts each metadata table first and reads it under a cap of that count
+  plus a margin, for that read alone; a table over 5,000,000 rows is refused with its count, never
+  read. Listing the catalog to find those tables is bounded the same way. The query-time cap is
+  unchanged, and the skill no longer asks for a number for this command.
+- **`sm introspect` says why the database couldn't be used.** A credentials profile missing its
+  password read every table, got no columns, and ended with "every name yielded zero columns. Check
+  the --tables list", pointing at shell quoting. A failure about the connection (missing
+  credentials, no driver, authentication, the network) now stops the run at the first statement
+  with the database's own message and exit code 2, instead of failing each table in turn (on a
+  network failure, each after its own timeout). A connection lost later in the build, while joins
+  are probed, stops it the same way before anything is written; one probe failing on its own
+  statement still only skips that probe. `sm discover` stops the same way, instead of advising an
+  explicit table list as if the catalog were locked down. Both commands also read the credentials
+  in the `--artifacts` folder they were given; they used whichever folder the pointer file named.
+
+- **A database that is connected but not built goes into the build, not the "Ask a question" card.**
+  With credentials saved and no model yet, `/agami-connect` showed the returning card and recommended
+  asking a question of a database with nothing built. `connect_resolve.py` now returns `next: build`
+  for that case, and the skill starts the build.
+
+- **A `.sql` file whose statement has a comment above it is read (#645).** The intake skipped it
+  as "not a SELECT", and split a statement on a `;` inside a string or a comment. The comment now
+  names the statement.
+
+- **The receipt no longer calls a metric written another way "not the agreed definition" (#655).**
+  `SUM(CASE WHEN p THEN x END)` beside a binding `SUM(x) FILTER (WHERE p)` was reported
+  `unmatched`. Spellings that give the same number on every input now match: FILTER and
+  `CASE WHEN … END` for SUM, AVG and COUNT (not MIN, MAX or DISTINCT, which compare text by
+  collation); `COUNT(*)`, `COUNT(1)` and `COUNT(CASE WHEN p THEN 1 END)`; an `ELSE 0` under
+  `COALESCE(…, 0)`; under a plain `GROUP BY`, `SUM(CASE WHEN p THEN 1 ELSE 0 END)` as a count and
+  `NULLIF(COUNT(*), 0)` as `COUNT(*)`; and the order of `AND` terms and `*` operands. Each was run
+  both ways on SQLite, DuckDB and Postgres. When a declared metric reads the same columns with the
+  same kind of aggregate but is still written differently, the column's status is the new
+  `computed_differently` ("not compared") instead of `unmatched`.
+
+- **Redshift builds found no tables (#668).** Since #588 the Redshift schema list filters on
+  `has_schema_privilege`, which the SQL guard refuses as a privilege probe, and the query was never
+  added to the build's allow-list of agami's own catalog reads. Every Redshift build reported "no
+  tables discovered" on a warehouse the login could read. The query is now on the list, matched by
+  fingerprint as before, so a statement an AI writes that calls the function is still refused, and a
+  hosted server still never takes `--build-profile`. A test now fails when any dialect's catalog read
+  would be refused and is missing from the list. When the guard refuses discovery's schema or table
+  list, discovery now fails with the rule and the workaround (an explicit `schema.table` list)
+  instead of reporting an empty catalog.
+
+- **A build in several batches checks only the new joins, and keeps what earlier batches found
+  (#669).** Each `introspect --append` batch re-checked every join in the model, so each batch took
+  longer than the last, and each one replaced the join candidates found before it, so a build could
+  report "0 joins found" while candidates existed. An append now checks only pairs that touch a
+  table it read; a table read again is re-tested; candidates are merged across batches. A table's
+  own key is no longer paired with another table's own key, and a generic id shared by several
+  tables counts as a reference only when it names the table it points at (`customer_id` →
+  `customers`). When the check cap stops the scan, the report and `join_candidates.json` name the
+  tables left unchecked, and the report shows candidates found beside joins written.
+
+- **The build no longer guesses three facts that change answers (#671).** A table that repeats each
+  record several times per key was modelled as one row per record, so every plain count was too
+  high. A table with no grain is now checked once, comparing its rows with its distinct keys (on
+  recent rows or a sample when it is large); a repeat becomes a caveat to count distinct keys, and
+  proposed metrics count distinct records. The fiscal year start is no longer written as January
+  unasked: it is asked on a card, January included, recorded once answered, and kept on a rebuild;
+  `sm set-fiscal-year --month N` sets it. Two amount columns in different units are recorded as each
+  column's unit, never as a per-question ambiguity. `datasource.yaml` gains
+  `fiscal_year_start_confirmed`; an older agami-core refuses a stored model that has it, so take
+  care rolling back past this release.
+
+- **A column named like a refused keyword is no longer refused (#492).** A column called `notify`,
+  `lock`, `set` or `into`, quoted, qualified (`t.notify`) or a plain item in the select list, was
+  refused as a write. It is now read as the column it is. `NOTIFY chan`, `LOCK TABLE`, `SET x` and
+  `SELECT … INTO` stay refused, and `SELECT INTO "from" FROM t`, which creates a table on Postgres
+  and Redshift, is refused too; write `t.into` or quote the name.
+
+- **Small fixes from a large build (#678).** Value labels from the platform's choice list match the
+  values a column holds ignoring case (`EMAIL` and `Email`). `sm describe-file` and `sm curate`
+  report what they applied under the same keys, so a successful write no longer reads as a no-op.
+  On Redshift, a read-only login gets row estimates in the table list, and a table with none says
+  "size unknown". A join from a record to its parent-class record on the same id is labelled
+  one-to-one, not many-to-one. `sm add` test-runs a derived metric's resolved SQL, not its
+  `{placeholder}`. `sm remove-example` resolves an `<area>/<question>` name to that area and reports
+  an example it skips.
+
+## [0.9.23] — 2026-11-17
+
+### Added
+
+- **Microsoft sign-in for personal accounts.** `AGAMI_OIDC_MICROSOFT_TENANT=consumers` lets
+  personal Microsoft accounts sign in, for a server anyone may use. A token is accepted only when
+  its `tid` is Microsoft's personal-accounts tenant, and the address is then treated as proven
+  (`require_email_verified` is true). `common` and `organizations` stay refused, and a tenant id
+  behaves as before. `Provider` gains `pinned`, false only on `consumers`, so a caller can refuse
+  role or group claims from it. The admin Microsoft sign-in needs a pinned tenant.
+
+- **Cards name things in words, show an example's SQL, and offer the full view.** A card asked
+  "What currency is `widgets.price` in?"; it now asks about "the Price column on Widgets". `sm
+  suggest-units`, `sm set-units`, `sm sensitive` and placeholder findings give each column a
+  `label`, `sm suggest-metrics` gives `flag_rates.labels`, and `sm review-items` gives each item a
+  `plain_name`, so every card uses the same words (question-cards rule 3b). An example's sign-off
+  card shows its SQL in the preview, as a metric's does. The sign-off, examples and summary cards
+  offer **Show the full view**, which had to be typed in "Other" before.
+
+- **Onboarding asks for context on cards.** Right after connecting, three cards: the company
+  (once per deployment, or drafted from the database), what the person can share (definitions or a
+  semantic layer, the questions people ask, report SQL or dashboards), and the database's one line.
+  The questions become examples checked with the rest; the reports go to agami-reconcile after the
+  build.
+
+- **Charts drawn in the chat.** "Show as a chart" on the answer card now draws horizontal bars as
+  text in the chat (`scripts/text_chart.py`), from the same sections file the HTML chart reads, so
+  the bars, the table and the page agree. The HTML report is the full view, served only when asked.
+
+- **Read-only full views.** Every page renderer takes `--read-only`, and the skills pass it: the
+  page's change controls and its copy-and-paste dialog are hidden and a banner says to decide on
+  the cards. The password page lists the host, port, database and user it is for.
+
+- **Cards answer questions.** A question typed in "Other" ("show me the SQL", "why?") is answered
+  and the same card asked again (question-cards rule 5a); a value to type, such as the sign-off
+  email, is asked for in the question rather than offered as an option.
+
+- **`scripts/serve_page.py`: an agami page served from localhost for a short while.** It serves
+  one HTML file and the web assets beside it on `127.0.0.1` at a random port, prints
+  `{"url": "http://localhost:<port>/<name>"}`, and exits when its time is up (`--minutes`, 30 by
+  default). It refuses a request whose Host is not its own address. Every skill's optional full view
+  (the model explorer, the table picker, the reconcile pages, the chart) is now served this way
+  instead of opened as a `file://` page, which the Desktop Code tab's built-in browser shows as a
+  frozen snapshot when the file sits outside the project folder.
+
+- **Database passwords in the OS credential store on macOS and Windows.** A credentials-file
+  profile can hold `password = keyring:agami/<profile>`, which agami resolves from Keychain or
+  Credential Manager when it connects (`sm install` adds the `agami-core[keyring]` extra on those two
+  systems). A new one-time local page, `scripts/connect_helper.py`, takes the password on `127.0.0.1`
+  and stores it there, so it never reaches the chat, a command line or a plain-text file. Its refusals
+  carry a machine-readable `reason`, a missing database driver is reported as `missing_driver` with the
+  package to install, and a run that fails or is stopped removes what it stored. `setup_pgauth.py`
+  never writes such a profile's password to `.pgpass` / `.mysql.cnf`. Plain-text profiles work as before.
+  The password goes only to Keychain or Credential Manager themselves, never to another keyring
+  backend such as `keyrings.alt`'s plain-text file. `connect_helper.py --replace` changes a saved
+  password and puts the old one back if the new one does not connect; a non-UTF-8 credentials file
+  is refused as `unreadable_credentials`, and a submit after the page expired gets a 404.
+
+- **`organization.yaml` may carry `written_by` and `rewrite_needs` (#635).** These keys record
+  which agami-core wrote the file and the oldest one allowed to rewrite it. agami-core 0.9.22 and
+  older refuse to load an `organization.yaml` with keys they do not know, so a core that wrote them
+  would break every older one. This release accepts the keys and keeps them on a rewrite, but does
+  not write them yet; a later release will, once no supported core predates this one.
+- **`sm curate` can reject prompt examples in the same ops file as model edits (#608).**
+  `{"op": "reject", "kind": "example", "area": "<area>", "question": "<question>"}` rejects that
+  example as `sm remove-example` does (kept for audit, dropped from the runtime ranker) and is part
+  of the batch: a batch that fails validation or errors undoes the example change too. An unknown
+  area or a question that matches nothing is skipped with a reason; any other op on an example is
+  refused.
+
+### Changed
+
+- **Every agami decision is a question card in the chat; no page opens on its own and nothing is
+  pasted back.** agami-connect, agami-model, agami-query, agami-reconcile, agami-save-golden and
+  agami-eval used to open an HTML page and wait for a block the person generated there and pasted
+  into the chat. Each now shows the result as a short table in the chat and asks with Claude's own
+  question cards (AskUserQuestion): picking tables, the connection fields, signing off definitions
+  one by one or all at once, hiding personal-data columns, keeping the seed examples, the answer
+  card after a query, the reconcile intake, mismatches and keep offer, a golden import. The rules
+  are in `shared/question-cards.md`. The pages stay as an optional "Show the full view", served
+  from localhost, and a block pasted from one is still accepted. Where the card tool is missing
+  (`claude -p`), the same question is asked as a numbered list. `tests/test_skills_no_paste_back.py`
+  fails if a skill's default path opens a page or waits for a paste again.
+
+### Removed
+
+- **The table-picker page.** `sm discover` writes only the inventory (`--out` is accepted and
+  ignored); tables, a schema's list, a table's columns and columns to leave out are all handled in
+  the chat (`inventory_summary.py --show` and `--check-columns`). `render_prune.py`,
+  `prune-template.html` and `parse_prune_block.py` are gone.
+
+### Fixed
+
+- **Rebuilding a model keeps `datasource.yaml` keys this agami-core does not know (#589).**
+  Re-introspection and applying a model spec rewrote `datasource.yaml` from the fields this core
+  reads, so a top-level key written by a newer agami-core was deleted from disk without a word. Those
+  keys are now carried over verbatim, so the newer core that wrote them can still read them.
+- **DuckDB's `COLUMNS()` is refused like `SELECT *` (#615).** `SELECT COLUMNS('.*') FROM orders`
+  picks columns by pattern when it runs, so it returned columns the model excludes, and neither the
+  star ban nor column scope saw them. `COLUMNS()` anywhere in a statement (projection, aggregate,
+  `WHERE`, subquery) is now refused under `select_star` with the same "name each column" fix. So is
+  a `*` passed to any call but `COUNT`, such as Snowflake's `OBJECT_CONSTRUCT(*)`, Oracle's
+  `JSON_OBJECT(*)` or Databricks' `struct(*)`, which expand to every column the same way.
+
+- **Things found in live onboardings of real databases.** Joins on same-named natural keys
+  (`cds_code` → `schools.cds_code`) are inferred, so a warehouse keyed on codes no longer gets 0
+  joins. An empty database is said before the build goes on. `sm add --profile` runs each metric's
+  SQL over zero rows and writes nothing if one fails. A metric wrapped in `ROUND(…)` still matches
+  its definition on the receipt. A connection failure names what to check (the user, the host,
+  the database). A bare `name` on a table of things is not flagged as personal.
+
+- **Review fixes to the question-card onboarding.** A person's `full_name`, `first_name` or
+  `last_name` is personal data on every table again (`event_attendees`, `store_orders`), and a
+  table with a people word in its name never counts as a table of things; `order_status.name` is
+  no longer listed, as plural words such as `status` are singularized properly. The reconcile
+  intake, the reconcile report and the golden-datasets page no longer ask for a pasted block from
+  a read-only page; decisions stay on the cards, and golden datasets gain a `Change` card. A
+  read-only page keeps its filter chips, "Show all" / "Clear filters", pagination and SQL copy
+  button, hiding only the controls that change something. A same-named key joins the table it
+  names, not the first in catalog order (`scores.cds_code` → `schools`, not `school_profile`); a
+  tie proposes nothing, generic names such as `code` are not matched, and one shared value is not
+  enough. The chat chart no longer crashes on empty data or a NaN value. The table-pick card reads
+  `db.schema.table` and quoted names in shared SQL, no longer flags `test_results` or
+  `temp_readings` as staging, and recommends dropping staging and backups only when every flagged
+  table copies another. `sm add --profile` reports an unreachable database as one connection
+  error, not as every metric's SQL failing, keeps a trailing `--` comment from swallowing the
+  `FROM`, and resolves a metric's source table by schema. Columns typed in "Other" on the table
+  card are left out whatever the table answer.
+
+- **The model explorer no longer says an unsigned metric is refused.** It is answered with a
+  warning until signed off, as the runtime does. The page fills "Sign off as" from the identity
+  saved in `local/.config`, and opens Review on the sub-tab that has items.
+
+- **Product, plan and category names are no longer listed as possible personal data.** A bare
+  `name` on a table of things is left out of the suspected tier when the table is known; names that
+  may be a person's still are.
+
+- **The chart page loads nothing from the network.** `chart-template.html` loaded Chart.js from
+  `cdn.jsdelivr.net`, which broke the no-egress rule and drew no chart offline. The library now
+  ships in `shared/vendor/` and `render_chart.py` inlines it, so a chart is one self-contained file.
+
+- **A stale `AGAMI_PROFILE` is named, not read as "no model yet".** The variable wins over
+  `.config`'s active database, so one left set to a database with no model (say `main`) pointed
+  every skill at nothing, and the skills offered to connect a database again. `connect_resolve.py`
+  now reports an `env_profile_has_no_model` anomaly naming the variable, the database and the
+  databases that have a model, when at least one does, and the skills say that in one line and stop.
+
+- **Skill commands now use the plugin root Claude Code fills in, not an `AGAMI_PLUGIN_ROOT` nothing
+  sets.** Every skill ran `bash "$AGAMI_PLUGIN_ROOT/scripts/py" …`, but a Claude Code session (CLI or
+  the Desktop Code tab) has no such variable in its Bash environment, so the first command of each
+  skill failed or Claude had to improvise a path. Skills now write `${CLAUDE_PLUGIN_ROOT}`, which
+  Claude Code replaces with the plugin's absolute path when the skill loads. The shared docs, which
+  Claude reads without that substitution, say `<plugin_root>` and tell Claude to write the real path
+  its skill showed. The `py` and `sm` launchers still export `AGAMI_PLUGIN_ROOT` for the scripts they
+  start, and `check_statement.py`'s "agami-core is missing" message now names the real path of `sm`. `tests/test_skill_plugin_root.py` fails if a skill goes back to the unset variable or names a
+  path under the plugin root that does not exist.
+
+- **The built wheel ships `credential_store`.** It was missing from `py-modules`, so an installed
+  (non-editable) agami-core could not import `execute_sql`. A test now checks every top-level module
+  reaches the wheel.
+
 ## [0.9.22] — 2026-11-05
 
 ### Changed

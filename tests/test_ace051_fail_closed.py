@@ -215,10 +215,14 @@ def test_a_db_load_failure_leaks_nothing_into_the_refusal(tmp_path, monkeypatch,
     monkeypatch.setenv("AGAMI_DB_URL", "postgres://user:pw@127.0.0.1:1/nope")  # unreachable → raises
     monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path / "no_disk"))  # no disk model either
 
+    monkeypatch.setattr(execute_sql, "_STORE_RETRY_DELAY_S", 0)
+
     _, verdict = execute_sql._model_safety("SELECT id FROM orders", "acme", None)
 
     refusal = _refusal(verdict)
-    assert refusal.rule == guardrail.RULE_MODEL_UNAVAILABLE
+    # An unreachable store is `store_unavailable` since launch review I2: it says nothing about
+    # whether a model is deployed. Still fail-closed, still silent, still leak-free.
+    assert refusal.rule == guardrail.RULE_STORE_UNAVAILABLE
     _silent(capsys)  # nothing written at all — the limit case of "one clean object"
     # No connection details leaked — checked against the whole serialized refusal, so it covers the
     # authored remediation this branch gained as well as the detail it already had.

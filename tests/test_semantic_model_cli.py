@@ -1247,6 +1247,8 @@ def test_suggest_units_finds_money_columns(tmp_path):
     assert ("orders", "total") in names            # numeric + money-named
     assert ("order_items", "qty") not in names      # a count, not money
     assert all(c["column"] != "id" for c in cols)   # ids excluded
+    # the currency card names the column in words, not as `orders.total`
+    assert next(c for c in cols if c["column"] == "total")["label"] == "Total on Orders"
 
 
 def test_suggest_units_suggests_the_unit_a_name_states(tmp_path):
@@ -1271,6 +1273,27 @@ def _model_with_pending(root: Path) -> None:
         "relationships": [{"from_table": "order_items", "from_column": "order_id",
                            "to_table": "orders", "to_column": "id", "relationship": "many_to_one",
                            "confidence": "inferred", "review_state": "unreviewed"}]}))
+
+
+def test_card_text_fields_name_things_in_plain_words(tmp_path):
+    """A card read "What currency is `widgets.price` in?". The commands whose output becomes
+    card text carry each thing's name in words, next to the identifier the op needs."""
+    _model_with_pending(tmp_path)
+    items = json.loads(_run(["review-items", str(tmp_path), "--scope", "all"])[1])
+    plain = {it["kind"]: it["plain_name"] for it in items}
+    assert plain["metric"] == "Order count"
+    assert plain["relationship"] == "Order items to Orders by Order ID"
+    assert {it["name"] for it in items} >= {"order_count"}      # the identifier is still there
+
+    plan = json.loads(_run(["set-units", str(tmp_path), "--currency", "USD"])[1])["planned"]
+    assert {p["label"] for p in plan} >= {"Total on Orders"}
+
+    path = tmp_path / "subject_areas" / "s" / "tables" / "orders.yaml"
+    t = yaml.safe_load(path.read_text())
+    t["columns"].append({"name": "contact_email", "type": "string", "sensitive": True})
+    path.write_text(yaml.safe_dump(t))
+    sens = json.loads(_run(["sensitive", str(tmp_path)])[1])
+    assert [c["label"] for c in sens["columns"]] == ["Contact email on Orders"]
 
 
 def test_approve_queue_signs_off_all_pending(tmp_path):
@@ -1454,3 +1477,33 @@ def test_add_refuses_a_cross_cutting_item_that_breaks_the_model(tmp_path):
     assert not res.validated and res.errors and not res.applied
     assert not (tmp_path / "cross_subject_area_metrics.yaml").exists()
     assert (tmp_path / "datasource.yaml").read_text() == before
+
+
+def test_describe_file_and_curate_report_the_same_count_keys(tmp_path):
+    """#678: `describe-file` said `described`, `curate` said `applied`, so a reader checking one
+    key on the other's output read a successful write as a no-op. Both now carry `applied` (the
+    list) and `applied_count`; `described` stays for existing readers."""
+    _model(tmp_path)
+    tsv = tmp_path / "desc.tsv"
+    tsv.write_text("orders.total\tTotal order value\n")
+    rc, out = _run(["describe-file", str(tmp_path), "--file", str(tsv)])
+    d = json.loads(out)
+    assert rc == 0 and d["described"] == 1 and d["applied_count"] == 1, d
+    assert len(d["applied"]) == 1 and d["validated"] is True, d
+
+    ops = tmp_path / "ops.json"
+    ops.write_text(json.dumps([{"op": "edit", "kind": "table", "area": "s", "name": "orders",
+                                "column": "total", "field": "description",
+                                "value": "Order total"}]))
+    rc, out = _run(["curate", str(tmp_path), "--ops-file", str(ops)])
+    c = json.loads(out)
+    assert rc == 0 and c["applied_count"] == len(c["applied"]) == 1, c
+
+
+def test_describe_file_with_no_match_reports_zero_under_both_keys(tmp_path):
+    _model(tmp_path)
+    tsv = tmp_path / "desc.tsv"
+    tsv.write_text("nosuch.col\tNothing\n")
+    rc, out = _run(["describe-file", str(tmp_path), "--file", str(tsv)])
+    d = json.loads(out)
+    assert rc == 0 and d["described"] == 0 and d["applied_count"] == 0 and d["applied"] == [], d

@@ -31,13 +31,20 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from . import build_settings as BS
+from . import failure_kinds as FK
+from . import introspect as INTRO
 from . import loader as L
+from . import metadata_sources as MS
+from . import platform_joins as PJ
 from . import runtime as RT
 from . import validator as V
+from .plain_names import column_label, distinct_labels
 
 
 def _print_json(obj) -> None:
@@ -48,7 +55,19 @@ def _print_json(obj) -> None:
 def _read_json_file(path: str) -> Any:
     """Read a command's JSON input, or stop with a JSON error naming the RESOLVED path. A traceback
     on stdout (a relative path that didn't resolve where the caller thought, a half-written file)
-    read as "nothing to apply" to a skill parsing the output, so it went on as if the call had worked."""
+    read as "nothing to apply" to a skill parsing the output, so it went on as if the call had worked.
+    Under the scratch-only guard (`AGAMI_SCRATCH_ONLY=1`) the file must be one of agami's scratch
+    files (semantic_model/scratch.py)."""
+    from . import scratch
+    if scratch.guarded():
+        try:
+            data = scratch.read_scratch(path, scratch.INPUT_CAP, engine_ok=True)
+            return json.loads(data.decode("utf-8"))
+        except scratch.NotScratch as exc:
+            _print_json({"error": str(exc)})
+        except ValueError as exc:
+            _print_json({"error": f"could not read JSON from {path}: {exc}"})
+        raise SystemExit(2)
     p = Path(path).expanduser()
     try:
         with open(p, encoding="utf-8") as fh:
@@ -58,6 +77,28 @@ def _read_json_file(path: str) -> Any:
     except (OSError, ValueError) as exc:
         _print_json({"error": f"could not read JSON from {p.resolve()}: {exc}"})
     raise SystemExit(2)
+
+
+def _read_text_file(path: str) -> str:
+    """A person's free text from a file the skill wrote with its Write tool, verbatim (UTF-8) minus one
+    trailing newline. Free text never goes on the command line: a quote, `$` or `;` in a company name
+    or a question would be read by the shell, and escaping it changed the person's words.
+
+    Only one of agami's scratch files, always (semantic_model/scratch.py): this text is saved into
+    the org record and datasource.yaml, so a call pointed at any other file would copy it there."""
+    from . import scratch
+    try:
+        text = scratch.read_scratch(path, scratch.TEXT_CAP).decode("utf-8")
+    except scratch.NotScratch as exc:
+        _print_json({"error": str(exc)})
+        raise SystemExit(2)
+    except ValueError as exc:
+        _print_json({"error": f"could not read text from {Path(path).resolve()}: {exc}"})
+        raise SystemExit(2)
+    for end in ("\r\n", "\n"):
+        if text.endswith(end):
+            return text[: -len(end)]
+    return text
 
 
 def _utc_now_iso() -> str:
@@ -152,12 +193,36 @@ def cmd_context(args) -> int:
     return 0
 
 
+def _within_model(handler):
+    """Run `handler` with every file read held inside `args.root`, links resolved (OutsideModel
+    otherwise). For the verbs the plugin's permission hook (scripts/approve_own_calls.py, VERBS)
+    runs with no prompt: the hook checks only the folder a call names, and the model can name more."""
+    def run(args) -> int:
+        with L.contained(args.root):
+            return handler(args)
+    run.within_model = True
+    run.__name__ = handler.__name__
+    run.__doc__ = handler.__doc__
+    return run
+
+
+def _reads_no_file(handler):
+    """Mark `handler` as safe for the hook's approved path the way `_within_model` does, for a verb
+    that takes no model folder and opens no file (`batch-id`): every read it makes is inside the
+    model because it makes none. `sm` runs an approved verb only when its handler carries the mark,
+    so without it the verb would stop with the install step on a library that is current."""
+    handler.within_model = True
+    return handler
+
+
+@_within_model
 def cmd_bundle(args) -> int:
     org = L.load_datasource(args.root)
     _print_json(L.get_subject_area_bundle(org, args.area))
     return 0
 
 
+@_within_model
 def cmd_areas(args) -> int:
     org = L.load_datasource(args.root)
     _print_json(RT.list_subject_areas(org))
@@ -203,9 +268,9 @@ def cmd_set_org(args) -> int:
     # carries more than just its org_id. Only the flags passed are updated; others are left as-is.
     from . import org_record as OR
 
-    record = OR.set_org_fields(
-        args.artifacts_dir, name=args.name, description=args.description
-    )
+    name = _read_text_file(args.name_file) if args.name_file else args.name
+    description = _read_text_file(args.description_file) if args.description_file else args.description
+    record = OR.set_org_fields(args.artifacts_dir, name=name, description=description)
     _print_json(
         {"org_id": record.org_id, "name": record.name, "description": record.description}
     )
@@ -213,6 +278,9 @@ def cmd_set_org(args) -> int:
 
 
 def cmd_examples(args) -> int:
+    if not args.query and not args.metric:
+        print("examples: give --query or --metric (or both)", file=sys.stderr)
+        return 2
     examples = L.list_prompt_examples(args.root, args.area)
     org = None
     if args.metric:
@@ -220,8 +288,14 @@ def cmd_examples(args) -> int:
             org = L.load_datasource(args.root)
         except Exception:  # noqa: BLE001 - an unreadable model only costs the selector resolution
             org = None
-    matches = RT.get_prompt_examples(args.query, examples, top_k=args.top_k, metrics=args.metric,
-                                     org=org, area=args.area)
+    if not args.query:
+        # By metric alone: the examples tagged with any of them, the most tags first. With no
+        # question there is nothing to rank the rest by, so they are left out.
+        wanted = RT.metric_tags([str(m) for m in args.metric], org)
+        examples = [ex for ex in examples
+                    if RT.example_metric_hits(ex, wanted, ex.get("area") or args.area)]
+    matches = RT.get_prompt_examples(args.query or "", examples, top_k=args.top_k,
+                                     metrics=args.metric, org=org, area=args.area)
     _print_json(
         {
             "high_confidence": RT.is_high_confidence(matches),
@@ -466,6 +540,7 @@ def cmd_filter_values_judge(args) -> int:
     return 0
 
 
+@_within_model
 def cmd_review_queue(args) -> int:
     from . import curate
     org = L.load_datasource(args.root)
@@ -473,9 +548,12 @@ def cmd_review_queue(args) -> int:
     return 0
 
 
+@_within_model
 def cmd_review_items(args) -> int:
     from . import curate
-    org = L.load_datasource(args.root, include_rejected=True)
+    # Only the full curation view shows hidden entries; every sign-off scope is the served model's,
+    # so its count equals `sm review-queue`'s and what hangs off a hidden table is left out.
+    org = L.load_datasource(args.root, include_rejected=args.scope == "all")
     _print_json(curate.all_items(org, scope=args.scope, root=args.root))
     return 0
 
@@ -496,12 +574,13 @@ def cmd_curate_gate(args) -> int:
     from . import curate
     org = L.load_datasource(args.root, include_rejected=True)
     pii = curate.sensitive_columns(org).get("count", 0)
-    preseed = len(curate.all_items(org, scope="preseed"))
+    preseed = len(curate.all_items(L.load_datasource(args.root), scope="preseed"))
     _print_json({"pii_count": pii, "preseed_count": preseed,
                  "should_open_explorer": pii > 0 or preseed > 0})
     return 0
 
 
+@_within_model
 def cmd_model_tree(args) -> int:
     from . import curate
     org = L.load_datasource(args.root, include_rejected=True)
@@ -509,13 +588,270 @@ def cmd_model_tree(args) -> int:
     return 0
 
 
+def _progress_line(raw: str) -> dict:
+    """One progress-log line as a person's line, with an 8-cell bar drawn from its own counts,
+    rounded down so the bar is full only at the end. Never an estimate: no count, no bar."""
+    from . import steps
+    parsed = steps.parse_progress(raw)
+    if not parsed:
+        # Posted as is (`then`: "Post `line`"), so a line the engine didn't phrase is quoted like
+        # other model text (a tampered log's `# …` must not render as a heading), and a failure's
+        # reason (the database's or the model's words) is quoted with the longer failure cap.
+        from .say_text import one_line, quoted
+        waiting = steps.WAITING.match(raw)
+        if waiting:
+            return {"line": f"Waiting on the database for {one_line(waiting.group(1))}: "
+                            f"{quoted(waiting.group(2))}", "done": False, "failed": False}
+        if raw.startswith("failed:"):
+            reason = quoted(steps.strip_paths(raw[len("failed:"):].strip()), steps.FAILURE_CAP)
+            return {"line": f"The build didn't finish: {reason}", "done": False, "failed": True}
+        return {"line": quoted(raw), "done": False, "failed": False}
+    m, phrase, unit = parsed
+    if unit:
+        n, total = int(m.group(1)), int(m.group(2))
+        filled = (8 * n) // total if total else 0
+        bar = "▰" * filled + "▱" * (8 - filled)
+        return {"line": f"{phrase} {bar} {n}/{total} {unit}", "n": n, "total": total,
+                "done": False, "failed": False}
+    return {"line": phrase.format(*m.groups()), "done": raw.startswith("done:"), "failed": False}
+
+
+@_within_model
+def cmd_progress(args) -> int:
+    """The build's latest progress line, ready to post, from <root>/.introspect/progress.log.
+
+    With --wait N it returns as soon as the log moves on, or after N seconds. A skill loops on it
+    while the build runs in the background: each call is a pre-approved `sm` command that keeps the
+    turn open, and a turn that ends mid-onboarding loses the skill's pre-approvals, so every later
+    command would stop for permission."""
+    from . import steps
+    attempt_at = steps.attempt_started_at(Path(args.root))
+
+    def last() -> str:
+        return steps.attempt_progress_line(Path(args.root), attempt_at)
+
+    start = last()
+    deadline = time.monotonic() + max(0.0, args.wait)
+    current = start
+    # A finished or failed log won't move on, so waiting on it would only stall the skill's loop.
+    while args.wait and current == start and not current.startswith(("done:", "failed:")) \
+            and time.monotonic() < deadline:
+        time.sleep(0.5)
+        current = last()
+    # The compact step list rides along only when it moved since `sm steps` or `sm progress` last
+    # printed it, so each poll is one call, and `then` says whether to refresh the task list.
+    root = Path(args.root).expanduser()
+    view = steps.compact(steps.onboarding_steps(root))
+    listed = view["list"]
+    shown = _progress_line(current) if current else {"line": "", "done": False, "failed": False}
+    before = steps.read_printed(root)
+    steps.remember_printed(root, before, {"list": listed, "line": shown["line"]})
+    # Nothing is remembered for a folder that doesn't exist yet, and its list is the fresh one every
+    # time (`sm steps` prints it): reporting it as moved would ask for a refresh on every poll.
+    list_changed = root.is_dir() and before.get("list") != listed
+    # A failure is not posted from here: `sm steps` says it as its problem, and saying it in both
+    # places posted it twice.
+    line_new = bool(shown["line"]) and not shown["failed"] and before.get("line") != shown["line"]
+    out: dict[str, Any] = {**shown, "started": bool(current)}
+    if current:
+        out["changed"] = current != start
+    if list_changed:
+        out["list"] = listed
+    out["list_changed"] = list_changed
+    # A problem on the list (a build killed with no `failed:` line) ends the build too: its log
+    # never moves on again, so "call this again" would loop for ever.
+    ended = shown["done"] or shown["failed"] or bool(view["problem"])
+    out["then"] = steps.progress_next(line_new, list_changed, ended)
+    _print_json(out)
+    return 0
+
+
+@_reads_no_file
+def cmd_batch_id(args) -> int:
+    """Print `{"batch": "<YYYYMMDD-HHMMSS>-<4 hex>"}`: a stamp the skill puts in the names of one
+    page's scratch files (the page, its items, the decisions it saves). Without it a file left by an
+    earlier run (a reintrospect, a sample rebuild, another database with the same area name) reads as
+    this run's, and a Write onto a file Claude hasn't read in this session fails. The random part
+    keeps two pages started in the same second apart."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    _print_json({"batch": f"{stamp}-{os.urandom(2).hex()}"})
+    return 0
+
+
+def cmd_choose_folder(args) -> int:
+    """Save the person's chosen artifacts folder (the pointer) before init-local sets it up. See
+    semantic_model/local_setup.py."""
+    from . import local_setup as LS
+    try:
+        _print_json(LS.choose_folder(args.artifacts_dir))
+    except LS.SetupRefused as exc:
+        _print_json({"error": str(exc)})
+        return 2
+    return 0
+
+
+def cmd_init_local(args) -> int:
+    """Set up `<artifacts_dir>/local/` (0700), its scratch folder and `.gitignore`; `--sample` also
+    writes the sample's credential for promote_credentials.py. See semantic_model/local_setup.py."""
+    from agami_paths import NotPrivate
+
+    from . import local_setup as LS
+    try:
+        _print_json(LS.init_local(args.artifacts_dir, sample=args.sample))
+    except (LS.SetupRefused, NotPrivate) as exc:
+        _print_json({"error": str(exc)})
+        return 2
+    return 0
+
+
+def cmd_set_config(args) -> int:
+    """Merge checked fields into `<artifacts_dir>/local/.config` (0600). See local_setup.py."""
+    from agami_paths import NotPrivate
+
+    from . import local_setup as LS
+    try:
+        _print_json(LS.set_config(args.artifacts_dir, tier=args.tier,
+                                  active_profile=args.active_profile, python3=args.python3,
+                                  tools=args.tool, identity_file=args.identity_file))
+    except (LS.SetupRefused, NotPrivate) as exc:
+        _print_json({"error": str(exc)})
+        return 2
+    return 0
+
+
+@_within_model
+def cmd_steps(args) -> int:
+    """The onboarding step list read from disk, after applying any --mark: by default the compact
+    list the skill copies as is, `--full` the whole dict (ids, labels, counts, timeline path).
+    Every mark is checked before any is written, so a bad one leaves the timeline as it was."""
+    from . import steps
+    if not str(args.root).strip():
+        # An unset "$ROOT" arrives as "": it would put a timeline in the working directory.
+        print("sm steps: the database folder is empty; pass <artifacts_dir>/<profile>",
+              file=sys.stderr)
+        return 2
+    try:
+        marks = [steps.parse_mark(spec) for spec in args.mark]
+    except ValueError as exc:
+        print(f"sm steps: {exc}", file=sys.stderr)
+        return 2
+    try:
+        for step_id, status in marks:
+            steps.mark(Path(args.root), step_id, status)
+    except ValueError as exc:
+        print(f"sm steps: {exc}", file=sys.stderr)
+        return 2
+    root = Path(args.root).expanduser()
+    result = steps.onboarding_steps(root)
+    listed = steps.compact(result)["list"]
+    before = steps.read_printed(root)
+    changed = before.get("list") != listed
+    said = steps.steps_next(changed, result["problem"], before.get("problem"),
+                            model_written=result["model_written"] and not marks)
+    # The problem is remembered as said: it is said once, not on every call while it lasts.
+    steps.remember_printed(root, before, {"list": listed, "problem": result["problem"]})
+    # `--full` carries `list` too, so every `then` ("update the task list from `list`") reads right.
+    view = {**result, "list": listed} if args.full else steps.compact(result)
+    _print_json({**view, "changed": changed, **said})
+    return 0
+
+
+def _steps_refresh(root: Path) -> dict:
+    """`{"list": …}` when this model is being onboarded (it has a step timeline) and the step list
+    now reads differently from the one last printed, else {}. A command that changes a count the
+    list shows carries it, so the task list is refreshed where the count changed: a live run's list
+    read "2% described" while the chat said 82%, and "11 examples" after one was dropped."""
+    from . import steps
+    root = Path(root).expanduser()
+    if not (root / ".introspect" / "timeline.jsonl").is_file():
+        return {}
+    try:
+        listed = steps.compact(steps.onboarding_steps(root))["list"]
+    except Exception:  # noqa: BLE001 — the list is a view: a command never fails over it
+        return {}
+    before = steps.read_printed(root)
+    if before.get("list") == listed:
+        return {}
+    steps.remember_printed(root, before, {"list": listed})
+    return {"list": listed}
+
+
+def _with_refresh(out: dict, root: Path) -> dict:
+    """`out` with the step list when it changed, and the instruction to show it added to `then`."""
+    from . import steps
+    fresh = _steps_refresh(root)
+    if not fresh:
+        return out
+    then = out.get("then")
+    return {**out, **fresh, "then": (then + steps.THEN_AND_UPDATE) if then else steps.THEN_UPDATE}
+
+
+@_within_model
+def cmd_summary(args) -> int:
+    """The onboarding's closing summary as markdown, ready to post as printed; `--json` wraps it
+    with the overview's totals."""
+    from . import summary
+    result = summary.onboarding_summary(Path(args.root))
+    if args.json:
+        _print_json(result)
+    else:
+        sys.stdout.write(result["markdown"])
+    return 0
+
+
+@_within_model
+def cmd_overview(args) -> int:
+    """The numbers an overview card shows: per subject area its tables, columns described, metrics
+    and joins (and how many await sign-off) and examples, plus totals. One call, so a card never
+    adds up model-tree, coverage and review-items itself."""
+    from . import curate
+    org = L.load_datasource(args.root)   # the served model, so the counts match the queue's
+    _print_json(curate.overview(org, args.root))
+    return 0
+
+
+@_within_model
 def cmd_coverage(args) -> int:
     """Per-table column-description coverage + the enrichment-completeness verdict.
     The skill runs this at the end of Phase 2 (and reports it in the Phase 7 summary):
     `ok: false` with untouched columns means enrichment skipped the column pass."""
     from . import curate
     org = L.load_datasource(args.root, include_rejected=True)
-    _print_json(curate.column_coverage(org))
+    _print_json(_with_refresh(curate.column_coverage(org), Path(args.root)))
+    return 0
+
+
+def cmd_profile(args) -> int:
+    """What the build read from the data (#448): the column profile and the join checks from
+    `<root>/.introspect/profile.json`, narrowed to `--table` names (bare or `schema.table`) and the
+    joins that touch them. Enrichment reads this instead of sampling rows itself."""
+    from .introspect import PROFILE_FILE
+    path = Path(args.root) / ".introspect" / PROFILE_FILE
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _print_json({"error": f"no profile at {path}: run introspect first"})
+        return 1
+    # The file may predate a flag set since: cut it to what the model serves now before anyone reads it.
+    from . import profile as PF
+    from .introspect import _check_key, _never_read, served_join_keys
+    org = L.load_datasource(args.root, include_rejected=True)
+    model = [t for sa in org.subject_areas for t in sa.tables_defined]
+    doc["tables"] = PF.scrub(doc.get("tables", {}), model, lambda t, c: _never_read(c))
+    # A join's evidence only while the model serves that join, both its tables and its key columns;
+    # an entry without its key columns (an older file) can't be matched, so it is left out.
+    served = served_join_keys(org)
+    doc["joins"] = [j for j in doc.get("joins", []) if j.get("from_columns") and _check_key(
+        j.get("from_schema"), j["from_table"], j["from_columns"], j.get("to_schema"), j["to_table"],
+        j["to_columns"]) in served]
+    if args.table:
+        wanted = {t.lower() for t in args.table}
+        doc["tables"] = {k: v for k, v in doc.get("tables", {}).items()
+                         if k.lower() in wanted or k.lower().rsplit(".", 1)[-1] in wanted}
+        names = {k.lower().rsplit(".", 1)[-1] for k in doc["tables"]}
+        doc["joins"] = [j for j in doc.get("joins", [])
+                        if {j["from_table"].lower(), j["to_table"].lower()} & names]
+    _print_json(doc)
     return 0
 
 
@@ -538,10 +874,31 @@ def cmd_sensitive(args) -> int:
     from . import curate
     org = L.load_datasource(args.root, include_rejected=True)
     flagged = curate.sensitive_columns(org)
-    suspected = curate.suspected_sensitive_columns(org)
     # `count`/`columns` keep their meaning (flagged PII — the gate signal); `suspected` is the
     # second review tier (might-be-PII the strict flag missed, for the PII tab to confirm).
+    if BS.warehouse_enforces_personal_data(Path(args.root).parent):
+        # The warehouse controls it (#675): nothing to suspect. A flag still on a column was set before
+        # the setting, possibly by a person, so it is still counted.
+        _print_json({**flagged, "suspected": [], "suspected_count": 0,
+                     "personal_data": BS.PERSONAL_DATA_ENFORCED})
+        return 0
+    suspected = curate.suspected_sensitive_columns(org)
     _print_json({**flagged, "suspected": suspected["columns"], "suspected_count": suspected["count"]})
+    return 0
+
+
+def cmd_set_personal_data(args) -> int:
+    """Record who keeps people from seeing personal data (#675). Build-only: it lives in the local
+    config, so nothing deployed carries it and an older core never meets the key."""
+    from agami_paths import NotPrivate
+
+    from .scratch import LinkedTarget
+    try:
+        BS.set_personal_data(args.artifacts_dir, args.setting)
+    except (LinkedTarget, NotPrivate) as exc:
+        _print_json({"error": str(exc)})
+        return 2
+    _print_json({"personal_data": args.setting, "config": str(BS.config_path(args.artifacts_dir))})
     return 0
 
 
@@ -574,7 +931,17 @@ def cmd_set_description(args) -> int:
     question by (#327). Onboarding calls this with the user's line or one generated from the enriched
     model. Validated + committed."""
     from . import curate
-    res = curate.set_datasource_description(args.root, args.description)
+    description = _read_text_file(args.description_file) if args.description_file else args.description
+    res = curate.set_datasource_description(args.root, description)
+    _print_json({"applied": res.applied, "validated": res.validated,
+                 "committed": res.committed, **_commit_note(res), "errors": res.errors})
+    return 0 if res.validated else 1
+
+
+def cmd_set_fiscal_year(args) -> int:
+    """Record the month the fiscal year starts in, as the person answered it (ACE-182)."""
+    from . import curate
+    res = curate.set_fiscal_year_start(args.root, args.month)
     _print_json({"applied": res.applied, "validated": res.validated,
                  "committed": res.committed, **_commit_note(res), "errors": res.errors})
     return 0 if res.validated else 1
@@ -606,10 +973,90 @@ def cmd_curate(args) -> int:
         return 2
     if isinstance(ops, dict):
         ops = ops.get("ops", [])
+    if args.allow:
+        tables = {t.strip() for t in args.tables.split(",") if t.strip()} if args.tables else None
+        refused = _ops_outside(ops, {f.strip() for f in args.allow.split(",") if f.strip()},
+                               args.area, tables)
+        if refused:
+            _print_json({"applied": 0, "validated": False, "refused": refused,
+                         "error": "nothing applied: every op must be an edit of an allowed field"
+                                  + (f" in area {args.area}" if args.area else "")
+                                  + (" on the named tables" if tables is not None else "")})
+            return 1
+    elif args.area or args.tables:
+        _print_json({"error": "--area and --tables only narrow --allow; give --allow too"})
+        return 2
     _stamp_approve_ops(ops)
     res = curate.apply(args.root, ops, signer=args.signer, role=args.role)
     _print_json(res.as_dict())
     return 0 if res.validated else 1
+
+
+# What an agami-enricher subagent may change, passed as `curate --allow`: descriptions, the "looked,
+# couldn't tell" flag, coded values' labels and the descriptions of a table's column groups. Never a
+# sign-off, a hide, an add or a move: the person decides those on cards the subagent can't show. Nor
+# `column_groups`: a regroup rewrites `expose_column_groups` in EVERY area showing the table, and one
+# covering every group drops it (show all), so a chunk of area A could widen area B's column scope.
+ENRICH_FIELDS = ("description", "description_source", "choice_field", "column_group_descriptions")
+
+
+def _ops_outside(ops: Any, fields: set[str], area: Optional[str],
+                 tables: Optional[set[str]] = None) -> list[str]:
+    """The ops in a batch that do more than edit one of `fields` (in `area`, on `tables`, when given).
+
+    A subagent's proposals are applied with `--allow`, so a batch that would approve, hide, add or
+    touch another area or another chunk's table is refused whole, by the engine rather than by the
+    reader's eye."""
+    if not isinstance(ops, list):
+        return ["the ops file is not a list of ops"]
+    out = []
+    for i, op in enumerate(ops):
+        if (not isinstance(op, dict) or op.get("op") != "edit" or not isinstance(op.get("kind", ""), str)
+                or not isinstance(op.get("field"), str) or op.get("field") not in fields):
+            out.append(f"op {i}: {json.dumps(op, default=str)[:120]}")
+        elif area is not None and op.get("area") != area:
+            out.append(f"op {i}: area {op.get('area')!r}, not {area!r}")
+        elif area is not None and op.get("kind") == "relationship":
+            # curate looks a join up in every area and the cross-area lists when the named area lacks
+            # it, so `area` doesn't hold it in; and a subagent describes tables, the person decides joins.
+            out.append(f"op {i}: a join ({op.get('name')!r}) is not an edit made in area {area!r}")
+        elif tables is not None and (op.get("kind") != "table" or op.get("name") not in tables):
+            out.append(f"op {i}: {op.get('kind')} {op.get('name')!r} is not one of the named tables")
+        elif bad := _path_keys(op):
+            out.append(f"op {i}: {', '.join(bad)} is not a plain name: {json.dumps(op)[:120]}")
+        elif why := _not_generated(op):
+            out.append(f"op {i}: {why}")
+    return out
+
+
+def _not_generated(op: dict) -> Optional[str]:
+    """Why a description edit under `--allow` isn't marked as generated, else None. The field names
+    alone would let a subagent stamp its text `human` or `metadata`, laundering it as a person's or the
+    dictionary's, and an unmarked edit skips the guard that keeps a person's description (curate fires
+    it on `source: ai` only). So text goes in as `ai`, and the only provenance it may set is
+    "looked, couldn't tell", also as `ai` so the same guard holds it off a person's description."""
+    field = op.get("field")
+    if field not in ("description", "description_source"):
+        return None
+    if op.get("source") != "ai":
+        return f"a {field} edit must carry source 'ai', not {op.get('source')!r}"
+    if field == "description_source" and op.get("value") != "ai_unknown":
+        return f"description_source may only be set to 'ai_unknown', not {op.get('value')!r}"
+    return None
+
+
+# The kinds whose `name` curate puts into a file path as-is (subject_areas/<area>/tables/<name>.yaml).
+# Entity and metric names are slugged first, and a column is only compared, so a real name like
+# `price/unit` stays allowed.
+_NAME_IS_PATH_KINDS = frozenset({"table", "placeholder"})
+
+
+def _path_keys(op: dict) -> list[str]:
+    """The fields of `op` that would reach a file path and are not plain names: curate joins `area`
+    (and a table's `name`) into a path, so `../tables/x` would edit a file the area check never saw."""
+    keys = ["area"] + (["name"] if op.get("kind") in _NAME_IS_PATH_KINDS else [])
+    return [k for k in keys if k in op
+            and not (isinstance(op[k], str) and not any(s in op[k] for s in ("/", "\\", "..")))]
 
 
 def cmd_approve_queue(args) -> int:
@@ -653,14 +1100,146 @@ def cmd_approve_queue(args) -> int:
     return 0 if res.validated else 1
 
 
+# A connection kind means every metric would fail the same way, so none is the binding's fault; a
+# statement kind is the binding's fault, never a connection check.
+_CONNECTION_KINDS = FK.CONNECTION_KINDS
+_STATEMENT_KINDS = FK.STATEMENT_KINDS
+
+
+def _connection_failed(runner, exc: Exception) -> bool:
+    """Whether a failed test run means the database could not be reached, not that the SQL is
+    wrong: the failure kind says so, or, when it says nothing, a trivial `SELECT 1` fails too."""
+    kind = getattr(exc, "kind", None)
+    if kind in _CONNECTION_KINDS:
+        return True
+    if kind in _STATEMENT_KINDS:
+        return False
+    try:
+        runner("SELECT 1")
+    except Exception:  # noqa: BLE001 — any failure of SELECT 1 is the connection's
+        return True
+    return False
+
+
+def _metric_test_runs(root: str, profile: str, items: list) -> tuple[dict[str, dict], Optional[str]]:
+    """Each metric's binding for this database, run once over zero rows: name → {ok} or {error}.
+    The second value is the reason the database could not be reached, which stops the batch.
+
+    A live run signed off two metrics whose SQL named a column the table doesn't have and compared
+    a text code to a number; neither was caught, because nothing ran the SQL before the sign-off.
+    `WHERE 1 = 0` reads no rows and still makes the database resolve every column and operator.
+    A metric over several tables needs their join to run, so it is reported `not_test_run`.
+    """
+    from . import derived as DV
+    from . import dialects as D
+    from . import introspect as INTRO
+    from .models import table_key
+    from .validator import _tables_named
+    org = L.load_datasource(root)
+    if not org.storage_connections:
+        return {}, None
+    storage_type = org.storage_connections[0].storage_type
+    dialect = D.get_dialect(storage_type)
+    # Keyed by (schema, name): two same-named tables in different schemas stay apart.
+    defs = list({table_key(t.name, t.schema_name): t for sa in org.subject_areas for t in sa.tables_defined}.items())
+    runner = INTRO.make_execute_sql_runner(profile, building_the_model=True)
+    batch = _metric_batch(items)
+    idx = {**DV.metric_index(org), **batch} if batch else {}
+    out: dict[str, dict] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = it.get("name")
+        binding = (it.get("bindings") or {}).get(storage_type)
+        sources = it.get("source_tables") or []
+        if not binding:
+            out[name] = {"not_test_run": f"no binding for {storage_type}"}
+            continue
+        met = batch.get(name)
+        if met is not None and (DV.is_derived(met) or DV.is_second_order(met)):
+            # A `{base}` placeholder is model syntax, not SQL: sent as written, every database
+            # refuses it as a syntax error. Run the SQL the metric resolves to at query time.
+            try:
+                binding = DV.resolve_metric_sql(met, storage_type, idx, org)
+            except DV.DerivedError as e:
+                out[name] = {"error": f"its SQL could not be built from its base metrics: {e}"}
+                continue
+            if not sources:
+                sources = _base_sources(met, storage_type, idx)
+        hits = _tables_named(defs, str(sources[0])) if len(sources) == 1 else []
+        if len(sources) != 1 or not hits:
+            out[name] = {"not_test_run": "reads more than one table, or a table the model doesn't have"}
+            continue
+        if len(hits) > 1:
+            out[name] = {"not_test_run": f"{sources[0]} names a table in several schemas; qualify it with its schema"}
+            continue
+        src = dialect.qualified(hits[0].schema_name, hits[0].name)
+        # The binding on lines of its own, so a trailing `-- comment` in it can't swallow the FROM.
+        sql = f"SELECT\n{binding}\nAS v\nFROM {src}\nWHERE 1 = 0"
+        try:
+            runner(sql)
+            out[name] = {"ok": True}
+        except Exception as e:  # noqa: BLE001 — a failed binding is reported per metric, not raised
+            reason = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+            if _connection_failed(runner, e):
+                return {"connection": {"error": reason}}, reason
+            out[name] = {"error": reason}
+    return out, None
+
+
+def _metric_batch(items: list) -> dict:
+    """The structurally valid metrics of an add batch by name, so a derived one can be resolved
+    against a base written alongside it; one that does not parse is the validator's to report."""
+    from .models import Metric
+    out: dict = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            met = Metric.model_validate({k: v for k, v in it.items() if k not in ("area", "qname")})
+        except Exception:  # noqa: BLE001 — structural problems are reported by the write
+            continue
+        out[met.name] = met
+    return out
+
+
+def _base_sources(met, storage_type: str, idx: dict) -> list:
+    """The tables a derived metric reads through its bases, when it names none itself."""
+    from . import derived as DV
+    names = DV.binding_refs((met.bindings or {}).get(storage_type))
+    tables = [t for n in names if n in idx for t in (idx[n].source_tables or [])]
+    return list(dict.fromkeys(tables))
+
+
 def cmd_add(args) -> int:
     from . import curate
     items = _read_json_file(args.file)
     if isinstance(items, dict):
         items = items.get(args.kind + "s", items.get("items", []))
+    test_runs = None
+    if args.kind == "metric" and getattr(args, "profile", None):
+        test_runs, unreachable = _metric_test_runs(args.root, args.profile, items)
+        if unreachable:
+            # Not the metrics' fault: say the database could not be reached, and write nothing,
+            # since none of the bindings was actually tested.
+            _print_json({"applied": [], "validated": False, "test_run": test_runs,
+                         "errors": [f"could not reach the database to test the metrics' SQL ({unreachable}); "
+                                    "nothing was written. Check the connection and add again"]})
+            return 1
+        failed = {n for n, r in test_runs.items() if "error" in r}
+        if failed:
+            # Nothing is written while a binding fails: a metric whose SQL doesn't run would
+            # otherwise reach sign-off looking like any other.
+            _print_json({"applied": [], "validated": False, "test_run": test_runs,
+                         "errors": [f"metric {n}: its SQL failed on the database; fix the binding and add again"
+                                    for n in sorted(failed)]})
+            return 1
     res = curate.write_items(args.root, args.area, args.kind, items,
-                             signer=args.signer, role=args.role)
-    _print_json(res.as_dict())
+                             signer=args.signer, role=args.role, from_subagent=args.from_subagent)
+    out = res.as_dict()
+    if test_runs is not None:
+        out["test_run"] = test_runs
+    _print_json(out)
     return 0 if res.validated else 1
 
 
@@ -682,7 +1261,7 @@ def cmd_add_example(args) -> int:
     if isinstance(items, dict):
         items = items.get("examples", items.get("items", []))
     res = curate.add_examples(args.root, args.area, items, signer=args.signer, role=args.role)
-    _print_json(res.as_dict())
+    _print_json(_with_refresh(res.as_dict(), Path(args.root)))
     return 0 if (res.applied or not res.skipped) else 1
 
 
@@ -712,13 +1291,36 @@ def cmd_remove_example(args) -> int:
     return 0 if (res.applied or not res.skipped) else 1
 
 
+def cmd_open_questions(args) -> int:
+    """The questions the data can't settle, for the build's "ask me as you go" step (#486): candidate
+    ambiguities found from patterns in the model and kept only when running both readings gives
+    different answers, then coded values and columns the build couldn't read. Read-only: each probe
+    is a bounded aggregate through `execute_sql`'s gates, and nothing is declared; each candidate
+    carries the `curate` op a person's answer completes."""
+    from . import curate
+    from . import dialects as D
+    from . import introspect as INTRO
+    from . import open_questions as OQ
+    org = L.load_datasource(args.root)
+    if not org.storage_connections:
+        _print_json({"error": "the model declares no storage connection, so there is nothing to probe"})
+        return 2
+    dialect = D.get_dialect(org.storage_connections[0].storage_type)
+    # `--all` is the review page's list (#676): every item, the build's guesses, sample values.
+    confirmed = OQ.confirmed_code_lists(curate.read_log(args.root)) if args.all else frozenset()
+    _print_json(OQ.open_questions(org, INTRO.make_execute_sql_runner(args.profile), dialect,
+                                  page=args.all, confirmed=confirmed))
+    return 0
+
+
 def cmd_suggest_units(args) -> int:
     """List the numeric **money** columns (so a currency `unit` can be stamped) using the
     tested name matcher — never a hand-rolled regex that mis-handles `count` inside
     `discount`. Skips columns that already carry a `unit`. Emits
-    {money_columns: [{area, table, column, type, suggested_unit}]}, where `suggested_unit`
+    {money_columns: [{area, table, column, type, label, suggested_unit}]}, where `suggested_unit`
     is the unit the name spells out (`revenue_usd_millions` -> `USD_millions`) or null, for
-    the caller to show, confirm and apply."""
+    the caller to show, confirm and apply, and `label` is the column in plain words for a card
+    ("Price on Widgets")."""
     from . import build as B
     org = L.load_datasource(args.root)
     numeric = {"integer", "decimal", "float"}
@@ -728,8 +1330,9 @@ def cmd_suggest_units(args) -> int:
             for c in t.columns:
                 if not c.unit and c.type in numeric and B.detect_money_column(c.name):
                     money.append({"area": sa.name, "table": t.name, "column": c.name, "type": c.type,
+                                  "label": column_label(t.name, c.name),
                                   "suggested_unit": B.suggest_unit(c.name)})
-    _print_json({"money_columns": money})
+    _print_json({"money_columns": distinct_labels(money)})
     return 0
 
 
@@ -763,7 +1366,9 @@ def cmd_set_units(args) -> int:
                     continue
                 else:
                     col_unit = B.suggest_unit(c.name) or unit
-                plan.append({"area": sa.name, "table": t.name, "column": c.name, "unit": col_unit})
+                plan.append({"area": sa.name, "table": t.name, "column": c.name,
+                             "label": column_label(t.name, c.name), "unit": col_unit})
+    distinct_labels(plan)
     if not plan:
         _print_json({"set": 0, "unit": unit, "reason": "no matching money columns"})
         return 0
@@ -800,8 +1405,10 @@ def _num(v) -> Optional[float]:
 
 
 def _test_run_sql(table, dialect, props: list[dict]) -> str:
-    """One bounded statement that evaluates every proposal on `table`: each one's AVG (its binding)
-    with the MIN and MAX of the per-row value it averages, over a sample of the columns they read."""
+    """One bounded statement that evaluates every proposal on `table`: each one's own binding with
+    the MIN and MAX of the per-row value it aggregates, over a sample of the columns they read.
+    The binding, never a re-derived AVG: on a table whose rows repeat each record it counts
+    distinct records, and an AVG over the rows would preview a different number than it writes."""
     cols = sorted({c for p in props for c in p["_proposal"]["columns"]})
     if table.source_type == "sql":
         # Newlines keep a trailing `--` comment in the table's SQL from swallowing the `)`.
@@ -813,7 +1420,8 @@ def _test_run_sql(table, dialect, props: list[dict]) -> str:
     parts = []
     for i, p in enumerate(props):
         v = p["_proposal"]["row_expr"]
-        parts += [f"AVG({v}) AS m{i}", f"MIN({v}) AS m{i}_min", f"MAX({v}) AS m{i}_max"]
+        binding = next(iter(p["bindings"].values()))
+        parts += [f"{binding} AS m{i}", f"MIN({v}) AS m{i}_min", f"MAX({v}) AS m{i}_max"]
     return f"SELECT {', '.join(parts)}, COUNT(*) AS n_rows FROM ({inner}) sample_rows"
 
 
@@ -923,14 +1531,19 @@ def _resolve_flag_rates(areas: list, wanted: set[tuple[str, str]], area: Optiona
     return asked, errors, ambiguous
 
 
-def _flag_rate_summary(columns: list[str]) -> dict:
-    """One entry for the flag columns given no rate, in place of a proposal for each (#530)."""
-    out: dict = {"available": len(columns), "columns": columns[:_LISTED_FLAG_COLUMNS]}
+def _flag_rate_summary(columns: list[tuple[str, str]]) -> dict:
+    """One entry for the flag columns given no rate, in place of a proposal for each (#530).
+    `columns` are (`table.column`, plain label) pairs: the name is what `--flag-rates` takes,
+    the label what a card says ("In stock on Widgets")."""
+    listed = columns[:_LISTED_FLAG_COLUMNS]
+    out: dict = {"available": len(columns), "columns": [n for n, _ in listed],
+                 "labels": [lbl for _, lbl in listed]}
     if len(columns) > _LISTED_FLAG_COLUMNS:
         out["more"] = len(columns) - _LISTED_FLAG_COLUMNS
     if columns:
-        out["hint"] = (f"{len(columns)} boolean column(s) could each have a share-of-true metric; "
-                       "add one with --flag-rates <table.column>[,...] or --flag-rates all")
+        out["hint"] = (f"{len(columns)} yes/no column(s) could each have a metric for the share of "
+                       "rows where it is true; add one with --flag-rates <table.column>[,...] or "
+                       "--flag-rates all")
     return out
 
 
@@ -1003,7 +1616,7 @@ def cmd_suggest_metrics(args) -> int:
     proposals: list[dict] = []
     written = skipped_opaque = 0
     errors: list[str] = flag_errors + flag_problems
-    flag_available: list[str] = []
+    flag_available: list[tuple[str, str]] = []
     flag_present: list[str] = []
     for sa in areas:
         existing = set(on_disk.get(sa.name, ()))
@@ -1026,7 +1639,8 @@ def cmd_suggest_metrics(args) -> int:
             rate_names = {B.flag_rate_name(t.name, c.name) for c in asked}
             if not flag_all:
                 flag_present += sorted(n for n in rate_names if n in existing)
-            flag_available += [f"{label}.{c.name}" for c in B.flag_columns(t)
+            flag_available += [(f"{label}.{c.name}", column_label(t.name, c.name))
+                               for c in B.flag_columns(t)
                                if B.flag_rate_name(t.name, c.name) not in rate_names | existing]
             dialect = dialects[conn_type.get(t.storage_connection, default_type)]
             props = [m for m in B.suggest_metrics(t, dialect, max_per_table=args.max_per_table,
@@ -1131,15 +1745,54 @@ def cmd_describe_file(args) -> int:
               "case_corrected": m["case_corrected"],
               "schema_prefix_stripped": m["schema_prefix_stripped"]}
     if not m["ops"]:
-        _print_json({"described": 0, "reason": "no row matched a column of the model", **report,
+        _print_json({"described": 0, "applied": [], "applied_count": 0,
+                     "reason": "no row matched a column of the model", **report,
                      "skipped": [], "errors": []})
         return 0
     res = curate.apply(root, m["ops"])
     # `skipped` carries why an edit didn't land — e.g. a person's or a dictionary's description kept
     # over a generated one — so the skill can say so instead of counting it as described.
-    _print_json({"described": len(res.applied), **report, "skipped": res.skipped,
-                 **_provenance_note(res), "errors": res.errors})
+    # `applied` / `applied_count` / `validated` are `sm curate`'s own keys (#678): a reader that
+    # checked `applied` here found nothing and took a successful write for a no-op.
+    _print_json({"described": len(res.applied), "applied": res.applied,
+                 "applied_count": len(res.applied), "validated": res.validated, **report,
+                 "skipped": res.skipped, **_provenance_note(res), "errors": res.errors})
     return 0 if res.validated else 1
+
+
+def cmd_dictionary_joins(args) -> int:
+    """Turn the references the applied data dictionary states (`FK -> parent.pkey`) into join
+    candidates, each checked once on the data (#694). With `--unjoined`, only list the columns the
+    dictionary calls references that no join reads from yet: no database read."""
+    from . import dialects as D
+    from . import dictionary_joins as DJ
+    from .loader import load_datasource
+
+    root = Path(args.root).expanduser()
+    if not (root / "datasource.yaml").is_file() or not (root / "subject_areas").is_dir():
+        _print_json({"error": f"no semantic model at {root.resolve()} (needs datasource.yaml and subject_areas/)"})
+        return 2
+    org = load_datasource(root)
+    dialect = D.get_dialect(args.db_type) if args.db_type else None
+    sg = INTRO._sqlglot_name(dialect) if dialect else None
+    if args.unjoined:
+        cols = DJ.unjoined(org, sg)
+        _print_json({"unjoined": cols, "unjoined_count": len(cols)})
+        return 0
+    if not (args.profile and dialect):
+        _print_json({"error": "checking the stated joins reads the database: pass --profile and --db-type "
+                              "(or --unjoined to only list them)"})
+        return 2
+    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True)
+    from . import profile as PF
+    PF.WORKERS = 1 if _may_prompt_to_sign_in(args.profile) else PF.WORKERS
+    found = DJ.find(org, runner, dialect, sg)
+    path = DJ.store(root, found)
+    _print_json({"candidates": found.candidates, "candidate_count": len(found.candidates),
+                 "not_proven": found.notes, "unresolved": found.unresolved,
+                 "already_joined": found.already_joined, "probes": found.probes,
+                 "join_candidates_file": str(path) if path else None})
+    return 0
 
 
 def cmd_format_table(args) -> int:
@@ -1249,11 +1902,15 @@ def cmd_seed_examples(args) -> int:
     # Gate 2 — preseed review (Phase 4): no seeding on unreviewed metrics/entities. Bypassable
     # only via the Phase-4c --after-review path, after the user has been in the explorer.
     if not getattr(args, "after_review", False):
-        block = _preseed_gate(org)
+        block = _preseed_gate(L.load_datasource(args.root))   # the served model's own list
         if block is not None:
             _print_json(block)
             return 2
-    cands = _read_json_file(args.file)
+    # The every-area form hands each area its own seeds; reading them back from a temp file would
+    # be refused under the scratch guard.
+    cands = getattr(args, "seeds", None)
+    if cands is None:
+        cands = _read_json_file(args.file)
     if isinstance(cands, dict):
         cands = cands.get("examples", cands.get("items", []))
     runner = make_execute_sql_runner(args.profile)
@@ -1371,8 +2028,13 @@ def _run_one_area(cmd, args, area: str, **overrides) -> tuple[int, Any]:
     """Run a single-area command for `area` and return its exit code and parsed JSON output."""
     sub = argparse.Namespace(**{**vars(args), "area": area, **overrides})
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = cmd(sub)
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = cmd(sub)
+    except SystemExit:
+        # A command that stops this way printed why first; dropping the capture said nothing at all.
+        sys.stdout.write(buf.getvalue())
+        raise
     return rc, json.loads(buf.getvalue())
 
 
@@ -1418,20 +2080,16 @@ def cmd_seed_examples_areas(args) -> int:
                      "message": "with several areas (or none named) every seed needs an `area` "
                                 f"that is one of: {', '.join(areas)}"})
         return 2
-    import tempfile
     per_area = []
-    with tempfile.TemporaryDirectory() as tmp:
-        for area in areas:
-            if area not in by_area:
-                continue
-            f = Path(tmp) / "seeds.json"
-            f.write_text(json.dumps(by_area[area]), encoding="utf-8")
-            rc, out = _run_one_area(cmd_seed_examples, args, area, file=str(f))
-            if rc != 0:
-                # A gate refusal is model-wide and no area has been written yet: report it as is.
-                _print_json(out)
-                return rc
-            per_area.append({"area": area, **out})
+    for area in areas:
+        if area not in by_area:
+            continue
+        rc, out = _run_one_area(cmd_seed_examples, args, area, seeds=by_area[area])
+        if rc != 0:
+            # A gate refusal is model-wide and no area has been written yet: report it as is.
+            _print_json(out)
+            return rc
+        per_area.append({"area": area, **out})
     rejected = [{"area": a["area"], **r} for a in per_area for r in a.get("rejected", [])]
     _print_json({"added": [x for a in per_area for x in a.get("added", [])],
                  "written": any(a.get("written") for a in per_area),
@@ -1455,25 +2113,67 @@ def _commit_notes(per_area: list[dict]) -> dict:
     return {"commit_note": " ".join(notes)} if notes else {}
 
 
-def _match_question(known: dict[str, set[str]], question: str) -> tuple[list[str], str]:
-    """The areas `question` names an example in, and the question text to reject there.
-    `<area>/<question>` (the label `rejected` prints) names the area outright, even when that area
-    has no such question: another area's example is never the one meant."""
+def _area_prefix(question: str, areas: list[str]) -> tuple[Optional[str], str]:
+    """The area a `<area>/<question>` names (the label `rejected` prints), and the question after it;
+    (None, question) when the text before the first `/` is no area. Matched ignoring case and the
+    spaces around the slash, so `Request / q` names `request` instead of being looked up whole."""
     q = question.strip()
     head, _, rest = q.partition("/")
-    if rest.strip() and head in known:
-        return [head], rest.strip()
+    by_key = {a.strip().casefold(): a for a in areas}
+    area = by_key.get(head.strip().casefold())
+    if rest.strip() and area is not None:
+        return area, rest.strip()
+    return None, q
+
+
+def _match_question(known: dict[str, set[str]], question: str) -> tuple[list[str], str]:
+    """The areas `question` names an example in, and the question text to reject there.
+    `<area>/<question>` names the area outright, even when that area has no such question: another
+    area's example is never the one meant."""
+    area, rest = _area_prefix(question, list(known))
+    if area is not None:
+        return [area], rest
+    q = question.strip()
     return [a for a, questions in known.items() if q in questions], q
 
 
+def _model_area_names(root: str) -> list[str]:
+    """Every subject area the model declares; empty when it does not load."""
+    try:
+        return [sa.name for sa in L.load_datasource(root, include_rejected=True).subject_areas]
+    except Exception:  # noqa: BLE001 — a model that won't load is reported by _resolve_areas
+        return []
+
+
 def cmd_remove_example_areas(args) -> int:
+    if args.question_file:
+        # one question per line, each verbatim: the questions are the person's own words
+        lines = _read_text_file(args.question_file).splitlines()
+        args = argparse.Namespace(**{**vars(args), "question": [q for q in lines if q.strip()]})
     areas = _resolve_areas(args)
     if areas is None:
         return 1
-    if len(args.area or []) == 1:
-        return cmd_remove_example(argparse.Namespace(**{**vars(args), "area": areas[0]}))
     known = {a: {(e or {}).get("question", "").strip()
                  for e in L.list_prompt_examples(args.root, a, include_rejected=True)} for a in areas}
+    model_areas = _model_area_names(args.root)
+    outside = []
+    for question in args.question:
+        named, _ = _area_prefix(question, model_areas)
+        literal = any(question.strip() in qs for qs in known.values())
+        if named is not None and named not in areas and not literal:
+            outside.append({"question": question, "area": named})
+    if outside:
+        # The prefix names an area this call does not cover: looking the text up whole in the
+        # covered areas would miss it and report nothing about the area that was meant.
+        _print_json({"refused": "area_not_covered", "questions": outside, "areas": areas,
+                     "message": "these questions name an area this call does not cover; nothing was "
+                                "rejected. Add that --area, or drop --area to cover every area."})
+        return 1
+    if len(args.area or []) == 1:
+        # `<area>/<question>` for the one area named is that area's question, as across several.
+        qs = [question if question.strip() in known[areas[0]] else _area_prefix(question, areas)[1]
+              for question in args.question]
+        return cmd_remove_example(argparse.Namespace(**{**vars(args), "area": areas[0], "question": qs}))
     by_area: dict[str, list[str]] = {}
     ambiguous, missing = [], []
     for question in args.question:
@@ -1523,39 +2223,142 @@ def _normalize_table_list(raw: Optional[list[str]]) -> Optional[list[str]]:
     return out or None
 
 
+# Snowflake authenticators that sign in without a person: a password, a key pair, a token. Any other
+# value (`externalbrowser`, `username_password_mfa`, an Okta `https://…` URL, one added later) may
+# open a window or ask for a code on every connection, and each statement is its own connection.
+_NON_PROMPTING_AUTHENTICATORS = frozenset({
+    "snowflake", "oauth", "snowflake_jwt", "programmatic_access_token", "oauth_client_credentials",
+})
+
+
+def _may_prompt_to_sign_in(profile: str) -> bool:
+    """Whether a connection for `profile` may ask a person to sign in, so the build opens one at a
+    time. Reads only the `authenticator` setting, never a secret. No setting is a password or key sign-in
+    (Postgres, Redshift, MySQL and the like, or Snowflake's default); a credentials file that can't
+    be read is treated as one that may prompt."""
+    import configparser
+
+    from agami_paths import credentials_path
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(credentials_path(), encoding="utf-8")
+        auth = cp.get(profile, "authenticator", fallback="").strip().lower()
+    except (configparser.Error, OSError):
+        return True
+    return bool(auth) and auth not in _NON_PROMPTING_AUTHENTICATORS
+
+
 def cmd_introspect(args) -> int:
     from . import introspect as INTRO
     from . import validator as V
+
+    progress = args.progress or str(
+        Path(args.artifacts).expanduser() / args.profile / ".introspect" / "progress.log")
+    # Everything before the engine starts can fail too (a missing --tables-file, a bad --batch, a
+    # refused file): the log must say so, or `sm progress` waits out its silence rule for nothing.
+    # The engine's own failures are logged by its decorator.
+    try:
+        rc, prepared = _introspect_inputs(args)
+    except BaseException as exc:
+        INTRO.log_failure(progress, exc)
+        raise
+    if rc:
+        INTRO.log_failure(progress, RuntimeError(prepared))
+        return rc
+    tables, runner, batch = prepared
+    try:
+        org, report = INTRO.introspect(
+            args.profile,
+            args.db_type,
+            runner=runner,
+            artifacts_dir=args.artifacts,
+            out_dir=args.out,
+            tables=tables,
+            exclude_columns=args.exclude_columns,
+            dry_run=args.dry_run,
+            bigquery_region=args.bigquery_region,
+            progress_path=progress,
+            append=getattr(args, "append", False),
+            batch=batch,
+        )
+    except (INTRO.ConnectionUnusable, INTRO.TableSchemaUnknown) as exc:
+        # the database's own reason, not a traceback: it is a setup problem the person fixes
+        sys.stderr.write(f"agami: {exc}\n")
+        return 2
+    res = V.validate(org)
+    print(report.render())
+    print(V.format_result(res))
+    return 0 if res.ok else 1
+
+
+def _introspect_inputs(args) -> tuple[int, Any]:
+    """(0, (tables, runner, batch)) for `introspect`, or (exit code, the reason) when an input is
+    refused. Anything else that goes wrong raises."""
+    from . import introspect as INTRO
 
     tables = _normalize_table_list(args.tables)
     if getattr(args, "tables_file", None):
         # a newline-separated allowlist file — the shell-quoting-proof way to pass a big kept set
         # (no word-splitting to get wrong). `#` comments and blank lines ignored.
-        text = Path(args.tables_file).expanduser().read_text(encoding="utf-8")
+        from . import scratch
+        if scratch.guarded():
+            try:
+                text = scratch.read_scratch(args.tables_file, scratch.TEXT_CAP).decode("utf-8")
+            except (scratch.NotScratch, ValueError) as exc:
+                _print_json({"error": str(exc)})
+                return 2, str(exc)
+        else:
+            text = Path(args.tables_file).expanduser().read_text(encoding="utf-8")
+        # One name per line, kept whole: a table name may hold a space, and splitting
+        # `public.Order Lines` left a bare `Lines` that reached a catalog read with no schema (#693).
         from_file = [ln.strip() for ln in text.splitlines()
                      if ln.strip() and not ln.lstrip().startswith("#")]
-        tables = (tables or []) + _normalize_table_list(from_file)
+        tables = (tables or []) + from_file or None
+    batch = _batch_arg(getattr(args, "batch", None))
 
-    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True)
-    progress = args.progress or str(
-        Path(args.artifacts).expanduser() / args.profile / ".introspect" / "progress.log")
-    org, report = INTRO.introspect(
-        args.profile,
-        args.db_type,
-        runner=runner,
-        artifacts_dir=args.artifacts,
-        out_dir=args.out,
-        tables=tables,
-        exclude_columns=args.exclude_columns,
-        dry_run=args.dry_run,
-        bigquery_region=args.bigquery_region,
-        progress_path=progress,
-        append=getattr(args, "append", False),
-    )
-    res = V.validate(org)
-    print(report.render())
-    print(V.format_result(res))
-    return 0 if res.ok else 1
+    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True,
+                                           artifacts_dir=args.artifacts)
+    # Each statement is its own connection: several at once would open as many sign-in prompts.
+    from . import profile as PF
+    PF.WORKERS = 1 if _may_prompt_to_sign_in(args.profile) else PF.WORKERS
+    return 0, (tables, runner, batch)
+
+
+def _batch_arg(text: Optional[str]) -> Optional[tuple[int, int]]:
+    """`--batch 3/5` -> (3, 5); anything else is refused, so a typo never prints a wrong position."""
+    if not text:
+        return None
+    m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", text)
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        raise SystemExit(f"--batch takes n/total, such as 3/5, not {text!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+# A metadata source is read whole, so each read's row cap is sized from the source's own count rather
+# than left to the deployment's query-time cap, which a platform dictionary can pass by itself. The
+# margin covers rows written between the count and the read; past the ceiling the read is refused with
+# the count, never attempted.
+_METADATA_READ_CEILING = 5_000_000
+_METADATA_READ_MARGIN = 1_000
+
+
+def _metadata_read_cap(runner, fq: str) -> int | str | None:
+    """The row cap for reading `fq` whole: its count plus a margin, at most the ceiling. None when
+    the count could not be read (the read then runs under the deployment's cap, as before); an error
+    message naming the count when it is past the ceiling."""
+    try:
+        rows = runner(f"SELECT COUNT(*) AS n FROM {fq}") or []
+    except Exception:  # noqa: BLE001 — an unread count leaves the read as it was, not failed
+        return None
+    # The one column, by position: a dialect may fold the alias's case.
+    first = rows[0] if rows and isinstance(rows[0], dict) and len(rows[0]) == 1 else None
+    n = _num(next(iter(first.values()))) if first else None
+    if n is None or n < 0:
+        return None
+    if n > _METADATA_READ_CEILING:
+        return (f"{fq} holds {n:,.0f} rows, more than the {_METADATA_READ_CEILING:,} a metadata "
+                "source is read up to; enrich-metadata reads each source whole, so it was not read")
+    return min(int(n) + _METADATA_READ_MARGIN + int(n) // 100, _METADATA_READ_CEILING)
 
 
 def cmd_enrich_metadata(args) -> int:
@@ -1565,48 +2368,66 @@ def cmd_enrich_metadata(args) -> int:
     or takes --preset; the authoritative platform metadata becomes the model's enrichment."""
     from . import curate
     from . import dialects as D
-    from . import introspect as INTRO
-    from . import metadata_sources as MS
     from .loader import load_datasource
 
     root = Path(args.root).expanduser()
     org = load_datasource(root)
-    model_tables = [t.name for sa in org.subject_areas for t in sa.tables_defined]
     valid = {(t.name.lower(), c.name.lower())
              for sa in org.subject_areas for t in sa.tables_defined for c in t.columns}
-    schema_of: dict[str, str] = {}
-    for sa in org.subject_areas:
-        for t in sa.tables_defined:
-            schema_of.setdefault(t.name.lower(), t.schema_name)
 
-    preset = args.preset or MS.detect_preset(model_tables)
+    dialect = D.get_dialect(args.db_type)
+    # Build mode: the dictionary is read where it lies, never modelled, so the model-scope pass that
+    # confines a statement to modelled tables would refuse every read of it (ACE-181). On a hosted
+    # server the runner still passes --no-safety but drops --build-profile, so the recon gate refuses
+    # the catalog reads that would find an unmodelled dictionary; there only a modelled one is read.
+    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True)
+    # Finding the sources lists the catalog, which a large warehouse holds past the query-time cap,
+    # and a refused listing reads as "no such source"; it is a build read, bounded by the ceiling.
+    catalog_runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True,
+                                                   max_rows=_METADATA_READ_CEILING)
+    preset, sources = _metadata_sources(org, catalog_runner, dialect, args.preset)
     if not preset:
         # most databases carry no in-DB dictionary; that is nothing to do, not a failure (#526)
         _print_json({"enriched": False,
                      "reason": "no metadata preset applies to this database — nothing to do "
                                "(pass --preset to name one)"})
         return 0
-    sources = MS.usable_sources(preset, model_tables)
     if not sources:
         _print_json({"enriched": False, "preset": preset,
-                     "reason": "preset's source table(s) are not in the model"})
+                     "reason": "preset's source table(s) are neither in the model nor in the catalog"})
         return 1
 
-    dialect = D.get_dialect(args.db_type)
-    runner = INTRO.make_execute_sql_runner(args.profile)
     ops: list[dict] = []
     fetched: dict[str, int] = {}
     dict_rows: list[dict] = []
     dict_cfg: dict = {}
-    for role, cfg in sources.items():
-        src = cfg["source"]
-        sch = schema_of.get(src.lower())
+    parents: dict[str, str] = {}
+    choice_rows: list[dict] = []
+    choice_cfg: dict = {}
+    fetched_rows: dict[str, list[dict]] = {}
+    for role, (cfg, (sch, src), cols) in sources.items():
         fq = dialect.qualified(sch, src) if sch else dialect.quote_ident(src)
-        col_names = [v for k, v in cfg.items() if k.endswith("_col")]
-        sel = ", ".join(dialect.quote_ident(c) for c in col_names)
-        rows = runner(f"SELECT {sel} FROM {fq}") or []
-        fetched[role] = len(rows)
+        # Each column is read under the role's own name, whatever the export spells it, so
+        # everything after this reads the same keys (`"reference_value" AS "reference"`).
+        sel = ", ".join(dialect.quote_ident(a) if a == c else f"{dialect.quote_ident(a)} AS {dialect.quote_ident(c)}"
+                        for c, a in cols.items())
+        cap = _metadata_read_cap(runner, fq)
+        if isinstance(cap, str):
+            _print_json({"enriched": False, "preset": preset, "error": cap})
+            return 1
+        read = runner if cap is None else INTRO.make_execute_sql_runner(
+            args.profile, building_the_model=True, max_rows=cap)
+        fetched_rows[role] = read(f"SELECT {sel} FROM {fq}") or []
+        fetched[role] = len(fetched_rows[role])
+    for role, (cfg, _at, _cols) in sources.items():
+        rows = fetched_rows[role]
+        # A column holding the referenced record's id, not its name, reads through that record.
+        for col_key, by_role in cfg.get("resolve_ids", {}).items():
+            if by_role in sources and col_key in cfg:
+                rows = MS.resolve_record_ids(rows, cfg[col_key],
+                                             MS.record_names(fetched_rows[by_role], sources[by_role][0]))
         if role == "choice":
+            choice_rows, choice_cfg = rows, cfg
             ops += MS.choice_field_ops(rows, table_col=cfg["table_col"], column_col=cfg["column_col"],
                                        value_col=cfg["value_col"], label_col=cfg["label_col"], valid=valid)
         elif role == "dictionary":
@@ -1614,6 +2435,32 @@ def cmd_enrich_metadata(args) -> int:
                                       label_col=cfg.get("label_col"), comment_col=cfg.get("comment_col"),
                                       valid=valid)
             dict_rows, dict_cfg = rows, cfg
+        elif role == "hierarchy":
+            parents = MS.class_parents(rows, table_col=cfg["table_col"], id_col=cfg["id_col"],
+                                       parent_col=cfg["parent_col"])
+
+    # No class table: the preset's standard hierarchy stands in, so a child class still inherits
+    # the references its parent declares (an incident is a task).
+    hierarchy = "class table" if "hierarchy" in sources else "none"
+    if "hierarchy" not in sources and dict_rows and "table_col" in dict_cfg:
+        parents = MS.preset_class_parents(preset, {str(r.get(dict_cfg["table_col"]) or "") for r in dict_rows})
+        hierarchy = "preset (no class table found)" if parents else "none"
+
+    # A renamed export: its tables carry the platform's classes under other names, and its link
+    # columns the fields under `<field>_sys_id` (ACE-181). Value labels follow the mapping.
+    spec = MS.PRESETS.get(preset, {})
+    key, suffix = spec.get("key", ""), spec.get("link_suffix", "")
+    mapping = PJ.map_model(org, preset, dict_rows, dict_cfg, parents)
+    if choice_rows and mapping:
+        labelled = {(o["name"].lower(), o["column"].lower()) for o in ops if o.get("field") == "choice_field"}
+        held = {t.name: {c.name: list(c.choice_field) for c in t.columns
+                         if c.choice_field and (t.name.lower(), c.name.lower()) not in labelled}
+                for sa in org.subject_areas for t in sa.tables_defined if t.name in mapping}
+        chains = {t: [m["class"], *MS.ancestors(m["class"], parents)] for t, m in mapping.items()}
+        ops += MS.view_choice_ops(choice_rows, table_col=choice_cfg["table_col"],
+                                  column_col=choice_cfg["column_col"], value_col=choice_cfg["value_col"],
+                                  label_col=choice_cfg["label_col"], held=held, chains=chains, key=key,
+                                  link_suffix=suffix)
 
     # Inheritance: ServiceNow (and any table-inheritance platform) declares a shared field's
     # description ONCE under the parent table (`task`), but the column physically lives on every
@@ -1634,12 +2481,17 @@ def cmd_enrich_metadata(args) -> int:
                         continue  # don't override an existing description
                     if (t.name.lower(), c.name.lower()) in direct:
                         continue  # already got a table-specific dictionary description
-                    d = by_el.get(c.name.lower())
+                    d = by_el.get(c.name.lower()) or (
+                        by_el.get(MS.column_field(c.name, key, suffix) or "") if key else None)
                     if d:
                         ops.append({"op": "edit", "kind": "table", "name": t.name, "column": c.name,
                                     "field": "description", "value": d, "source": "metadata"})
                         inherited += 1
 
+    # sys_choice keys a list by the platform's value; the column's own data values key it instead (#678)
+    ops = MS.key_choices_on_held_values(ops, {
+        (t.name.lower(), c.name.lower()): [str(v) for v in c.choice_field]
+        for sa in org.subject_areas for t in sa.tables_defined for c in t.columns if c.choice_field})
     # 1) descriptions + choice_field — one validated curate batch
     cols_applied = 0
     errors: list[str] = []
@@ -1653,96 +2505,107 @@ def cmd_enrich_metadata(args) -> int:
     # 2) reference/FK edges from the dictionary — the join-graph half. The table/area structure
     # the curate batch above touched only descriptions/choices, so the loaded `org` is still
     # valid for routing references (names, schemas, grain, areas unchanged).
-    refs_added = refs_skipped_target = refs_declared = refs_unverified = 0
+    refs_added = 0
+    found = None
     if not args.skip_references:
-        # field-name → target, from this instance's dictionary AND the preset's KNOWN reference
-        # graph (declarative config). Instance declarations override the preset on conflict.
-        decls = (MS.reference_declarations(
-                    dict_rows, column_col=dict_cfg["column_col"], type_col=dict_cfg["type_col"],
-                    reference_col=dict_cfg["reference_col"],
-                    reference_type=dict_cfg.get("reference_type", "reference"))
-                 if (dict_rows and "reference_col" in dict_cfg) else {})
-        ref_map = {**MS.known_reference_graph(preset), **decls}
-        refs_declared = len(ref_map)
-        if ref_map:
-            intra, cross, refs_skipped_target, refs_unverified = _build_verified_references(
-                org, runner, dialect, ref_map, declared=set(decls))
-            if intra or cross:
-                rres = curate.add_relationships(root, intra=intra, cross=cross)
-                refs_added = len(rres.applied)
-                errors += rres.errors
+        found = PJ.find_reference_joins(org, runner, dialect, preset, dictionary_rows=dict_rows,
+                                        dictionary_cfg=dict_cfg, parents=parents)
+        intra, cross, skipped = _route_references(org, found.written)
+        found.skipped_target += skipped
+        written: set[tuple[str, str]] = set()
+        if intra or cross:
+            rres = curate.add_relationships(root, intra=intra, cross=cross)
+            refs_added = len(rres.applied)
+            errors += rres.errors
+            # what curate actually added: a join it refused keeps its stored candidate
+            written = {_applied_column(a) for a in rres.applied}
+        if found.review or written:
+            PJ.store_for_review(root, found.review, written)
+    refs = ({"relationships_added": refs_added,
+             "relationships_approved": len([s for s in found.written if s["review_state"] == "approved"]),
+             "relationships_for_review": len(found.review),
+             "tables_mapped_to_platform": {t: m["class"] for t, m in found.mapping.items()},
+             "class_hierarchy": hierarchy,
+             "reference_checks": found.probes,
+             "relationships_skipped_target_not_modelled": found.skipped_target,
+             "reference_notes": found.notes} if found is not None else {})
 
-    if not cols_applied and not refs_added:
-        _print_json({"enriched": False, "preset": preset, "fetched": fetched,
-                     "reference_fields_known": refs_declared,
-                     "relationships_skipped_target_not_modelled": refs_skipped_target,
+    if not cols_applied and not refs_added and not refs.get("relationships_for_review"):
+        _print_json({"enriched": False, "preset": preset, "fetched": fetched, **refs,
                      "reason": "nothing applicable for modelled columns", "errors": errors})
         return 0
     _print_json({"enriched": not errors, "preset": preset, "fetched": fetched,
                  "columns_enriched": cols_applied, "descriptions_inherited": inherited,
-                 "relationships_added": refs_added,
-                 "relationships_added_unverified": refs_unverified,
-                 "reference_fields_known": refs_declared,
-                 "relationships_skipped_target_not_modelled": refs_skipped_target,
-                 **provenance, "errors": errors})
+                 **refs, **provenance, "errors": errors})
     return 0 if not errors else 1
 
 
-def _build_verified_references(org, runner, dialect, ref_map: dict,
-                                declared: Optional[set[str]] = None) -> tuple[dict, list, int, int]:
-    """Turn a `field → target` map (preset known graph ∪ dictionary declarations) into reference
-    relationships, applied to EVERY modelled column with that name (inheritance-aware), and VERIFY
-    each candidate by value-overlap against the live data before keeping it:
-      overlap holds            → confirmed + system-approved when THIS database's dictionary declares
-                                 the reference (`declared`, its own foreign key); a reference only the
-                                 preset assumes stays inferred/unreviewed — matching values are
-                                 evidence, not a declaration (#509),
-      overlap can't be checked → inferred/unreviewed (target/from too big to scan, or probe cap hit),
-      overlap FAILS            → DROPPED (the standard join doesn't apply to this export — never
-                                 blindly trust the preset).
-    Returns `(intra, cross, skipped_target_count, unverified_count)`."""
-    from . import introspect as INTRO
-    specs: list[dict] = []
-    skipped_target = unverified = probes = 0
-    # resolve targets up front so we can verify before routing
-    tindex = {t.name.lower(): t for sa in org.subject_areas for t in sa.tables_defined}
-    for sa in org.subject_areas:
-        for t in sa.tables_defined:
-            for c in t.columns:
-                tgt = ref_map.get(c.name.lower())
-                if not tgt:
-                    continue
-                ttab = tindex.get(tgt.lower())
-                if ttab is None:
-                    skipped_target += 1
-                    continue
-                if not ttab.grain:
-                    continue
-                verified = None  # None = couldn't check
-                if INTRO._too_big_to_probe(t) or INTRO._too_big_to_probe(ttab):
-                    verified = None
-                elif probes < INTRO.FK_OVERLAP_PROBE_CAP:
-                    probes += 1
-                    verified = INTRO._overlaps(dialect, runner, t, c.name, ttab, ttab.grain[0])
-                if verified is False:
-                    continue  # standard join doesn't hold in this data → drop
-                spec = {"from_table": t.name, "from_column": c.name, "to_table": ttab.name}
-                if verified and c.name.lower() in (declared or set()):
-                    spec.update(confidence="confirmed", review_state="approved",
-                                signed_off_by="agami_enrich", signed_off_role="system",
-                                signed_off_at=INTRO._NOW,
-                                description=f"reference: {c.name} → {ttab.name}.{ttab.grain[0]} (value-overlap verified)")
-                elif verified:
-                    spec.update(confidence="inferred", review_state="unreviewed",
-                                description=f"reference: {c.name} → {ttab.name}.{ttab.grain[0]} "
-                                            "(preset's standard join, values overlap; not declared "
-                                            "by this database — confirm)")
-                else:
-                    unverified += 1
-                    spec["description"] = f"reference: {c.name} → {ttab.name}.{ttab.grain[0]} (not overlap-verified — confirm)"
-                specs.append(spec)
-    intra, cross, skipped_more = _route_references(org, specs)
-    return intra, cross, skipped_target + skipped_more, unverified
+def _applied_column(applied: str) -> tuple[str, str]:
+    """(from table, from column), lower-cased, of one `curate.add_relationships` applied entry:
+    `rel <area>/<table>.<column>→<table>` or `xrel <table>.<column>→<table>`."""
+    label = applied.split(" ", 1)[1]
+    label = label.split("/", 1)[1] if applied.startswith("rel ") else label
+    table, column = label.split("→", 1)[0].rsplit(".", 1)
+    return table.lower(), column.lower()
+
+
+def _metadata_sources(org, runner, dialect, preset: Optional[str]) -> tuple[Optional[str], dict]:
+    """The preset and `{role: (config, (schema, table), columns)}` for each of its sources found: a
+    modelled table first, else the catalog, in any schema and under a renamed layer's name (ACE-181).
+    `columns` maps each column the role reads to the table's spelling of it (`reference` may be
+    `reference_value` in an export that writes a reference as a value + link pair).
+
+    The catalog is read only for a platform whose shape the model shows (its record-id column, or
+    a column named the way an export names a link), or one named with --preset: a database with no
+    platform behind it costs no query, as before."""
+    modelled = {t.name.lower(): (t.schema_name, t.name) for sa in org.subject_areas for t in sa.tables_defined}
+    columns = {c.name.lower() for sa in org.subject_areas for t in sa.tables_defined for c in t.columns}
+    schemas = {s for s, _ in modelled.values()}
+    catalog: Optional[list] = None
+
+    def shaped(spec: dict) -> bool:
+        key, suffix = spec.get("key", "").lower(), spec.get("link_suffix", "").lower()
+        return bool(key and key in columns) or bool(suffix and any(c.endswith(suffix) for c in columns))
+
+    model_cols = {t.name.lower(): [c.name for c in t.columns] for sa in org.subject_areas for t in sa.tables_defined}
+    resolved: dict[tuple, Optional[dict[str, str]]] = {}
+
+    def fits(cfg: dict, suffixes: list[str]):
+        def check(schema: Optional[str], table: str) -> bool:
+            rows = INTRO._try(runner, dialect.sql_columns(schema, table)) or []
+            have = [str(r.get("column_name", "")) for r in rows]
+            resolved[(schema, table)] = MS.resolve_columns(cfg, have, suffixes)
+            return resolved[(schema, table)] is not None
+        return check
+
+    def where(cfg: dict, look: bool, suffixes: list[str]):
+        nonlocal catalog
+        if cfg["source"].lower() in modelled:
+            at = modelled[cfg["source"].lower()]
+            same = {v: v for k, v in cfg.items() if k.endswith("_col")}
+            return at, MS.resolve_columns(cfg, model_cols[cfg["source"].lower()], suffixes) or same
+        if not look:
+            return None
+        if catalog is None:
+            catalog = []
+            for r in INTRO._try(runner, dialect.sql_schemas()) or []:
+                s = r.get("schema_name")
+                catalog += [(t.get("schema_name") or s, t["table_name"])
+                            for t in INTRO._try(runner, dialect.sql_tables(s)) or [] if t.get("table_name")]
+        at = MS.locate(cfg["source"], catalog, schemas, fits(cfg, suffixes))
+        return (at, resolved[at]) if at else None
+
+    for name in [preset] if preset else list(MS.PRESETS):
+        spec = MS.PRESETS.get(name, {})
+        look = bool(preset) or shaped(spec)
+        suffixes = spec.get("column_suffixes") or [""]
+        found = {}
+        for role, cfg in spec.items():
+            if isinstance(cfg, dict) and cfg.get("source") and (hit := where(cfg, look, suffixes)):
+                found[role] = (cfg, *hit)
+        if found or preset:
+            return name, found
+    return None, {}
 
 
 def _route_references(org, specs: list[dict]) -> tuple[dict, list, int]:
@@ -1804,59 +2667,41 @@ def _route_references(org, specs: list[dict]) -> tuple[dict, list, int]:
     return dict(intra), cross, skipped_target
 
 
-def _load_render_prune():
-    """Import the `render_prune` script (the prune-page renderer) and return the module.
-
-    render_prune lives in the PLUGIN (`plugins/agami/scripts/`), not this package — a package-relative
-    import fails on every layout (`site-packages/` installed, `src/` in a dev checkout; neither has it).
-    Locate it via `AGAMI_PLUGIN_ROOT`, which the `sm` launcher always exports (deriving it from its own
-    location if the caller didn't), so it's present in this `python -m semantic_model.cli` subprocess even
-    under `sm`'s `cd /` + `PYTHONSAFEPATH` (an explicit `sys.path.insert` is honored). Raise a clear error
-    if it's unset or doesn't point at the plugin.
-    """
-    plugin_root = os.environ.get("AGAMI_PLUGIN_ROOT")
-    scripts_dir = Path(plugin_root).expanduser() / "scripts" if plugin_root else None
-    if scripts_dir and (scripts_dir / "render_prune.py").is_file():
-        d = str(scripts_dir)
-        if d not in sys.path:
-            sys.path.insert(0, d)
-        import render_prune  # noqa: E402
-        return render_prune
-    raise RuntimeError(
-        "render_prune.py not found — set AGAMI_PLUGIN_ROOT to the agami plugin dir (its scripts/ holds "
-        f"the prune-page renderer). AGAMI_PLUGIN_ROOT={plugin_root!r}"
-    )
-
-
 def cmd_discover(args) -> int:
-    """First pass: cheap discovery (tables + columns only) → inventory JSON +
-    a prune HTML page. The user prunes, then `introspect --tables <kept>` runs
-    the full build on only the kept tables. No grain/FK/row-count probes here."""
+    """First pass: cheap discovery (tables + columns only) → inventory JSON. The person picks
+    tables on a card in the chat, then `introspect --tables <kept>` runs the full build on only
+    the kept tables. No grain/FK/row-count probes here. No page is written: the prune page was
+    removed, and `--out` is still accepted from older callers but ignored (said in `note`)."""
     from . import introspect as INTRO
 
-    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True)
-    inventory = INTRO.discover_inventory(
-        args.profile,
-        args.db_type,
-        runner=runner,
-        tables=args.tables,
-        schemas=args.schemas,
-        bigquery_region=args.bigquery_region,
-    )
+    runner = INTRO.make_execute_sql_runner(args.profile, building_the_model=True,
+                                           artifacts_dir=args.artifacts)
+    try:
+        inventory = INTRO.discover_inventory(
+            args.profile,
+            args.db_type,
+            runner=runner,
+            tables=args.tables,
+            schemas=args.schemas,
+            bigquery_region=args.bigquery_region,
+            row_estimates=args.row_estimates,
+        )
+    except INTRO.ConnectionUnusable as exc:
+        sys.stderr.write(f"agami: {exc}\n")   # as `sm introspect`: a setup problem, not a traceback
+        return 2
 
     artifacts = Path(args.artifacts).expanduser()
     inv_path = (Path(args.inventory_out).expanduser() if args.inventory_out
                 else artifacts / args.profile / ".introspect" / "inventory.json")
     inv_path.parent.mkdir(parents=True, exist_ok=True)
-    inv_path.write_text(json.dumps(inventory, indent=2, default=str), encoding="utf-8")
+    from .scratch import LinkedTarget, write_replacing
+    try:
+        # replaced, never written through: a link at the name would carry the write elsewhere
+        write_replacing(inv_path, json.dumps(inventory, indent=2, default=str))
+    except LinkedTarget as exc:
+        _print_json({"error": str(exc)})
+        return 2
 
-    # Render the standalone prune page via the plugin's render_prune script (located by AGAMI_PLUGIN_ROOT).
-    render_prune = _load_render_prune()
-
-    manifest = render_prune.build_manifest(inventory)
-    out_path = Path(args.out).expanduser()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(render_prune.render(manifest), encoding="utf-8")
 
     _print_json({
         "profile": args.profile,
@@ -1864,9 +2709,72 @@ def cmd_discover(args) -> int:
         "column_mode": inventory["column_mode"],
         "schemas": inventory["schemas"],
         "inventory_path": str(inv_path),
-        "prune_html": str(out_path),
+        "prune_html": None,
+        **({"note": "--out is ignored: the prune page was removed; tables are picked on a card in the chat"}
+           if args.out else {}),
     })
     return 0
+
+
+def _add_out(sp: argparse.ArgumentParser) -> None:
+    """`--out <path>` on a verb whose output a skill keeps in a file: a shell redirect after the
+    launcher made the call a compound command no permission rule matches, so it stopped for
+    permission every time."""
+    sp.add_argument("--out", dest="out_file", default=None, metavar="PATH",
+                    help='write the output to PATH (atomically) instead of stdout, and print '
+                         '{"out": PATH, "bytes": N}')
+
+
+def write_atomically(path: Path, data: bytes) -> None:
+    """`data` at `path` through a temp file in the same folder and a rename, so a page or a later
+    command reading the file never sees it half written."""
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        # mkstemp makes the file 0600; a redirect would have made it 0666 less the umask.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _run_to_out(args) -> int:
+    """Run the verb with its stdout captured, then write those bytes to `--out`, whatever the exit
+    code, as the redirect it replaces did; the exit code passes through. A verb that raises writes
+    nothing, so no half answer is left for the next command to read. `--out` is only ever a scratch file or a
+    model's own datasource.md (semantic_model/scratch.py), checked before the verb runs."""
+    from . import scratch
+    try:
+        out = scratch.check_out(args.out_file)
+    except scratch.NotScratch as exc:
+        _print_json({"error": str(exc)})
+        return 2
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = args.func(args)
+    data = buf.getvalue().encode("utf-8")
+    write_atomically(out, data)
+    # one line: the skill reads it at a glance
+    print(json.dumps({"out": str(out), "bytes": len(data)}, ensure_ascii=False))
+    return rc
+
+
+def _no_abbreviations(parser: argparse.ArgumentParser) -> None:
+    """`allow_abbrev=False` on `parser` and every subparser under it. With abbreviations on, `--o`
+    meant `--out`, so a check that looked for `--out` (a permission hook, a reviewer) could be
+    walked past by writing less of it; an option is now only ever its full name."""
+    parser.allow_abbrev = False
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                _no_abbreviations(child)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1899,6 +2807,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("bundle", help="one-shot subject-area bundle")
     sp.add_argument("root")
+    _add_out(sp)
     sp.add_argument("--area", required=True)
     sp.set_defaults(func=cmd_bundle)
 
@@ -1908,6 +2817,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("org-draft", help="print a human-narrative STARTER for datasource.md (prompt only, no facts)")
     sp.add_argument("root")
+    _add_out(sp)
     sp.set_defaults(func=cmd_org_draft)
 
     sp = sub.add_parser("org-context", help="print the full domain context (human narrative + model-derived summary + glossary) for the LLM")
@@ -1916,18 +2826,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("set-org", help="write the company name / description into the deployment organization record")
     sp.add_argument("artifacts_dir")
-    sp.add_argument("--name", default=None)
-    sp.add_argument("--description", default=None)
+    name = sp.add_mutually_exclusive_group()
+    name.add_argument("--name", default=None)
+    name.add_argument("--name-file", default=None,
+                      help="a UTF-8 file holding the name, used as written (one trailing newline dropped)")
+    desc = sp.add_mutually_exclusive_group()
+    desc.add_argument("--description", default=None)
+    desc.add_argument("--description-file", default=None,
+                      help="a UTF-8 file holding the description, used as written (one trailing newline "
+                           "dropped)")
     sp.set_defaults(func=cmd_set_org)
+
+    sp = sub.add_parser("set-personal-data", help="build-only: who keeps people from seeing personal data, "
+                        "kept in <artifacts_dir>/local/.config and never deployed")
+    sp.add_argument("artifacts_dir")
+    sp.add_argument("setting", choices=list(BS.PERSONAL_DATA_CHOICES),
+                    help="enforced_by_warehouse: the warehouse's own security does it, so a build flags "
+                         "nothing; flagged_by_agami: agami flags and asks (the default)")
+    sp.set_defaults(func=cmd_set_personal_data)
 
     sp = sub.add_parser("examples", help="rank prompt examples for a query")
     sp.add_argument("root")
     sp.add_argument("--area", required=True)
-    sp.add_argument("--query", required=True)
+    sp.add_argument("--query", default=None,
+                    help="the question; without it, --metric lists the examples tagged with that metric")
     sp.add_argument("--top-k", type=int, default=5)
     sp.add_argument("--metric", action="append", default=None,
                     help="a metric the question uses, by name or by the selector get_datasource_schema gave "
-                         "(repeatable): examples tagged with it rank first")
+                         "(repeatable): examples tagged with it rank first; alone, only those are listed")
     sp.set_defaults(func=cmd_examples)
 
     sp = sub.add_parser("preflight", help="fan-trap / chasm-trap pre-flight check")
@@ -2006,11 +2932,69 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("model-tree", help="browsable area→table→column tree (incl. rejected)")
     sp.add_argument("root")
+    _add_out(sp)
     sp.set_defaults(func=cmd_model_tree)
+
+    sp = sub.add_parser("batch-id", help="print a fresh stamp for the names of one page's scratch files")
+    sp.set_defaults(func=cmd_batch_id)
+
+    sp = sub.add_parser("choose-folder", help="save the folder the person chose as agami's artifacts folder (~/.config/agami/path), checked first; run before init-local")
+    sp.add_argument("artifacts_dir", help="the chosen folder, written out in full")
+    sp.set_defaults(func=cmd_choose_folder)
+
+    sp = sub.add_parser("init-local", help="create <artifacts_dir>/local/ (0700) and its scratch folder, and make .gitignore ignore local/; --sample also writes the sample database's credential")
+    sp.add_argument("artifacts_dir", help="agami's artifacts folder, written out in full")
+    sp.add_argument("--sample", action="store_true",
+                    help="write local/credentials.example for the sample database (never over an existing one)")
+    sp.set_defaults(func=cmd_init_local)
+
+    sp = sub.add_parser("set-config", help="write checked fields into <artifacts_dir>/local/.config (0600), keeping every other key")
+    sp.add_argument("artifacts_dir", help="agami's artifacts folder, written out in full")
+    sp.add_argument("--tier", default=None, help="cli | duckdb | python")
+    sp.add_argument("--active-profile", default=None, dest="active_profile")
+    sp.add_argument("--python3", default=None, help="the interpreter agami runs: an absolute path, or $AGAMI_PYTHON as set (saved as the path it names)")
+    sp.add_argument("--tool", action="append", default=[], metavar="NAME=PATH",
+                    help="a native query tool's absolute path: psql, mysql, snowsql, sqlite3 or duckdb (repeatable)")
+    sp.add_argument("--identity-file", default=None, dest="identity_file",
+                    help='a scratch file holding {"email": ..., "role": ...}, the reviewer as typed')
+    sp.set_defaults(func=cmd_set_config)
+
+    sp = sub.add_parser("progress", help="the build's latest progress line, ready to post, with a bar from its own counts; --wait N returns when the log moves on")
+    sp.add_argument("root", help="the model folder, <artifacts_dir>/<profile>")
+    sp.add_argument("--wait", type=float, default=0.0,
+                    help="wait up to this many seconds for the next line (default 0: answer now); "
+                         "adds `list`, the step list `sm steps` prints")
+    sp.set_defaults(func=cmd_progress)
+
+    sp = sub.add_parser("steps", help="the onboarding step list, status and counts read from disk, as a short list to copy; --mark <id>=<status> records a step first")
+    sp.add_argument("root", help="the model folder, <artifacts_dir>/<profile> (need not exist yet)")
+    sp.add_argument("--full", action="store_true",
+                    help="print every step's id, label, status and count and the timeline path, not the short list")
+    sp.add_argument("--mark", action="append", default=[], metavar="ID=STATUS",
+                    help="mark a step in_progress, done or skipped (repeatable, applied in order)")
+    sp.set_defaults(func=cmd_steps)
+
+    sp = sub.add_parser("summary", help="the onboarding's closing summary as markdown, ready to post: totals, the per-area table, what waits for sign-off, and the 'Set up in …' line")
+    sp.add_argument("root", help="the model folder, <artifacts_dir>/<profile>")
+    sp.add_argument("--json", action="store_true",
+                    help='print {"markdown": <the same text>, "totals": {...}} instead')
+    sp.set_defaults(func=cmd_summary)
+
+    sp = sub.add_parser("overview", help="per-area numbers for an overview card: tables, %% described, metrics/joins (and how many await sign-off), examples")
+    sp.add_argument("root")
+    sp.set_defaults(func=cmd_overview)
+
 
     sp = sub.add_parser("coverage", help="per-table column-description coverage + enrichment-completeness verdict (ok:false ⇒ columns were skipped)")
     sp.add_argument("root")
     sp.set_defaults(func=cmd_coverage)
+
+    sp = sub.add_parser("profile", help="what the build read from the data: per-column fill, distinct counts, "
+                                        "ranges, frequent values and findings, and every join's check")
+    sp.add_argument("root")
+    sp.add_argument("--table", nargs="*", default=None, help="only these tables (bare or schema.table)")
+    _add_out(sp)
+    sp.set_defaults(func=cmd_profile)
 
     sp = sub.add_parser("choice-coverage", help="coded columns whose choice_field labels are still blank (value-enum decode not done)")
     sp.add_argument("root")
@@ -2028,8 +3012,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("set-description", help="write the datasource's one-line description onto datasource.yaml (what list_datasources routes on)")
     sp.add_argument("root")
-    sp.add_argument("--description", required=True, help="one line: what this datasource holds and when to query it")
+    desc = sp.add_mutually_exclusive_group(required=True)
+    desc.add_argument("--description", help="one line: what this datasource holds and when to query it")
+    desc.add_argument("--description-file",
+                      help="a UTF-8 file holding that line, used as written (one trailing newline dropped)")
     sp.set_defaults(func=cmd_set_description)
+
+    sp = sub.add_parser("set-fiscal-year", help="record the month the fiscal year starts in, as the person answered it")
+    sp.add_argument("root")
+    sp.add_argument("--month", type=int, required=True, help="1 (January) to 12 (December)")
+    sp.set_defaults(func=cmd_set_fiscal_year)
 
     sp = sub.add_parser("curate", help="apply exclude/include/approve/reject/edit/move/add ops (validated)")
     sp.add_argument("root")
@@ -2044,6 +3036,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "stamps it on the item as its sign-off (an approve needs it), while an edit to what an "
                          "approved item computes or connects sends it back to review as stale")
     sp.add_argument("--role", default=None, help="the signer's role, recorded and stamped with --signer")
+    sp.add_argument("--allow", default=None, metavar="FIELD,FIELD",
+                    help="comma-separated: refuse the whole batch unless every op is an edit of one "
+                         "of these fields (for proposals a subagent returned)")
+    sp.add_argument("--area", default=None,
+                    help="with --allow: refuse the batch unless every op is in this subject area")
+    sp.add_argument("--tables", default=None, metavar="T1,T2",
+                    help="with --allow: refuse the batch unless every op edits one of these tables")
     sp.set_defaults(func=cmd_curate, after_parse=lambda a, extra, sp=sp: _one_ops_file(sp, a, extra))
 
     sp = sub.add_parser("history", help="the model's curation log, newest first (what changed, when, by whom, the prior value)")
@@ -2086,6 +3085,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--file", required=True, help="JSON: a list of items (or {metrics:[…]}/{entities:[…]})")
     sp.add_argument("--signer", default=None)
     sp.add_argument("--role", default=None)
+    sp.add_argument("--profile", default=None,
+                    help="run each metric's SQL over zero rows on this database first; nothing is "
+                         "written if one fails (a metric over several tables is reported not_test_run)")
+    sp.add_argument("--from-subagent", action="store_true", dest="from_subagent",
+                    help="the file is an onboarding subagent's: each item lands unreviewed whatever it "
+                         "claims, and a name already in the area is skipped, never replaced")
     sp.set_defaults(func=cmd_add)
 
     sp = sub.add_parser("add-example", help="append/replace NL→SQL examples (prompt_examples/<area>/examples.yaml)")
@@ -2107,9 +3112,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--area", action="append", default=None,
                     help="subject area (repeatable); omit for every area in the model. "
                          "Several or none print one combined result: per-area entries plus totals")
-    sp.add_argument("--question", required=True, action="append",
-                    help="exact question text of an example to reject (repeatable for several); "
-                         "across several areas name it <area>/<question> unless only one area has it")
+    questions = sp.add_mutually_exclusive_group(required=True)
+    questions.add_argument("--question", action="append",
+                           help="exact question text of an example to reject (repeatable for several); "
+                                "across several areas name it <area>/<question> unless only one area has it")
+    questions.add_argument("--question-file",
+                           help="a UTF-8 file with one such question per line, each used as written")
     sp.add_argument("--signer", default=None, help="who rejected it (recorded in the curation log)")
     sp.add_argument("--role", default=None)
     sp.set_defaults(func=cmd_remove_example_areas)
@@ -2154,6 +3162,15 @@ def build_parser() -> argparse.ArgumentParser:
                          "(see #564); never replaces a description a person wrote")
     sp.set_defaults(func=cmd_describe_file)
 
+    sp = sub.add_parser("open-questions", help="what the data can't settle: candidate ambiguities checked by running both readings, plus coded values and columns the build couldn't read (read-only; nothing is declared)")
+    sp.add_argument("root")
+    sp.add_argument("--profile", required=True, help="the database to probe (bounded aggregates only)")
+    sp.add_argument("--all", action="store_true",
+                    help="the review page's list: every item, uncapped and without cards, the build's own "
+                         "guesses to confirm, and a few sample values of each unclear column")
+    _add_out(sp)
+    sp.set_defaults(func=cmd_open_questions)
+
     sp = sub.add_parser("suggest-units", help="list numeric money columns (for currency-unit stamping) via the tested name matcher")
     sp.add_argument("root")
     sp.set_defaults(func=cmd_suggest_units)
@@ -2184,6 +3201,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "Several or none print one combined result: per-area entries plus totals")
     sp.add_argument("--profile", required=True, help="credentials profile (for live-DB execution)")
     sp.add_argument("--preview", type=int, default=10, help="max result rows per seed in the dashboard preview (default 10)")
+    _add_out(sp)
     sp.set_defaults(func=cmd_seed_validate_areas)
 
     sp = sub.add_parser("introspect", help="introspect a live DB into the semantic model")
@@ -2211,7 +3229,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="batched build: introspect only --tables this call, MERGE into the existing "
                          "model (prior tables loaded, not re-queried), write the union. Call once per "
                          "batch for quick foreground progress on a big schema (no background monitor).")
+    sp.add_argument("--batch", default=None,
+                    help="this call's place in a batched build, as n/total (e.g. 3/5): written as the "
+                         "progress log's first line, for the progress page")
     sp.set_defaults(func=cmd_introspect)
+
+    sp = sub.add_parser("dictionary-joins",
+                        help="offer the joins the applied data dictionary states (FK -> table.column) as "
+                             "join candidates, each checked once on the data; --unjoined lists those "
+                             "with no join yet, without reading the database")
+    sp.add_argument("root")
+    sp.add_argument("--profile", default=None)
+    sp.add_argument("--db-type", default=None, dest="db_type")
+    sp.add_argument("--unjoined", action="store_true",
+                    help="only list the columns the dictionary calls references that no join reads from")
+    sp.set_defaults(func=cmd_dictionary_joins)
 
     sp = sub.add_parser("enrich-metadata",
                         help="enrich columns from the DB's own metadata/lookup tables "
@@ -2233,7 +3265,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="postgres|mysql|snowflake|bigquery|redshift|sqlite|sqlserver|"
                          "databricks|trino|oracle|duckdb|supabase")
     sp.add_argument("--artifacts", required=True, help="artifacts_dir (inventory: <artifacts>/<profile>/.introspect/)")
-    sp.add_argument("--out", required=True, help="output HTML path for the prune page")
+    sp.add_argument("--out", default=None, help="ignored (the prune page was removed); kept so older callers don't fail")
     sp.add_argument("--inventory-out", default=None, dest="inventory_out",
                     help="override inventory JSON path (default <artifacts>/<profile>/.introspect/inventory.json)")
     sp.add_argument("--tables", nargs="*", default=None,
@@ -2241,8 +3273,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--schemas", nargs="*", default=None,
                     help="restrict discovery to these schemas (the user's schema pick)")
     sp.add_argument("--bigquery-region", default="region-us", dest="bigquery_region")
+    sp.add_argument("--row-estimates", action="store_true", dest="row_estimates",
+                    help="add each table's row estimate from one catalog-statistics read, where the "
+                         "database keeps one (never a count) — for the table picker page")
     sp.set_defaults(func=cmd_discover)
 
+    _no_abbreviations(p)
     return p
 
 
@@ -2300,12 +3336,49 @@ def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     return args
 
 
+# Every option that names a file a verb reads, and every one that names a file or folder it writes
+# besides the model it is given. Under the scratch-only guard each must be a scratch file (or, out,
+# a model's datasource.md): the readers check again as they open, these catch the rest up front.
+_NAMED_INPUTS = ("ops", "ops_file", "file", "tables_file", "sql_file", "plan", "csv_file",
+                 "name_file", "description_file", "question_file", "spec", "items", "identity_file")
+_NAMED_OUTPUTS = ("out", "out_file", "inventory_out", "progress")
+
+
+def _scratch_only_refusal(args) -> Optional[str]:
+    """Under `AGAMI_SCRATCH_ONLY=1`, why the call names a file it may not, else None."""
+    from . import scratch
+    if not scratch.guarded():
+        return None
+    try:
+        for attr in _NAMED_INPUTS + _NAMED_OUTPUTS:
+            value = getattr(args, attr, None)
+            for v in value if isinstance(value, list) else [value]:
+                if isinstance(v, str) and v:
+                    if attr in _NAMED_OUTPUTS:
+                        scratch.check_out(v)
+                    else:
+                        scratch.check_input(v)
+    except scratch.NotScratch as exc:
+        return str(exc)
+    return None
+
+
 def main(argv=None) -> int:
     _utf8_stdio()
     _enter_caller_cwd()
     args = _parse_args(argv)
+    refused = _scratch_only_refusal(args)
+    if refused:
+        _print_json({"error": refused})
+        return 2
     try:
+        if getattr(args, "out_file", None):
+            return _run_to_out(args)
         return args.func(args)
+    except L.OutsideModel as e:
+        # The path as the model wrote it, never what is in the file.
+        _print_json({"error": "outside_model", "detail": str(e)})
+        return 1
     except FileNotFoundError as e:
         # No model at this root yet. This is an expected, clean signal (not a crash):
         # callers fold the "does a model exist?" check into their first real command

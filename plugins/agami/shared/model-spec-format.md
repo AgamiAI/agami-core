@@ -2,7 +2,7 @@
 
 A model spec is a person's own description of their semantic model, written in a spreadsheet: which
 subject areas there are, which area owns each table, how the tables join, the metrics, the columns
-that must not be shown row by row, and the rules every answer follows. agami-connect builds the model
+that hold personal data, and the rules every answer follows. agami-connect builds the model
 **exactly** as the workbook says, in one validated step (`sm apply-spec`).
 
 It exists for warehouses whose structure cannot be read off the catalog: views with no declared
@@ -46,7 +46,7 @@ and keep the two in different areas: one area can't hold two tables with the sam
 | Condition | instead of the two columns, a full join condition, for anything beyond `a = b` — e.g. `sales_f.customer_ntrl_key = customer_d.customer_ntrl_key AND customer_d.current_flag = 'Y'` |
 | Role | what the join means in a question: `Approver`, `Ship-to customer`, `Customer (current)`. When two tables join more than one way, this is how the right join is picked |
 | Cardinality | `many_to_one` (default), `one_to_many`, `one_to_one` |
-| Approved | `yes` signs the join off, as the person running agami-connect (it asks first); anything else leaves it for review in the model explorer |
+| Approved | `yes` signs the join off, as the person running agami-connect (it asks first); anything else leaves it for review in `/agami-model review` |
 
 You don't say which area a join lives in: it goes in the area that owns both tables, otherwise it
 becomes a join between the two owning areas — which is where questions will find it.
@@ -80,7 +80,9 @@ Columns sheet instead. A plain aggregate here is flagged on the dry run, not ref
 
 ### Sensitive columns (optional)
 
-`Table`, `Column` — values never returned row by row (counting, filtering and grouping still work).
+`Table`, `Column` — flagged as personal data. Answers prefer counting, filtering and grouping on them,
+but a flag does not stop a query returning their values; the answer's receipt says when one did. To
+keep a column out of every query, hide it.
 
 ### Rules (optional)
 

@@ -4,9 +4,9 @@ HTML report renderer for agami-query.
 
 Reads plugins/agami/shared/chart-template.html, substitutes every placeholder
 (including the inline agami logos from shared/agami-logo-{dark,light}.svg),
-and writes a self-contained HTML file containing one or more sections. Each
-section has its own chart + table + insight + SQL — but they all live in
-the same file. Stdlib only.
+and writes a self-contained HTML file (Chart.js is inlined, so it loads nothing from the
+network) containing one or more sections. Each section has its own chart + table + insight +
+SQL — but they all live in the same file. Stdlib only.
 
 The agami-query SKILL invokes this script in Phase 4e instead of
 doing template substitution through the LLM's Read + Write tools — that
@@ -53,10 +53,15 @@ import os
 import sys
 from pathlib import Path
 
+import _scratch_out
+from _page_fill import fill, html_text, script_json
+from _read_only_view import make_read_only
+
 VALID_TYPES = {"bar", "line", "pie", "doughnut", "scatter"}
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
 TEMPLATE_PATH = SHARED_DIR / "chart-template.html"
+CHARTJS_PATH = SHARED_DIR / "vendor" / "chart.umd.min.js"  # Chart.js 4.4.1, MIT; inlined, never fetched
 LOGO_DARK_PATH = SHARED_DIR / "agami-logo-dark.svg"   # dark text — for light backgrounds
 LOGO_LIGHT_PATH = SHARED_DIR / "agami-logo-light.svg"  # light text — for dark backgrounds
 
@@ -199,27 +204,28 @@ def render(
     logo_dark_svg = LOGO_DARK_PATH.read_text(encoding="utf-8")
     logo_light_svg = LOGO_LIGHT_PATH.read_text(encoding="utf-8")
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
+    chartjs = CHARTJS_PATH.read_text(encoding="utf-8")
 
-    # JSON embeds carry user/model text (SQL, insights, descriptions). Escape `</` so a
-    # `</script>` can't terminate the <script> block (JS unescapes `<\/` → `</`). The
-    # template's doc comment has no real `{{…}}` tokens, so a user `-->` can't close it.
-    def j(obj):
-        return json.dumps(obj).replace("</", "<\\/")
+    # JSON embeds carry user/model text (SQL, insights, descriptions); `script_json` keeps it from
+    # ending or holding open the <script> block. The template's doc comment has no real `{{…}}`
+    # tokens, so a user `-->` can't close it.
+    j = script_json
 
-    out = (
-        template
-        .replace("{{REPORT_TITLE}}", title)
-        .replace("{{REPORT_TITLE_JSON}}", j(title))
-        .replace("{{REPORT_SUMMARY_JSON}}", j(summary or ""))
-        .replace("{{GENERATED_AT}}", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
-        .replace("{{SECTIONS_JSON}}", j(sections))
+    # One pass, so a placeholder name typed into a title or a section stays text: filled in by a
+    # later replace it spliced the stylesheet into the sections JSON, or the library in a second time.
+    return fill(template, {
+        "CHARTJS": chartjs,
+        "REPORT_TITLE": html_text(title),
+        "REPORT_TITLE_JSON": j(title),
+        "REPORT_SUMMARY_JSON": j(summary or ""),
+        "GENERATED_AT": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "SECTIONS_JSON": j(sections),
         # `null` for receipt-less reports — the template's JS checks `if (receipt)` and skips.
-        .replace("{{RECEIPT_JSON}}", j(receipt))
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark_svg)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light_svg)
-        .replace("{{THEME_CSS}}", theme_css)
-    )
-    return out
+        "RECEIPT_JSON": j(receipt),
+        "AGAMI_LOGO_DARK_TEXT": logo_dark_svg,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light_svg,
+        "THEME_CSS": theme_css,
+    })
 
 
 def main() -> int:
@@ -241,6 +247,8 @@ def main() -> int:
     )
 
     p.add_argument("--out", required=True)
+    p.add_argument("--read-only", action="store_true",
+                   help="hide the change controls and paste-back dialog (the full view shown from a question card)")
     args = p.parse_args()
 
     if args.sections_file:
@@ -261,8 +269,9 @@ def main() -> int:
             return 1
 
     out_path = Path(os.path.expanduser(args.out))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(render(title=args.title, summary=args.summary, sections=sections, receipt=receipt), encoding="utf-8")
+    html = render(title=args.title, summary=args.summary, sections=sections, receipt=receipt)
+    # Owner-only (0600): the page carries the query's rows.
+    _scratch_out.save(out_path, make_read_only(html) if args.read_only else html)
     print(f"Wrote {out_path} ({len(sections)} section{'s' if len(sections) != 1 else ''}"
           f"{', with trust receipt' if receipt else ''})")
     return 0

@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import html
 import json
 import os
 import re
 import sys
 from pathlib import Path
+
+import _scratch_out
+from _page_fill import fill, html_text, script_json
+from _read_only_view import make_read_only
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
 TEMPLATE_PATH = SHARED_DIR / "reconcile-intake-template.html"
@@ -92,10 +95,6 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
-def _script_json(payload) -> str:
-    return json.dumps(payload).replace("<", "\\u003c")
-
-
 def render(*, title: str, profile: str, run: str, items: list[dict]) -> str:
     for i, item in enumerate(items):
         _validate_item(item, i)
@@ -107,15 +106,15 @@ def render(*, title: str, profile: str, run: str, items: list[dict]) -> str:
             item.setdefault(key, None)
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     values = {
-        "REPORT_TITLE": html.escape(title),
+        "REPORT_TITLE": html_text(title),
         "GENERATED_AT": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "PROFILE": html.escape(profile or ""), "RUN": html.escape(run or ""),
-        "PROFILE_JSON": _script_json(profile or ""), "RUN_JSON": _script_json(run or ""),
-        "ITEMS_JSON": _script_json(projected),
+        "PROFILE": html_text(profile or ""), "RUN": html_text(run or ""),
+        "PROFILE_JSON": script_json(profile or ""), "RUN_JSON": script_json(run or ""),
+        "ITEMS_JSON": script_json(projected),
         "AGAMI_LOGO_DARK_TEXT": _read(LOGO_DARK_PATH), "AGAMI_LOGO_LIGHT_TEXT": _read(LOGO_LIGHT_PATH),
         "THEME_CSS": _read(THEME_PATH), "PAGE_CSS": _read(PAGE_CSS_PATH),
     }
-    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m.group(1), m.group(0)), template)
+    return fill(template, values)
 
 
 def main(argv=None) -> int:
@@ -126,6 +125,8 @@ def main(argv=None) -> int:
     p.add_argument("--items-file", help="JSON array of page items")
     p.add_argument("--intake-file", help="the output of `reconcile.py intake`; the items are derived from it")
     p.add_argument("--out", required=True)
+    p.add_argument("--read-only", action="store_true",
+                   help="hide the change controls and paste-back dialog (the full view shown from a question card)")
     args = p.parse_args(argv)
     if bool(args.items_file) == bool(args.intake_file):
         sys.stderr.write("pass exactly one of --items-file or --intake-file\n")
@@ -141,8 +142,8 @@ def main(argv=None) -> int:
         sys.stderr.write(f"render_reconcile_intake: {exc}\n")
         return 1
     out_path = Path(os.path.expanduser(args.out))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(page, encoding="utf-8")
+    # Owner-only (0600): the page carries the person's numbers and questions.
+    _scratch_out.save(out_path, make_read_only(page) if args.read_only else page)
     print(f"Wrote {out_path} ({len(items)} row{'s' if len(items) != 1 else ''})")
     return 0
 

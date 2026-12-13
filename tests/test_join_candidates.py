@@ -103,12 +103,16 @@ def test_an_undeclared_matching_column_is_a_candidate_and_is_not_written(tmp_pat
     assert cand["op"] == {"op": "add", "kind": "relationship", "from_table": "orders", "from_column": "cust_ref",
                           "to_table": "customers", "to_column": "id", "relationship": "many_to_one",
                           "from_schema": "main", "to_schema": "main",
-                          "description": "found by introspection: " + cand["evidence"]["summary"]}
+                          "description": "found by introspection: its values match customers.id"}
     assert cand["evidence"]["found_by"] == "type"
-    assert (cand["evidence"]["matched"], cand["evidence"]["sampled"], cand["evidence"]["match_rate"]) == (3, 3, 1.0)
+    assert (cand["evidence"]["matched"], cand["evidence"]["sampled"], cand["evidence"]["match_rate"]) == (4, 4, 1.0)
+    assert cand["evidence"]["values"] == 3
     text = report.render()
     assert "## join candidates" in text
-    assert f"+ {_CUST_REF}: 100.0% of sampled orders.cust_ref values found in customers.id" in text
+    # Says whether it was every value (#448): all of them here, the whole table read.
+    assert cand["evidence"]["read"] == "whole"
+    assert (f"+ {_CUST_REF}: all 3 values of orders.cust_ref are found in customers.id "
+            "(whole table checked)") in text
     assert "--candidate <id>" in text and str(out) in doc["how_to_accept"]
 
 
@@ -119,7 +123,8 @@ def test_a_low_overlap_pair_is_reported_as_rejected_not_offered(tmp_path):
     rejected = "main.orders.product_code->main.products.sku"
     assert rejected in low and rejected not in {c["id"] for c in doc["candidates"]}
     assert low[rejected]["evidence"]["match_rate"] == 0.25
-    assert f"- {rejected} (low overlap, not offered): 25.0%" in report.render()
+    assert (f"- {rejected} (low overlap, not offered): 1 of 4 orders rows find their product_code in "
+            "products.sku (25%") in report.render()
 
 
 def test_the_name_guessed_join_is_written_as_before_and_not_listed(tmp_path):
@@ -164,12 +169,14 @@ def test_the_probe_cap_stops_the_scan_and_says_so(tmp_path, monkeypatch):
     assert "stopped after 1 probes" in report.render()
 
 
-def test_the_probes_are_bounded_reads(tmp_path):
+def test_the_probes_are_bounded_reads(tmp_path, monkeypatch):
+    # Above the size guard a check reads a bounded sample, never the whole table.
+    monkeypatch.setattr(I.PF, "JOIN_WHOLE_MAX_ROWS", 0)
     seen: list[str] = []
     _build(tmp_path, seen=seen)
-    probes = [s for s in seen if "AS sampled" in s]
+    probes = [s for s in seen if "AS rows_read" in s]
     assert probes
-    assert all(s.lstrip().upper().startswith("SELECT") and f"LIMIT {I._CANDIDATE_SAMPLE}" in s for s in probes)
+    assert all(s.lstrip().upper().startswith("SELECT") and f"LIMIT {I.PF.JOIN_SAMPLE_ROWS}" in s for s in probes)
 
 
 def test_a_dry_run_writes_no_candidates_file(tmp_path):
@@ -325,7 +332,7 @@ def test_candidate_pairs_come_lazily_in_a_fixed_priority_order():
     import inspect
     import itertools
     tables = [_t(f"t{i}", [_ID, {"name": f"t{(i + 1) % 6}_id", "type": "integer"},
-                           {"name": "ref", "type": "integer"}, {"name": "tag", "type": "string"}],
+                           {"name": "ref", "type": "string"}, {"name": "tag", "type": "string"}],
                  grain=["id"], unique_keys=[["tag"]]) for i in range(6)]
     gen = I._candidate_pairs([], tables, None)
     assert inspect.isgenerator(gen)
@@ -345,3 +352,78 @@ def test_a_refresh_tells_filtered_joins_apart_by_their_literals():
                                     relationship="many_to_one")
     assert not I._same_join(rel(on.format("Y")), rel(on.format("y")))
     assert I._same_join(rel(on.format("Y")), rel("  " + on.format("Y").upper().replace(" AND ", "  and ")))
+
+
+def test_a_whole_number_named_for_its_table_is_scanned_and_one_named_for_nothing_is_not():
+    """An integer is tested when its name names the target (`acct_no` -> accounts, `prd_key` ->
+    products, `orderid` -> orders); on type overlap alone, or a name for its role, it is not."""
+    ints = ["acct_no", "prd_key", "orderid", "widget", "manager_id"]
+    tables = [_t("accounts", [_ID], grain=["id"]), _t("orders", [_ID], grain=["id"]),
+              _t("products", [_ID], grain=["id"]),
+              _t("lines", [_ID, *({"name": n, "type": "integer"} for n in ints)], grain=["id"])]
+    pairs = {(c.name, u.name) for _, t, c, u, _k in I._candidate_pairs([], tables, None)
+             if t.name == "lines"}
+    assert {("acct_no", "accounts"), ("prd_key", "products"), ("orderid", "orders")} <= pairs
+    assert not any(c in ("widget", "manager_id") for c, _ in pairs)
+    assert ("acct_no", "orders") not in pairs and ("orderid", "accounts") not in pairs
+
+
+# --- each candidate says which answer its card recommends (ported from #662) ---
+# A name hint (the column's first word starts the table's name) is not enough on its own: a count or
+# a code that starts with the table's word matches small ids by chance too.
+_HINT_SCHEMA = (
+    "CREATE TABLE seats(id INTEGER PRIMARY KEY, label TEXT);"
+    "CREATE TABLE stores(id INTEGER PRIMARY KEY, city TEXT);"
+    "CREATE TABLE statuses(id INTEGER PRIMARY KEY, label TEXT);"
+    "CREATE TABLE regions(id INTEGER PRIMARY KEY, code TEXT UNIQUE);"
+    "CREATE TABLE payments(id INTEGER PRIMARY KEY, seats_taken INTEGER, store_visits INTEGER,"
+    " status_code INTEGER, store_no INTEGER, region_code TEXT);"
+    "INSERT INTO seats VALUES (1, 'a'), (2, 'b'), (3, 'c');"
+    "INSERT INTO stores VALUES (1, 'x'), (2, 'y'), (3, 'z');"
+    "INSERT INTO statuses VALUES (1, 'open'), (2, 'paid'), (3, 'void');"
+    "INSERT INTO regions VALUES (1, 'north'), (2, 'south');"
+    "INSERT INTO payments VALUES (1, 1, 2, 1, 1, 'north'), (2, 2, 3, 2, 2, 'south'), (3, 3, 1, 3, 3, 'north');"
+)
+
+
+def _recommended(tmp_path, schema: str) -> dict:
+    _, _, out = _build(tmp_path, schema)
+    return {c["id"]: c["recommend"] for c in _candidates(out)["candidates"]}
+
+
+def test_a_join_the_columns_name_points_at_is_recommended(tmp_path):
+    _, _, out = _build(tmp_path)
+    assert {c["id"]: c["recommend"] for c in _candidates(out)["candidates"]}[_CUST_REF] == "add"
+
+
+def test_a_join_below_the_bar_is_recommended_to_be_left_out(tmp_path):
+    _, _, out = _build(tmp_path)
+    doc = _candidates(out)
+    assert doc["low_overlap"] and {c["recommend"] for c in doc["low_overlap"]} == {"leave_out"}
+
+
+@pytest.mark.parametrize("candidate", [
+    "main.payments.seats_taken->main.seats.id",     # a count of seats
+    "main.payments.store_visits->main.stores.id",   # a count of visits
+    "main.payments.status_code->main.statuses.id",  # a code, against an integer id
+])
+def test_a_name_hint_with_a_non_reference_word_is_left_out(tmp_path, candidate):
+    assert _recommended(tmp_path, _HINT_SCHEMA)[candidate] == "leave_out"
+
+
+@pytest.mark.parametrize("candidate", [
+    "main.payments.store_no->main.stores.id",         # the word, then a reference suffix
+    "main.payments.region_code->main.regions.code",   # a code against the table's own code
+])
+def test_a_name_hint_followed_by_a_reference_word_is_added(tmp_path, candidate):
+    assert _recommended(tmp_path, _HINT_SCHEMA)[candidate] == "add"
+
+
+def test_the_reference_rule_reads_the_name_and_the_key():
+    t = I.Table(name="stores", columns=[])
+    assert I._reference_like("store", t, "id") and I._reference_like("store_ref", t, "id")
+    assert I._reference_like("STORE_FK", t, "id") and I._reference_like("store_num", t, "id")
+    assert not I._reference_like("store_visits", t, "id")
+    assert not I._reference_like("store_code", t, "id") and I._reference_like("store_code", t, "store_code")
+    assert not I._reference_like("store_id_old", t, "id") and not I._reference_like("st_ref", t, "id")
+    assert not I._reference_like("", t, "id") and not I._reference_like("shop_ref", t, "id")

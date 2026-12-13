@@ -60,6 +60,8 @@ def test_receipt_fields_are_the_version_pin_and_the_five_sections_in_order():
     and the same guard now works by pinning the intended ones."""
     assert [f.name for f in fields(Receipt)] == [
         "model_version",
+        # ACE-177: which agami-core assembled it, beside which model it was checked against.
+        "agami_core_version",
         *Receipt.SECTIONS,
     ]
 
@@ -111,7 +113,8 @@ def test_an_undetermined_receipt_covers_a_section_added_to_the_type():
     source, because "it iterates" is the property, not the spelling."""
     receipt = guardrail.undetermined_receipt("r")
     marked = [name for name in Receipt.SECTIONS if getattr(receipt, name).undetermined == "r"]
-    assert len(marked) == len(Receipt.SECTIONS) == len(fields(Receipt)) - 1
+    # Every field but the two version pins is a section.
+    assert len(marked) == len(Receipt.SECTIONS) == len(fields(Receipt)) - 2
 
 
 def test_an_assembled_receipt_maps_onto_the_contract_with_tuple_items():
@@ -231,7 +234,11 @@ CONTRACT_RULES = frozenset({
 # `datasource` on an organization serving several. It is a routing decision made before any statement
 # or model is consulted, which the contract's list predates. It belongs in the contract; until it is
 # transcribed there, it is declared here so the drift this test guards against stays visible.
-LOCAL_ADDITIONS: frozenset[str] = frozenset({"datasource_required", "stale_model", "example_required"})
+# `store_unavailable` (launch review I2) is the fourth: the model store failed, which is a deployment
+# state, not a finding about the statement.
+LOCAL_ADDITIONS: frozenset[str] = frozenset(
+    {"datasource_required", "stale_model", "example_required", "store_unavailable"}
+)
 
 
 def _declared_rules() -> set[str]:
@@ -287,6 +294,7 @@ def test_an_unpinned_rule_still_fails_loudly():
         # and the model alone. The ban is a determinability refusal, not a reach.
         ("select_star", "undetermined"),
         ("model_unavailable", "undetermined"),
+        ("store_unavailable", "undetermined"),
         # ACE-097's sibling of the line above, on the same argument: the deployment cannot record,
         # so we stopped before asking whether the statement was unsafe or out of scope. Neither of
         # those two reasons is a claim we made.

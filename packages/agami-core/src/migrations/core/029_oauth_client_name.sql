@@ -1,0 +1,21 @@
+-- Which app made each call (#737).
+--
+-- Every app that connects already names itself at dynamic client registration (RFC 7591
+-- `client_name`, e.g. "Claude" or "ChatGPT"). It used to be discarded, so the activity log could not
+-- tell one app from another: `client_model` is the AI's own account of itself, and some clients never
+-- send it.
+--
+--   oauth_client.client_name   the name sent at registration, trimmed, control characters removed and
+--                              capped at 100 characters. NULL when none was sent, when it was blank,
+--                              and on every client registered before 029.
+--   tool_calls.client_app      the calling app's name, carried on the access token as a signed claim
+--                              and stamped here per call. NULL means "not recorded" (a token minted
+--                              before 029, a client that sent no name, an auth path with no client)
+--                              and is never to be shown as a guess.
+--
+-- Self-declared, like a User-Agent: a label for administrators, never an authorization input.
+--
+-- Forward-only and portable (SQLite + Postgres). No `IF NOT EXISTS` — SQLite's ALTER does not accept
+-- it; re-run safety comes from the runner's applied-filename ledger. No index: nothing filters on it.
+ALTER TABLE oauth_client ADD COLUMN client_name TEXT;
+ALTER TABLE tool_calls ADD COLUMN client_app TEXT;

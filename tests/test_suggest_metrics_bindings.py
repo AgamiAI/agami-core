@@ -95,7 +95,7 @@ def test_durations_use_the_dialects_date_arithmetic_for_the_column_types(db, pai
     guard = {"bigquery": (f"{e} >= {s}" if pair is _DATE_PAIR
                           else f"CAST({e} AS TIMESTAMP) >= CAST({s} AS TIMESTAMP)"),
              "redshift": f"{e} >= {s}", "snowflake": f"{e} >= {s}"}.get(db, f"{days} >= 0")
-    assert _binding(met) == f"AVG(CASE WHEN {guard} THEN {days} END)"
+    assert _binding(met) == f"AVG(CASE WHEN {guard} THEN {days} * 1.0 END)"
 
 
 _MIXED_PAIR = (m.Column(name="opened_on", type="date"), m.Column(name="closed_at", type="timestamp"))
@@ -403,6 +403,32 @@ def test_a_sql_defined_table_is_test_run_over_its_sql(tmp_path, monkeypatch):
     assert (_metrics_dir(tmp_path / "m") / "tickets_is_urgent_rate.yaml").exists()
 
 
+def test_a_repeated_row_table_is_test_run_over_records_like_its_binding(tmp_path, monkeypatch):
+    """Ten rows of one true record and one row of a false record: the written metric counts
+    records (1 of 2), so the test run must too, not rows (10 of 11)."""
+    _model(tmp_path / "m")
+    _edit_table(tmp_path / "m", caveats=[build.repeat_caveat("ticket_id", 5.5)],
+                columns=[{"name": "id", "type": "integer", "primary_key": True},
+                         {"name": "ticket_id", "type": "integer"},
+                         {"name": "is_urgent", "type": "boolean"}])
+    con = sqlite3.connect(tmp_path / "db.sqlite")
+    con.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, ticket_id INTEGER, is_urgent BOOLEAN)")
+    con.executemany("INSERT INTO tickets VALUES (?, ?, ?)",
+                    [(i, 1, 1) for i in range(10)] + [(10, 2, 0)])
+    con.commit()
+    con.close()
+    rc, out, seen = _profile_run(tmp_path, monkeypatch)
+    assert rc == 0, out
+    count, p = out["proposals"]
+    # the distinct-record count comes first, and test-runs to the two records, not the 11 rows
+    assert count["name"] == build.record_count_name("tickets", "ticket_id"), count
+    assert count["test_run"]["value"] == 2 and count["test_run"]["rows"] == 11, count
+    assert "COUNT(DISTINCT" in p["binding"], p
+    assert p["test_run"]["value"] == pytest.approx(0.5), (p, seen)
+    assert "ticket_id" in seen[0]   # the sample carries the record key the binding counts
+    assert [f["flag"] for f in p["flags"]] == ["low_confidence"]   # 11 rows; not degenerate
+
+
 def test_a_sql_defined_table_whose_read_fails_is_flagged_not_test_run(tmp_path, monkeypatch):
     _model(tmp_path / "m")
     _db(tmp_path / "db.sqlite")
@@ -458,12 +484,16 @@ def test_no_flag_rate_is_proposed_unasked_only_a_summary(tmp_path):
     fr = out["flag_rates"]
     assert fr["available"] == 10 and fr["columns"] == [f"tickets.{n}" for n in _TEN_FLAGS]
     assert "--flag-rates" in fr["hint"] and "more" not in fr
+    # what a card says: the column in plain words, never `tickets.is_flag_0`
+    assert fr["labels"] == [f"Is flag {i} on Tickets" for i in range(10)]
+    assert "share-of" not in fr["hint"]
 
 
 def test_the_summary_lists_twenty_columns_and_counts_the_rest():
     from semantic_model.cli import _flag_rate_summary
-    fr = _flag_rate_summary([f"t.c{i}" for i in range(25)])
+    fr = _flag_rate_summary([(f"t.c{i}", f"C{i} on T") for i in range(25)])
     assert fr["available"] == 25 and len(fr["columns"]) == 20 and fr["more"] == 5
+    assert fr["labels"][:2] == ["C0 on T", "C1 on T"] and len(fr["labels"]) == 20
 
 
 def test_flag_rates_names_columns_case_insensitively(tmp_path):
@@ -483,7 +513,7 @@ def test_flag_rates_all_proposes_every_one(tmp_path):
     names = {p["name"] for p in out["proposals"]}
     assert rc == 0 and names == {f"tickets_{n}_rate" for n in _TEN_FLAGS} | {
         "tickets_avg_duration_days"}, out
-    assert out["flag_rates"] == {"available": 0, "columns": []}
+    assert out["flag_rates"] == {"available": 0, "columns": [], "labels": []}
 
 
 @pytest.mark.parametrize("name, why", [

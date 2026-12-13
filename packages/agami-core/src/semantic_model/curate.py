@@ -34,18 +34,31 @@ from typing import Any, Iterator, Optional
 
 import yaml
 
+from . import pii
 from . import validator as V
 from .loader import _read_yaml as _load
-from .loader import load_datasource
+from .loader import (
+    _referenced,
+    _visible_columns,
+    check_contained,
+    check_one_name,
+    list_prompt_examples,
+    load_datasource,
+)
 from .models import (
+    Ambiguity,
     CrossSubjectAreaRelationship,
     Datasource,
     Entity,
     Metric,
     Relationship,
+    SubjectArea,
+    Table,
+    bare_name,
     example_metrics,
     metric_tag_key,
 )
+from .plain_names import column_label, display_name, distinct_labels, join_label, plain_words
 
 # Process-lived incremental-validation cache (ACE-046). Every curation write re-validates the whole
 # model; keyed by (area content + table registry) so an enrichment run — which edits one area at a
@@ -109,6 +122,7 @@ def review_queue(org: Datasource, *, root: Optional[str | Path] = None) -> dict[
             rule2.append(item)
             objs2.append(rel)
     _annotate_stale(rule1 + rule2, objs1 + objs2, root)
+    distinct_labels(rule1 + rule2, "plain_name")
     held = placeholder_queue(org)
 
     return {
@@ -141,7 +155,10 @@ def placeholder_queue(org: Datasource) -> list[dict]:
                         "kind": "placeholder", "area": sa.name, "name": t.name,
                         "schema": t.schema_name, "column": c.name, "value": p.value,
                         "reason": p.reason, "rows": p.rows,
-                        "question": (f"{t.name}.{c.name} holds '{p.value}'{rows} ({p.reason}). "
+                        "label": column_label(t.name, c.name),
+                        # the card's question, so in plain words: the identifier is in `name`/`column`
+                        "question": (f"The {plain_words(c.name)} column on {plain_words(t.name)} "
+                                     f"holds '{p.value}'{rows} ({p.reason}). "
                                      "Is it Unknown, still-current, or not-set — or real data?"),
                         "meanings": dict(MEANINGS),
                     })
@@ -198,6 +215,7 @@ def all_items(org: Datasource, *, scope: str = "all", root: Optional[str | Path]
         items.append(it)
         objs.append(rel)
     _annotate_stale(items, objs, root)
+    distinct_labels(items, "plain_name")
     if scope == "rule1":
         items = [it for it in items if it["rule"] == 1 and it["tab"] == "review"]
     elif scope == "rule2":
@@ -355,8 +373,9 @@ def sensitive_columns(org: Datasource) -> dict:
                 continue
             for c in t.columns:
                 if c.sensitive and getattr(c, "review_state", "approved") != "rejected":
-                    cols.append({"area": sa.name, "table": t.name, "column": c.name})
-    return {"count": len(cols), "columns": cols}
+                    cols.append({"area": sa.name, "table": t.name, "column": c.name,
+                                 "label": column_label(t.name, c.name)})
+    return {"count": len(cols), "columns": distinct_labels(cols)}
 
 
 def suspected_sensitive_columns(org: Datasource) -> dict:
@@ -374,11 +393,11 @@ def suspected_sensitive_columns(org: Datasource) -> dict:
             for c in t.columns:
                 if c.sensitive or getattr(c, "review_state", "approved") == "rejected":
                     continue
-                reason = B.suspected_reason(c.name, c.caveats)
+                reason = B.suspected_reason(c.name, c.caveats, t.name)
                 if reason:
                     cols.append({"area": sa.name, "table": t.name, "column": c.name, "type": c.type,
-                                 "reason": reason})
-    return {"count": len(cols), "columns": cols}
+                                 "label": column_label(t.name, c.name), "reason": reason})
+    return {"count": len(cols), "columns": distinct_labels(cols)}
 
 
 def _trust(obj) -> dict:
@@ -398,7 +417,7 @@ def _metric_item(area: Optional[str], mm) -> dict:
     binding_lines = [{"label": d, "text": sql} for d, sql in (mm.bindings or {}).items()]
     primary_sql = next(iter((mm.bindings or {}).values()), "")
     return {"kind": "metric", "entity_type": "metric", "rule": 1, "rule_1": True,
-            "area": area, "name": mm.name, "title": mm.name,
+            "area": area, "name": mm.name, "title": mm.name, "plain_name": plain_words(mm.name),
             "subtitle": f"metric · {area}" if area else "metric",
             "source_signal": mm.calculation,
             "signals": [{"ok": True, "text": mm.calculation}],
@@ -415,6 +434,7 @@ def _rel_item(area: Optional[str], rel) -> dict:
     origin = "fk" if getattr(rel, "signed_off_role", None) == "system" else "introspect_heuristic"
     return {"kind": "relationship", "entity_type": "join", "rule": 2, "rule_1": False,
             "area": area, "name": f"{rel.from_table}->{rel.to_table}", "title": join,
+            "plain_name": join_label(rel.from_table, rel.to_table, rel.from_column),
             # which join between these two tables: a curate op carries these to name it exactly
             "from_column": rel.from_column, "to_column": rel.to_column, "on": rel.on,
             "from_schema": rel.from_schema, "to_schema": rel.to_schema,
@@ -429,11 +449,148 @@ def _entity_item(area: Optional[str], ent) -> dict:
     maps = [f"{m.table}.{m.column}" for m in ent.maps_to]
     why = ent.description or (("maps to " + ", ".join(maps)) if maps else "entity")
     return {"kind": "entity", "entity_type": "entity", "rule": 2, "rule_1": False,
-            "area": area, "name": ent.name, "title": ent.name, "subtitle": "entity",
+            "area": area, "name": ent.name, "title": ent.name, "plain_name": plain_words(ent.name),
+            "subtitle": "entity",
             "source_signal": ent.description or "",
             "signals": [{"ok": True, "text": why}],
             "inferred": ", ".join(maps), "origin": "llm_suggested",
             "maps_to": maps, **_trust(ent)}
+
+
+def _signed_at(obj) -> Optional[float]:
+    raw = getattr(obj, "signed_off_at", None)
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def signoff_counts(org: Datasource, since: Optional[float] = None) -> dict[str, int]:
+    """What the sign-off card counts: metrics (named filters included) and entities awaiting review
+    (`metrics`, `entities`, summed in `waiting`), exactly what `sm review-items --scope preseed`
+    lists, and those a person approved (`signed`). The step list and the closing summary both read
+    this, so neither can show a different number from the card. Joins are not on the card (one line
+    each, no card), so they are never in `waiting` or `signed`; `joins` alone says how many inferred
+    joins wait to be confirmed, for the build step's "N to confirm".
+
+    With `since` (the onboarding run's start), `signed` is only what a person signed off from then
+    on; one signed off before it (the sample's ready-made definitions, an earlier session's) is
+    `earlier`. A live sample run read "9 of 9 signed" though the person signed nothing. `by_agami` is
+    what was approved with a system sign-off rather than by a person (the sample's silent build)."""
+    out = {"metrics": 0, "entities": 0, "joins": 0, "waiting": 0, "signed": 0, "earlier": 0,
+           "by_agami": 0}
+    kinds = {"metric": "metrics", "entity": "entities"}
+    groups = [(sa.metrics, "metric") for sa in org.subject_areas]
+    groups += [(sa.entities, "entity") for sa in org.subject_areas]
+    groups += [(org.cross_subject_area_metrics, "metric")]
+    for objs, kind in groups:
+        for obj in objs:
+            tab = _tab(obj)
+            if tab == "review":
+                out[kinds[kind]] += 1
+                out["waiting"] += 1
+            elif tab == "manual":
+                # Only an approval is a sign-off: `not_applicable` is a person's answer, not a signature.
+                if getattr(obj, "review_state", None) != "approved":
+                    continue
+                at = _signed_at(obj)
+                # Given the run's start, an approval counts as this run's only when it is dated at or
+                # after it: one with no time can't be shown to be, so it is not claimed as signed.
+                out["signed" if since is None or (at is not None and at >= since) else "earlier"] += 1
+            elif tab == "auto" and getattr(obj, "review_state", None) == "approved":
+                out["by_agami"] += 1
+    rels = [r for sa in org.subject_areas for r in sa.relationships]
+    out["joins"] = sum(1 for r in rels + list(org.cross_subject_area_relationships)
+                       if _tab(r) == "review")
+    return out
+
+
+def hidden_personal_columns(org: Datasource) -> int:
+    """How many columns flagged personal (`sensitive`) are hidden from queries, on tables still in
+    the model: what "hide personal data" did."""
+    return sum(1 for sa in org.subject_areas for t in sa.tables_defined
+               if getattr(t, "review_state", "approved") != "rejected"
+               for c in t.columns if c.sensitive and getattr(c, "review_state", "approved") == "rejected")
+
+
+def model_signoff_counts(root: str | Path, since: Optional[float] = None) -> dict[str, int]:
+    """`signoff_counts` of the model at `root`, loaded as `sm review-queue` loads it (hidden tables
+    and what hangs off them left out), so the step list and the summary say the queue's own total."""
+    return signoff_counts(load_datasource(root), since)
+
+
+def _live(objs: list) -> list:
+    return [o for o in objs if getattr(o, "review_state", "approved") != "rejected"]
+
+
+def _referenced_here(org: Datasource, sa: SubjectArea) -> list[tuple[Table, list]]:
+    """(table, the columns `sa` exposes of it) for each live table `sa` references but another area
+    defines, resolved the way a reply to `sa` resolves it (a table the area defines itself wins, the
+    ref's schema picks among same-named ones, `expose_column_groups` narrows the columns)."""
+    own = {bare_name(t.name) for t in sa.tables_defined}
+    found: list[tuple[Table, list]] = []
+    seen: set[int] = set()
+    for ref in sa.tables:
+        bare = bare_name(ref.table)
+        if bare in own:
+            continue
+        elsewhere = [t for other in org.subject_areas if other is not sa
+                     for t in other.tables_defined if bare_name(t.name) == bare]
+        for t in _referenced(elsewhere, [ref]):
+            if id(t) in seen or getattr(t, "review_state", "approved") == "rejected":
+                continue
+            seen.add(id(t))
+            found.append((t, [c for c in _visible_columns(t, ref.expose_column_groups)
+                              if getattr(c, "review_state", "approved") != "rejected"]))
+    return found
+
+
+def overview(org: Datasource, root: str | Path) -> dict[str, Any]:
+    """The numbers an overview card shows, per subject area and in total, so a card relays them
+    rather than adding them up from three commands' output (where a wrong total creeps in).
+
+    Hidden (rejected) tables, columns, metrics and joins are left out, as the runtime leaves them
+    out. `needs_signoff` is the metrics and named filters still unsigned (Rule 1: an answer using
+    one carries a warning); `can_wait` is the joins and entities that self-approve as queried."""
+    described: dict[str, list[int]] = {}
+    for t in column_coverage(org)["tables"]:
+        cols = described.setdefault(t["area"], [0, 0])
+        cols[0] += t["described"]
+        cols[1] += t["columns"]
+    areas = []
+    own: dict[str, tuple[int, int]] = {}
+    for sa in org.subject_areas:
+        done, total = described.get(sa.name, [0, 0])
+        metrics, joins = _live(sa.metrics), _live(sa.relationships)
+        own_tables = len(_live(sa.tables_defined))
+        # An area also shows the tables it references from another area; the totals below count only
+        # what each area defines, so a shared table is not counted once per area that lists it.
+        shared = _referenced_here(org, sa)
+        shown_cols = total + sum(len(cols) for _, cols in shared)
+        shown_done = done + sum(1 for _, cols in shared for c in cols
+                                if (getattr(c, "description", "") or "").strip())
+        own[sa.name] = (own_tables, total)
+        areas.append({
+            "area": sa.name, "plain_name": plain_words(display_name(sa.name)),
+            "tables": own_tables + len(shared), "columns": shown_cols,
+            "described_pct": round(100 * shown_done / shown_cols) if shown_cols else 0,
+            "metrics": len(metrics), "metrics_waiting": sum(_needs_review(m) for m in metrics),
+            "joins": len(joins), "joins_waiting": sum(_needs_review(r) for r in joins),
+            "examples": len(list_prompt_examples(root, sa.name)),
+        })
+    counts = review_queue(org)["counts"]
+    totals = {k: sum(a[k] for a in areas) for k in ("metrics", "joins", "examples")}
+    totals["tables"] = sum(t for t, _ in own.values())
+    totals["columns"] = sum(c for _, c in own.values())
+    totals["metrics"] += len(_live(org.cross_subject_area_metrics))
+    totals["joins"] += len(_live(org.cross_subject_area_relationships))
+    all_cols = totals["columns"]
+    totals["described_pct"] = (round(100 * sum(d for d, _ in described.values()) / all_cols)
+                               if all_cols else 0)
+    totals["needs_signoff"] = counts["rule_1"]
+    totals["can_wait"] = counts["rule_2"]
+    return {"areas": distinct_labels(areas, "plain_name"), "totals": totals}
 
 
 def model_tree(org: Datasource) -> dict[str, Any]:
@@ -448,6 +605,8 @@ def model_tree(org: Datasource) -> dict[str, Any]:
                 "table": t.name, "schema": t.schema_name,
                 "description": t.description, "review_state": t.review_state,
                 "grain": t.grain,
+                # Measured at introspection (None when it wasn't): lets the build say a table is empty.
+                "rows": t.performance_hints.estimated_row_count if t.performance_hints else None,
                 "columns": [{"name": c.name, "type": c.type, "description": c.description,
                              "sensitive": c.sensitive, "review_state": c.review_state}
                             for c in t.columns],
@@ -478,7 +637,9 @@ class ApplyResult:
     provenance_changed: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
-        return {"applied": self.applied, "skipped": self.skipped, "errors": self.errors,
+        # `applied_count` matches `sm describe-file`, so one key reads both commands (#678).
+        return {"applied": self.applied, "applied_count": len(self.applied),
+                "skipped": self.skipped, "errors": self.errors,
                 "validated": self.validated, "committed": self.committed,
                 **({"commit_note": self.commit_note} if self.commit_note else {}),
                 **({"stale": self.stale} if self.stale else {}),
@@ -556,20 +717,40 @@ def set_datasource_description(root: str | Path, description: str) -> "ApplyResu
     `datasource.md` narrative, which is context read after the datasource is chosen. Validated and
     committed like `set_key_terminology`, with the prior file restored on a validation failure. Only
     the first line is kept and it is stripped: a routing label that spans paragraphs stops being one."""
+    line = (description or "").strip().splitlines()[0].strip() if (description or "").strip() else ""
+    if not line:
+        res = ApplyResult()
+        res.errors.append("description is empty")
+        return res
+    return _set_datasource_field(root, "description", line, "datasource description")
+
+
+def set_fiscal_year_start(root: str | Path, month: int) -> "ApplyResult":
+    """Record the month the fiscal year starts in, as a person gave it (ACE-182), January included:
+    the build never writes one, and `open_questions` asks until this has run."""
+    if not isinstance(month, int) or not 1 <= month <= 12:
+        res = ApplyResult()
+        res.errors.append(f"fiscal_year_start_month must be a month from 1 to 12, not {month!r}")
+        return res
+    return _set_datasource_field(root, "fiscal_year_start_month", month, "fiscal year start",
+                                 also={"fiscal_year_start_confirmed": True})
+
+
+def _set_datasource_field(root: str | Path, field: str, value: Any, msg: str, *,
+                          also: Optional[dict] = None) -> "ApplyResult":
+    """Write one datasource.yaml field (and `also`, alongside it), validated and committed, with the
+    prior file restored on a validation failure."""
     root = Path(root)
     res = ApplyResult()
     dsp = root / "datasource.yaml"
     if not dsp.exists():
         res.errors.append(f"no datasource.yaml at {dsp}")
         return res
-    line = (description or "").strip().splitlines()[0].strip() if (description or "").strip() else ""
-    if not line:
-        res.errors.append("description is empty")
-        return res
     prior = dsp.read_text(encoding="utf-8")
     odoc = _load(dsp) or {}
-    before = odoc.get("description")
-    odoc["description"] = line
+    before = odoc.get(field)
+    odoc[field] = value
+    odoc.update(also or {})
     _dump(dsp, odoc)
     try:
         vres = V.validate(load_datasource(root, include_rejected=True), cache=_VALIDATION_CACHE)
@@ -582,10 +763,10 @@ def set_datasource_description(root: str | Path, description: str) -> "ApplyResu
         res.errors.append(f"validation failed to run: {e}")
         dsp.write_text(prior, encoding="utf-8")
         return res
-    res.applied = ["description"]
+    res.applied = [field]
     res.committed, res.commit_note = _record(
-        root, "datasource description",
-        [{"op": "edit", "kind": "datasource", "field": "description", "value": line, "before": before}],
+        root, msg,
+        [{"op": "edit", "kind": "datasource", "field": field, "value": value, "before": before}],
         None, None)
     return res
 
@@ -600,6 +781,9 @@ _VALID_OPS = {"approve", "reject", "exclude", "include", "edit", "move", "add"}
 # move == {op:move, kind:table, name, area, to_area}: the table changes owning area (see _move_table)
 # add == {op:add, kind:relationship, from_table, to_table, from_column + to_column | on, relationship}:
 #        a new join, written unreviewed where its two tables' areas say (see _add_join)
+# add == {op:add, kind:ambiguity, name, when, options, applies_to, default?, behaviour?}: a declared
+#        ambiguity a person confirmed, written to datasource.yaml under their sign-off (see _add_ambiguity)
+# reject example == {op:reject, kind:example, area, question}: as remove_examples (see _reject_example)
 
 # The `area` that names the datasource-level lists (cross_subject_area_metrics / _entities) rather
 # than a subject area. Introspection never names an area like this (`build._area_key` strips "_").
@@ -622,7 +806,9 @@ def apply(root: str | Path, ops: list[dict], *, signer: Optional[str] = None,
             if op.get("op") == "move" and not op.get("area"):
                 # Resolved now, so the log records the area the table left as well as the one it joined.
                 op = {**op, "area": _resolve_area(root, op)}
-            if op.get("op") == "add" and not op.get("name"):
+            if op.get("kind") == "example" and not op.get("name"):
+                op = {**op, "name": (op.get("question") or "").strip() or "?"}   # for the label and the log
+            if op.get("op") == "add" and op.get("kind") == "relationship" and not op.get("name"):
                 op = {**op, "name": f"{op.get('from_table') or '?'}->{op.get('to_table') or '?'}"}
             keys, before, staled, resolved = _apply_one(root, op, signer, role, backups, res.notes)
             if op.get("op") == "add" and keys[0][1][1] != CROSS_AREA:
@@ -742,6 +928,8 @@ def _apply_one(root: Path, op: dict, signer, role,
     if action not in _VALID_OPS:
         raise ValueError(f"unknown op {action!r}")
     kind = op.get("kind")
+    if kind == "example":
+        return _reject_example(root, op, backups)
     name = op.get("name")
     if not kind or not name:
         raise ValueError("op needs kind + name")
@@ -762,9 +950,12 @@ def _apply_one(root: Path, op: dict, signer, role,
         carried, joins, keys = _move_table(root, op, area, backups, notes if notes is not None else [])
         return keys, None, False, {"carried": carried, "joins": joins}
 
+    if action == "add" and kind == "ambiguity":
+        return _add_ambiguity(root, op, signer, role, backups)
     if action == "add":
         if kind != "relationship":
-            raise ValueError("add applies to joins only (kind: relationship); add metrics with `sm add`")
+            raise ValueError("add applies to joins and ambiguities only (kind: relationship or "
+                             "ambiguity); add metrics with `sm add`")
         place, entry = _add_join(root, op, backups)
         return [(None, _key("relationship", place, entry), None)], None, False, {}
 
@@ -813,9 +1004,12 @@ def _apply_one(root: Path, op: dict, signer, role,
             reason = _nested_aggregate_refusal(root, item)
             if reason:
                 raise ValueError(reason)  # before the dump: nothing is written for this op
-        if kind == "metric" and not item.get("caveats"):
-            # clearing the caveats removes the key, so the file stays readable by an older release
-            item.pop("caveats", None)
+        if kind == "metric":
+            # clearing the caveats or joins removes the key, so the file stays readable by an
+            # older release
+            for fld in ("caveats", "joins"):
+                if not item.get(fld):
+                    item.pop(fld, None)
         staled = _stale_on_edit(kind, prior, item, op)
         _dump(path, {key: doc} if isinstance(doc, list) else doc)
         # The log's history matches by declared name, as `_find_item` resolves (`revenue ($)` vs `revenue (%)`).
@@ -856,6 +1050,59 @@ def _apply_one(root: Path, op: dict, signer, role,
         return keys, before, staled, _resolved_area(op, place)
 
     raise ValueError(f"unknown kind {kind!r}")
+
+
+def _add_ambiguity(root: Path, op: dict, signer, role,
+                   backups: "dict[Path, Optional[str]]") -> tuple[list, Any, bool, dict]:
+    """Declare an ambiguity a person confirmed (#486): `sm open-questions` proposes the entry, and the
+    person picks the usual reading (`default`, an option's label) and whether the agent asks or
+    answers with it and offers the others (`behaviour`; answer_and_offer when a default is picked,
+    ask otherwise). Never written without a person's sign-off: the curation log records who said it
+    and when. An entry of the same name already declared is left as it is."""
+    if not signer or not role or role == "system":
+        raise ValueError("an ambiguity is a person's choice: sign it off with --signer and --role")
+    configured = _configured_reviewer(root)
+    if configured and signer.strip().lower() != configured.strip().lower():
+        raise ValueError(f"signer {signer!r} is not the reviewer_email this folder's .config "
+                         "records; an answer is signed by the person who gave it")
+    for k in ("applies_to", "columns", "column_groups", "metrics"):
+        v = op.get(k)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            raise ValueError(f"{k} must be a list of names")
+    if not str(op.get("when") or "").strip():
+        raise ValueError("an ambiguity needs `when`: the kind of question it is about")
+    options = [{k: v for k, v in dict(o).items() if k != "default"} for o in op.get("options") or []]
+    default = op.get("default")
+    if default is not None and default not in [o.get("label") for o in options]:
+        raise ValueError(f"default {default!r} is not one of the options "
+                         f"({', '.join(str(o.get('label')) for o in options)})")
+    for o in options:
+        if default is not None and o.get("label") == default:
+            o["default"] = True
+    entry = {"name": op["name"], "when": op["when"], "options": options,
+             "behaviour": op.get("behaviour") or ("answer_and_offer" if default is not None else "ask")}
+    entry.update({k: list(op[k]) for k in ("applies_to", "columns", "column_groups", "metrics") if op.get(k)})
+    Ambiguity.model_validate(entry)
+    path = root / "datasource.yaml"
+    _snapshot(backups, path)
+    doc = _load(path) or {}
+    declared = doc.get("ambiguities") or []
+    if any(a.get("name") == entry["name"] for a in declared):
+        raise ValueError(f"an ambiguity named {entry['name']!r} is already declared")
+    doc["ambiguities"] = [*declared, entry]
+    _dump(path, doc)
+    return [(None, ("ambiguity", CROSS_AREA, entry["name"]), None)], None, False, {}
+
+
+def _configured_reviewer(root: Path) -> Optional[str]:
+    """The `reviewer_email` in `<artifacts_dir>/local/.config`, the identity the person typed once for
+    sign-offs, or None when there is none to hold a signer to."""
+    try:
+        cfg = json.loads((root.parent / "local" / ".config").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    email = cfg.get("reviewer_email") if isinstance(cfg, dict) else None
+    return email if isinstance(email, str) and email.strip() else None
 
 
 def _apply_placeholder(root: Path, area: str, op: dict, new_state: Optional[str], signer, role,
@@ -1897,7 +2144,8 @@ def _set_trust(doc: dict, op: dict, new_state: Optional[str], signer, role,
         before = doc.get(fld)
         # A generated description never replaces one a person wrote or the database's own dictionary
         # supplied — enrichment describes what is undescribed. A person can still overwrite either.
-        if (fld == "description" and desc_source and op.get("source") == "ai"
+        # The same holds for a generated "looked, couldn't tell" mark: it would relabel their text.
+        if (fld in ("description", "description_source") and desc_source and op.get("source") == "ai"
                 and doc.get("description_source") in ("human", "metadata")
                 and (doc.get("description") or "").strip()):
             raise ValueError(f"kept the existing {doc['description_source']} description "
@@ -1958,6 +2206,12 @@ def _description_source_of(table_doc: dict, column: Optional[str]) -> Optional[s
 def _set_column_field(table_doc: dict, col_name: str, op: dict, new_state, signer, role) -> Any:
     for c in table_doc.get("columns", []):
         if c.get("name") == col_name:
+            # Every list reaches the model here (enrich-metadata, the page, the cards), so a list of
+            # people is refused here, whatever the column's flags say.
+            if (op.get("op") == "edit" and op.get("field") == "choice_field" and op.get("value")
+                    and pii.value_list_blocked(col_name, op["value"], sensitive=bool(c.get("sensitive")),
+                                               caveats=c.get("caveats") or ())):
+                raise ValueError(f"no value list on {col_name}: its values would be personal data in the model")
             return _set_trust(c, op, new_state, signer, role, desc_source=True)  # column desc has provenance
     raise ValueError(f"column {col_name} not found")
 
@@ -2055,8 +2309,20 @@ def _writable_items(root: Path, kind: str, items: list[dict], res: ApplyResult) 
     return out
 
 
+# What a draft from a subagent may not say about itself: the sign-off is the person's, on a card.
+_DRAFT_STRIPPED = ("review_state", "confidence", "signed_off_by", "signed_off_at", "signed_off_role")
+
+
+def _as_drafts(items: list[dict]) -> list[dict]:
+    """`items` with any claim of sign-off removed, each in the state the build gives an AI draft."""
+    return [{**{k: v for k, v in item.items() if k not in _DRAFT_STRIPPED},
+             "confidence": "inferred", "review_state": "unreviewed"} if isinstance(item, dict) else item
+            for item in items]
+
+
 def write_items(root: str | Path, area: str, kind: str, items: list[dict],
-                *, signer: Optional[str] = None, role: Optional[str] = None) -> ApplyResult:
+                *, signer: Optional[str] = None, role: Optional[str] = None,
+                from_subagent: bool = False) -> ApplyResult:
     """Create metric/entity YAML files from structured dicts — one validated,
     revertable batch. This is the packaged path for *creating* enrichment entries
     (e.g. the many metrics extracted from a LookML/dbt repo), so a skill never
@@ -2067,12 +2333,21 @@ def write_items(root: str | Path, area: str, kind: str, items: list[dict],
 
     `area` is a subject area datasource.yaml lists, or `CROSS_AREA` for the datasource-level list of
     items that span areas. Any other name is refused: the loader reads only listed areas, so the
-    files would be written, validated against a model that doesn't contain them, and never served."""
+    files would be written, validated against a model that doesn't contain them, and never served.
+
+    `from_subagent` is for a file an onboarding subagent wrote, whose text may have been steered by
+    what it read: each item lands as an unreviewed AI draft whatever it claims, never replaces an item
+    already there (or an earlier one of the batch), and never goes to the cross-area list."""
     root = Path(root)
     res = ApplyResult()
     if kind not in _KINDS:
         res.errors.append(f"unknown kind {kind!r} (expected metric|entity)")
         return res
+    if from_subagent:
+        if area == CROSS_AREA:
+            res.errors.append(f"a subagent's {kind}s go into its own subject area, not {CROSS_AREA}")
+            return res
+        items = _as_drafts(items)
     if area == CROSS_AREA:
         return _write_cross_items(root, kind, items, signer, role)
     listed = _listed_areas(root) if (root / "datasource.yaml").exists() else []
@@ -2088,6 +2363,10 @@ def write_items(root: str | Path, area: str, kind: str, items: list[dict],
 
     for obj in _writable_items(root, kind, items, res):
         path = dest / f"{_slug(obj.name)}.yaml"
+        if from_subagent and (path.exists() or any(p == path for p, _ in backups)):
+            res.skipped.append({"item": obj.name, "reason": f"a {kind} named {obj.name!r} is already in "
+                                f"{area}; not replaced. Tell the person about the clash"})
+            continue
         backups.append((path, path.read_text(encoding="utf-8") if path.exists() else None))
         dest.mkdir(parents=True, exist_ok=True)
         _dump(path, obj.model_dump(mode="json", exclude_none=True))
@@ -2365,14 +2644,14 @@ def remove_examples(root: str | Path, area: str, questions: list[str],
     if not wanted:
         return res
     present = {(e.get("question") or "").strip() for e in existing}
-    for e in existing:
-        q = (e or {}).get("question", "")
-        if q.strip() in wanted and e.get("status") != "rejected":
-            e["status"] = "rejected"
-            # the whole question: two that open alike must stay tellable apart (#550)
-            res.applied.append(f"example (rejected) {area}/{q}")
+    # the whole question: two that open alike must stay tellable apart (#550)
+    changed = _mark_examples_rejected(existing, wanted)
+    res.applied += [f"example (rejected) {area}/{q}" for q in changed]
     for missing in sorted(wanted - present):
-        res.skipped.append({"item": missing, "reason": "no example with that question"})
+        res.skipped.append({"item": missing, "reason": f"no example with that question in area {area!r}"})
+    # Already rejected: nothing changed, and saying nothing read as success for the wrong item.
+    for done in sorted(wanted & present - {q.strip() for q in changed}):
+        res.skipped.append({"item": done, "reason": f"already rejected in area {area!r}; nothing changed"})
     if not res.applied:
         return res
     path = root / "prompt_examples" / area / "examples.yaml"
@@ -2383,6 +2662,44 @@ def remove_examples(root: str | Path, area: str, questions: list[str],
         [{"op": "reject", "kind": "example", "area": area, "name": a.split("/", 1)[-1]} for a in res.applied],
         signer, role)
     return res
+
+
+def _mark_examples_rejected(examples: list[dict], wanted: set[str]) -> list[str]:
+    """Set `status: rejected` on each example whose trimmed question is in `wanted` and isn't rejected
+    yet, in place; return the questions it changed."""
+    changed = []
+    for e in examples:
+        q = (e or {}).get("question", "")
+        if q.strip() in wanted and e.get("status") != "rejected":
+            e["status"] = "rejected"
+            changed.append(q)
+    return changed
+
+
+def _reject_example(root: Path, op: dict, backups: "dict[Path, Optional[str]]") -> tuple[list, Any, bool, dict]:
+    """An example op in a curate batch: `reject` marks it rejected as `remove_examples` does, with its
+    file in the batch's backups so a failed batch undoes it too."""
+    from .loader import list_prompt_examples
+    # No `include`: a reject overwrites the example's prior status, so there is nothing to restore.
+    if op.get("op") != "reject":
+        raise ValueError(f"an example takes only op 'reject', not {op.get('op')!r}")
+    area, question = op.get("area"), (op.get("question") or "").strip()
+    if not area or not question:
+        raise ValueError("an example op needs area + question")
+    path = root / "prompt_examples" / area / "examples.yaml"
+    if not path.exists():
+        raise ValueError(f"no examples for area {area!r}")
+    existing = list(list_prompt_examples(root, area, include_rejected=True))
+    hit = next((e for e in existing if ((e or {}).get("question") or "").strip() == question), None)
+    if hit is None:
+        raise ValueError("no example with that question")
+    before = hit.get("status")
+    if not _mark_examples_rejected(existing, {question}):
+        raise ValueError("already rejected")
+    _snapshot(backups, path)
+    _dump(path, existing)
+    key = ("example", area, question)
+    return [(key, key, None)], before, False, {}
 
 
 def validate_seeds(candidates: list[dict], runner) -> tuple[list[dict], list[dict]]:
@@ -2510,7 +2827,10 @@ def _read_log_lines(root: Path) -> list[Optional[dict]]:
     """Each line of the curation log, parsed; None for a line that isn't a JSON object."""
     try:
         # bytes, so one undecodable line is that line's problem, not the whole log's
-        lines = (root / CURATION_LOG).read_bytes().splitlines()
+        check_contained(root / CURATION_LOG)
+        with (root / CURATION_LOG).open("rb") as fh:
+            check_one_name(fh.fileno(), root / CURATION_LOG)
+            lines = fh.read().splitlines()
     except OSError:
         return []
     out: list[Optional[dict]] = []

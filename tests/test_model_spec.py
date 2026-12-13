@@ -227,6 +227,16 @@ def test_reapplying_replaces_rules_without_duplicating(tmp_path):
     assert md.count("## Rules") == 1 and "day numbers" in md and "Key -1" not in md
 
 
+def test_applying_a_spec_keeps_unknown_datasource_keys(tmp_path):
+    _introspected(tmp_path)
+    doc = yaml.safe_load((tmp_path / "datasource.yaml").read_text())
+    doc["future_rules"] = ["x"]
+    (tmp_path / "datasource.yaml").write_text(yaml.safe_dump(doc))
+    res = model_spec.apply_spec(tmp_path, _spec(), signer="you@example.com")
+    assert res.applied, res.errors
+    assert yaml.safe_load((tmp_path / "datasource.yaml").read_text())["future_rules"] == ["x"]
+
+
 def test_dry_run_writes_nothing(tmp_path):
     _introspected(tmp_path)
     before = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
@@ -1173,8 +1183,11 @@ def test_joins_whose_conditions_differ_only_in_a_literal_case_are_not_repeats(tm
     spec = _spec()
     on = "sales_f.customer_key = customer_d.customer_key AND customer_d.segment = '{}'"
     base = {"from_table": "sales_f", "to_table": "customer_d"}
-    spec["joins"] += [{**base, "on": on.format("A")}, {**base, "on": on.format("a")},
-                      {**base, "on": on.format("A").upper()}]
+    spec["joins"] += [
+        {**base, "on": on.format("A")},
+        {**base, "on": on.format("a")},
+        {**base, "on": on.format("A").upper()},
+    ]
     errors = model_spec.apply_spec(tmp_path, spec, dry_run=True).errors
     n = len(spec["joins"])
     assert not any(f"join {n - 1} repeats" in e for e in errors), errors
@@ -1186,7 +1199,9 @@ def test_joins_whose_dollar_quoted_literals_differ_only_in_case_are_not_repeats(
     _introspected(tmp_path)
     spec = _spec()
     on = "sales_f.customer_key = customer_d.customer_key AND customer_d.segment = $${}$$"
-    spec["joins"] += [{"from_table": "sales_f", "to_table": "customer_d", "on": on.format(v)} for v in "Aa"]
+    spec["joins"] += [
+        {"from_table": "sales_f", "to_table": "customer_d", "on": on.format(v)} for v in "Aa"
+    ]
     errors = model_spec.apply_spec(tmp_path, spec, dry_run=True).errors
     assert not any(f"join {len(spec['joins'])} repeats" in e for e in errors), errors
 
@@ -1200,3 +1215,86 @@ def test_a_join_missing_a_table_is_skipped_not_a_crash(tmp_path):
         tmp_path, intra={"orders": [{"from_column": "customer_key", "to_table": "customer_d"}]}
     )
     assert not res.applied and res.skipped and "?" in str(res.skipped[0])
+
+
+def _date_join_cardinality(tmp_path, *, from_grain: bool, stated=None) -> str:
+    """The cardinality the spec's sales_f.sale_date_key → date_d.date_key join lands with, when
+    date_d's grain is date_key and (with `from_grain`) sales_f's is sale_date_key: the shape of a
+    record → its parent-class record (`sys_id → sys_id`), each end its own table's key."""
+    _introspected(tmp_path)
+    spec = _spec()
+    spec["tables"][0]["grain"] = "sale_date_key" if from_grain else None
+    spec["tables"][2]["grain"] = "date_key"
+    (j,) = [j for j in spec["joins"] if j.get("to_table") == "date_d"]
+    if stated:
+        j["cardinality"] = stated
+    res = model_spec.apply_spec(tmp_path, spec, signer="you@example.com")
+    assert res.applied and not res.errors, res.errors
+    rels = [
+        r
+        for sa in loader.load_datasource(tmp_path, include_rejected=True).subject_areas
+        for r in sa.relationships
+        if r.to_table == "date_d"
+    ]
+    return rels[0].relationship
+
+
+def test_a_join_between_two_tables_own_keys_is_one_to_one(tmp_path):
+    """#678: a join with no stated cardinality defaulted to many_to_one even when both ends are
+    each table's own key; the keys now decide it, as they do for every engine-built join."""
+    assert _date_join_cardinality(tmp_path, from_grain=True) == "one_to_one"
+
+
+def test_a_join_to_a_key_from_a_non_key_stays_many_to_one(tmp_path):
+    assert _date_join_cardinality(tmp_path, from_grain=False) == "many_to_one"
+
+
+def test_a_stated_cardinality_is_kept(tmp_path):
+    assert _date_join_cardinality(tmp_path, from_grain=True, stated="many_to_one") == "many_to_one"
+
+
+# #698 review: the workbook wrote its allowlist under local/model-spec/<profile>/, and the guarded
+# `sm introspect --tables-file` reads only an `agami-*` file directly in local/tmp, so the documented
+# flow was refused before introspection began. The skill's own command line is what is checked here.
+
+
+def _documented_tables_out(art: Path, profile: str) -> str:
+    skill = REPO_ROOT / "plugins" / "agami" / "skills" / "agami-connect" / "SKILL.md"
+    (line,) = [
+        ln
+        for ln in skill.read_text(encoding="utf-8").splitlines()
+        if "model_spec_workbook.py parse" in ln
+    ]
+    path = line.split('--tables-out "', 1)[1].split('"', 1)[0]
+    return path.replace("<artifacts_dir>", str(art)).replace("<profile>", profile)
+
+
+def test_the_workbooks_allowlist_is_one_guarded_introspect_accepts(tmp_path, monkeypatch):
+    from semantic_model import scratch
+
+    mw = _workbook_module()
+    art = tmp_path / "art"
+    (art / "local" / "tmp").mkdir(parents=True)
+    (art / "local" / "model-spec" / "acme").mkdir(parents=True)
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    monkeypatch.setenv("AGAMI_SCRATCH_ONLY", "1")
+    tables = _documented_tables_out(art, "acme")
+    out = str(art / "local" / "model-spec" / "acme" / "spec.json")
+    args = ["parse", "--file", _filled_template(tmp_path), "--out", out, "--tables-out", tables]
+    assert mw.main(args) == 0
+    text = scratch.read_scratch(tables, scratch.TEXT_CAP).decode("utf-8")
+    assert text.splitlines()[0] == "sales_data.sales_f"
+
+
+def test_the_workbook_refuses_an_allowlist_introspect_would_refuse(tmp_path, monkeypatch):
+    mw = _workbook_module()
+    art = tmp_path / "art"
+    (art / "local" / "tmp").mkdir(parents=True)
+    (art / "local" / "model-spec" / "acme").mkdir(parents=True)
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(art))
+    monkeypatch.setenv("AGAMI_SCRATCH_ONLY", "1")
+    old = str(art / "local" / "model-spec" / "acme" / "spec-tables.txt")
+    out = str(art / "local" / "model-spec" / "acme" / "spec.json")
+    args = ["parse", "--file", _filled_template(tmp_path), "--out", out, "--tables-out", old]
+    assert mw.main(args) != 0
+    assert not Path(old).exists() and not Path(out).exists()

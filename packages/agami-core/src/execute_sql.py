@@ -68,6 +68,7 @@ import argparse
 import configparser
 import contextlib
 import csv
+import importlib.util
 import io
 import ipaddress
 import json
@@ -78,6 +79,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator
@@ -87,6 +89,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import agami_paths
+import credential_store
 import sql_dialect_rules
 from guardrail import (
     PRE_MODEL_RULES,
@@ -99,6 +102,7 @@ from guardrail import (
     RULE_ENGINE_MISMATCH,
     RULE_MODEL_UNAVAILABLE,
     RULE_RESOURCE_LIMIT,
+    RULE_STORE_UNAVAILABLE,
     Envelope,
     Failure,
     FailureKind,
@@ -693,6 +697,16 @@ def _env_datasource_dsn(profile: str, org_id: str = "local") -> str | None:
     return None
 
 
+def _resolve_references(creds: dict[str, str], profile: str) -> dict[str, str]:
+    """Swap any `keyring:` reference in the file's values for the secret it points at.
+
+    File path only: an env DSN is the container channel and carries its secret directly."""
+    try:
+        return {k: credential_store.resolve(v, profile=profile) if isinstance(v, str) else v for k, v in creds.items()}
+    except credential_store.CredentialStoreError as e:
+        raise ExecutorError(str(e), code=2) from e
+
+
 def _load_credentials(profile: str, org_id: str = "local") -> dict[str, str]:
     """Resolve credentials for `(org_id, profile)`, env-first then the file.
 
@@ -704,6 +718,9 @@ def _load_credentials(profile: str, org_id: str = "local") -> dict[str, str]:
       2. <artifacts_dir>/local/credentials (the local-plugin default), where within
          the selected profile a `url = ...` DSN (merged with per-field overrides) or
          per-field host / port / user / password / database / type / sslmode is read.
+
+    Values in the file may be `keyring:agami/<profile>` references, resolved from the OS credential
+    store after the file is read (`_resolve_references`); the env DSN is never resolved this way.
 
     The env is an added *source*, not a fork: the file path — and its chmod-600 gate
     (never on a command line) — is unchanged, and is skipped only when a deployment
@@ -782,9 +799,9 @@ def _load_credentials(profile: str, org_id: str = "local") -> dict[str, str]:
             if k == "url":
                 continue
             merged[k] = v
-        return merged
+        return _resolve_references(merged, profile)
 
-    return section
+    return _resolve_references(section, profile)
 
 
 # Schemes we accept. Strip "+driver" suffixes (e.g. postgresql+asyncpg, postgres+psycopg2).
@@ -1814,6 +1831,10 @@ _last_outcome: ContextVar[tuple[str, str | None, str | None, int | None] | None]
 # carry a value only the receipt wants is a worse trade than this carrier.
 _guard_model: ContextVar[Any | None] = ContextVar("_guard_model", default=None)
 
+# Set by `_resolve_guard_model` when the model store failed and nothing else supplied a model; read
+# by `_model_safety` right after, which clears it first. See `_resolve_guard_model`.
+_guard_store_failed: ContextVar[bool] = ContextVar("_guard_store_failed", default=False)
+
 # The shape `_model_safety` read off THIS call's parsed statement — "aggregate", "listing", or None
 # when there was no tree to read. Carried for exactly one consumer: the result-bound refusal, which
 # must not tell an aggregate caller to add a `LIMIT` (ACE-087).
@@ -2587,6 +2608,71 @@ def _search_path_statement(schemas: list[str]) -> str:
     return "SET LOCAL search_path TO " + ", ".join(path)
 
 
+# How long to wait before the one retry of a model read the store failed. Long enough for a burst
+# that filled the database's connection slots to drain a little, short against a person's wait.
+_STORE_RETRY_DELAY_S = 0.25
+
+
+def _is_store_error(exc: BaseException) -> bool:
+    """Whether `exc` is the database failing (connect refused, slots full, connection dropped), as
+    opposed to a model that loaded and was bad or a database never migrated. Only the first is worth
+    a retry, and only the first is "busy, try again" rather than "no usable model".
+
+    The operational classes only: a missing table is a deployment that was never set up, and calling
+    that busy would have it retried forever. SQLite reports both under one class, so its message
+    decides — read here, never logged.
+
+    A wrong password or unknown database also arrives as a Postgres `OperationalError` and is
+    reported busy. psycopg2 gives a failed connect no error code to tell them apart, and the old
+    answer, "no model deployed", was no more right; the class in the WARNING line says which."""
+    import sqlite3
+
+    if isinstance(exc, sqlite3.OperationalError):
+        return not str(exc).startswith("no such")
+    try:
+        import psycopg2
+    except Exception:
+        return False
+    return isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+
+
+def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
+    """(the model the store holds or None, whether the store itself failed), after one retry.
+
+    Raises only for a failure that is not the store's — the caller degrades that to disk as before."""
+    from model_store import load_datasource as _load_db
+    from store import Store
+    from tools import _current_org_id
+
+    for attempt in (1, 2):
+        try:
+            store = Store.from_env()
+            if store is None:
+                return None, False
+            try:
+                # Scoped to the REQUEST's org, exactly as `tools._load_org` does. Letting this
+                # default to 'local' looked right while `model_deploy._default_org()` was also
+                # `AGAMI_ORG_ID or "local"`, but F14/F15 moved the write side onto the deployment's
+                # resolved id — so rows land under that id and a 'local' read finds nothing. On a
+                # multi-tenant server it finds nothing for EVERY tenant, and the fail-closed rule
+                # below then refuses every query. `_default_org`'s own docstring states the contract
+                # this restores: the write and read org "MUST agree".
+                return _load_db(store, profile, org_id=_current_org_id()), False
+            finally:
+                store.close()
+        except Exception as exc:
+            if not _is_store_error(exc):
+                raise
+            # The class only: the message of a driver error can carry the DSN. On `_RAW_LOG`, which
+            # the CLI child silences, so the single-JSON-object contract on its stderr holds.
+            _RAW_LOG.warning(
+                "model store read failed (attempt %d of 2): %s", attempt, type(exc).__name__
+            )
+            if attempt == 1:
+                time.sleep(_STORE_RETRY_DELAY_S)
+    return None, True
+
+
 def _resolve_guard_model(profile: str):
     """Resolve the semantic model for the safety pass, mirroring `tools._load_org` (ACE-051): from
     the DB when one is configured (hosted — the `/artifacts` disk mount may be absent), else the
@@ -2594,37 +2680,36 @@ def _resolve_guard_model(profile: str):
 
     The DB import is lazy AND env-guarded on purpose: the local executor runs from a stdlib-lean
     mirror that does not ship `store`/`model_store`, so we only reach for them when a DB is set.
-    Any DB-load failure degrades to disk rather than crashing the executor."""
+    Any DB-load failure degrades to disk rather than crashing the executor.
+
+    When it returns None because the store failed (twice) and disk had nothing either, it sets
+    `_guard_store_failed`, so `_model_safety` can tell "the database is down" (`store_unavailable`,
+    try again) from "no model is deployed" (`model_unavailable`) — a distinction a bare None erased,
+    so a connection burst read as a missing model (launch review I2). A flag rather than a second
+    return value because the return value is what tests and callers already substitute."""
+    org, store_failed = _resolve_guard_model_checked(profile)
+    if org is None and store_failed:
+        _guard_store_failed.set(True)
+    return org
+
+
+def _resolve_guard_model_checked(profile: str) -> tuple[Any | None, bool]:
     from semantic_model import loader as L
 
-    # Any load failure below degrades to the next source (DB → disk → None), silently: a freeform
-    # error line here would (a) leak DB connection details from the exception and (b) precede the
-    # JSON refusal `_model_safety` emits when both sources are absent on hosted, breaking the
-    # single-JSON-object contract callers parse. The observable signal is the fail-closed refusal
-    # itself, not a diagnostic line.
+    # Any load failure below degrades to the next source (DB → disk → None). Nothing freeform is
+    # logged: the exception's text could leak DB connection details, and a line on `_LOG` would
+    # precede the JSON refusal a CLI child emits, breaking the single-JSON-object contract callers
+    # parse. A store failure logs its exception CLASS on `_RAW_LOG`, which the child silences.
+    store_failed = False
     if _hosted():
         try:
-            from model_store import load_datasource as _load_db
-            from store import Store
-            from tools import _current_org_id
-
-            store = Store.from_env()
-            if store is not None:
-                try:
-                    # Scoped to the REQUEST's org, exactly as `tools._load_org` does. Letting this
-                    # default to 'local' looked right while `model_deploy._default_org()` was also
-                    # `AGAMI_ORG_ID or "local"`, but F14/F15 moved the write side onto the deployment's
-                    # resolved id — so rows land under that id and a 'local' read finds nothing. On a
-                    # multi-tenant server it finds nothing for EVERY tenant, and the fail-closed rule
-                    # below then refuses every query. `_default_org`'s own docstring states the contract
-                    # this restores: the write and read org "MUST agree".
-                    org = _load_db(store, profile, org_id=_current_org_id())
-                finally:
-                    store.close()
-                if org is not None:
-                    return org
-        except Exception:
-            pass  # DB unreachable/misconfigured -> fall through to disk
+            org, store_failed = _load_guard_model_from_store(profile)
+            if org is not None:
+                return org, False
+        except Exception as exc:
+            # Not the database: a stored model that would not rebuild, a missing module. The class
+            # alone, for the same reason as above.
+            _RAW_LOG.warning("model store read failed: %s", type(exc).__name__)
 
     root = _disk_model_root(profile)
     if root is not None:
@@ -2638,17 +2723,18 @@ def _resolve_guard_model(profile: str):
         with _MODEL_MEMO_LOCK:
             hit = _MODEL_MEMO.get(key)
         if hit is not None:
-            return hit
+            return hit, False
         try:
             org = L.load_datasource(root)
         except Exception:
-            return None  # unparseable/absent on disk -> None (hosted then fails closed)
+            # unparseable/absent on disk -> None (hosted then fails closed)
+            return None, store_failed
         with _MODEL_MEMO_LOCK:
             if len(_MODEL_MEMO) >= _MODEL_MEMO_SIZE:
                 _MODEL_MEMO.clear()
             _MODEL_MEMO[key] = org
-        return org
-    return None
+        return org, False
+    return None, store_failed
 
 
 # The resolved model per (profile, root, token); see `_resolve_guard_model`. Small on purpose: one
@@ -2728,7 +2814,14 @@ def _builtin_catalog_query(sql: str) -> bool:
 
     Matched by fingerprint, so only the literal values may differ from the query `dialects` builds:
     a statement an agent wrote, or one of these with anything added, does not match. False whenever
-    the list cannot be loaded, so the recon gate stays shut."""
+    the list cannot be loaded, so the recon gate stays shut.
+
+    A statement with any backslash never matches. The fingerprint blanks literals, and an engine
+    that reads backslash escapes can end a literal somewhere other than where the fingerprint did,
+    so the literal values are only safe to ignore when no backslash can move their ends. None of
+    agami's own catalog queries carries one."""
+    if "\\" in sql:
+        return False
     import sql_guard
 
     try:
@@ -2868,11 +2961,22 @@ def _model_safety(sql: str, profile: str, area: str | None, *,
         # window to close a hole that is not open.
         return sql, None  # local: no model declared -> no-op
 
+    _guard_store_failed.set(False)
     org = _resolve_guard_model(profile)
+    store_failed = _guard_store_failed.get()
     # Published for the receipt builder before any gate can refuse, so a refusal's receipt is built
     # against the same model the gate that fired read. See `_guard_model`.
     _guard_model.set(org)
     if org is None:
+        if _hosted() and store_failed:
+            # The database failed twice, which says nothing about whether a model is deployed, so
+            # `model_unavailable`'s "build or deploy a model" would send the reader the wrong way.
+            return sql, refuse(
+                RULE_STORE_UNAVAILABLE,
+                detail="The service is busy — try again in a moment.",
+                remediation="Retry the same call in a moment; if it keeps failing, tell the user "
+                            "the service is busy.",
+            )
         if _hosted():
             # Fail closed: a served query with no resolvable model must be refused, never run with
             # the fan/chasm/scope/PII guards silently off. `remediation` is authored here for the
@@ -3106,6 +3210,13 @@ def _receipt_for(sql: str, profile: str, *, bounded: bool) -> Receipt:
         # This is the same defect `_refusal_receipt` below already documents for the `PRE_MODEL_RULES`
         # gates, which is why `RECEIPT_BEFORE_MODEL` exists. Fifth reason, same lesson.
         return undetermined_receipt(RECEIPT_GOVERNANCE_DISABLED)
+    org = _guard_model.get()
+    if org is None:
+        # Before the runtime import, not after it. The model build sends hundreds of statements, each
+        # in its own `--no-safety` process that never resolves a model, and importing the runtime
+        # only to report "no model" was ~300 ms of each one's ~365 ms. The cause reported is still
+        # the one the import would have found, because the vendored mirror's "no runtime" is pinned.
+        return undetermined_receipt(_no_model_cause())
     try:
         from semantic_model import runtime as RT
     except ImportError:
@@ -3120,9 +3231,6 @@ def _receipt_for(sql: str, profile: str, *, bounded: bool) -> Receipt:
         # being reported as one.
         _LOG.error("the semantic-model runtime failed to import", exc_info=True)
         return undetermined_receipt(RECEIPT_BUILD_FAILED)
-    org = _guard_model.get()
-    if org is None:
-        return undetermined_receipt(RECEIPT_NO_MODEL)
     try:
         assemble = RT.assemble_refusal_receipt if bounded else RT.assemble_receipt
         return receipt_from_assembled(
@@ -3133,6 +3241,26 @@ def _receipt_for(sql: str, profile: str, *, bounded: bool) -> Receipt:
         # stack goes to the server log and the caller gets a receipt that says it has nothing.
         _LOG.error("could not assemble the receipt", exc_info=True)
         return undetermined_receipt(RECEIPT_BUILD_FAILED)
+
+
+def _no_model_cause() -> str:
+    """Why a call with no resolved model has no receipt, found by LOOKING the runtime up.
+
+    ``find_spec`` locates the module without executing it, so it costs nothing next to the import,
+    and it keeps the import's three answers apart: absent is ``RECEIPT_NO_RUNTIME``, anything that
+    raises other than an ImportError is a logged defect, and present is plain "no model". The package
+    is looked up on its own first because the import resolves it first: a blocked package hides a
+    runtime that is already in ``sys.modules``, and ``find_spec`` of the submodule alone would not.
+    """
+    find = importlib.util.find_spec
+    try:
+        found = find("semantic_model") is not None and find("semantic_model.runtime") is not None
+    except ImportError:
+        found = False
+    except Exception:
+        _LOG.error("the semantic-model runtime failed to import", exc_info=True)
+        return RECEIPT_BUILD_FAILED
+    return RECEIPT_NO_MODEL if found else RECEIPT_NO_RUNTIME
 
 
 def _refusal_receipt(refusal: Refusal, received_sql: str, profile: str) -> Receipt:
@@ -3229,7 +3357,7 @@ def _execute_bounded(
 
     **The mechanism is a worker thread, because this layer holds nothing it can cancel.** An
     arbitrary ``Executor`` exposes one method and no connection, so the only thing this code owns is
-    its own WAIT — it starts the call on a daemon thread and joins with the budget.
+    its own WAIT — it starts the call on a daemon thread and waits, for the budget, for it to return.
 
     **The cost is an abandoned worker, and it is real.** On expiry the thread is still inside the
     driver call, and it stays there: nothing here cancels it, and it may hold a database connection
@@ -3282,6 +3410,14 @@ def _execute_bounded(
             # one at which saying no still prevents anything.
             raise _ExecutorSaturated(_EXECUTOR_SATURATED)
 
+    # Set by the worker the moment the executor has returned or raised, BEFORE it contends for
+    # `_abandoned_lock`. The caller decides abandonment from this, never from a flag written under
+    # the lock: a worker that finished the work but is still waiting for the lock would otherwise
+    # read as unfinished whenever the caller reached the lock first, and a call that had in fact
+    # returned would be refused. `worker.is_alive()` has the same hole, since a worker parked at
+    # the lock is still alive.
+    returned = threading.Event()
+
     def call() -> None:
         global _abandoned_workers
         try:
@@ -3289,29 +3425,24 @@ def _execute_bounded(
         except BaseException as exc:
             outcome["error"] = exc
         finally:
-            # `finished` and the slot release are set under the same lock the abandonment takes, so
-            # the SLOT ACCOUNTING cannot double-count: a worker that finishes in the sliver between
-            # the join timing out and the lock being taken decrements the slot the caller just took.
-            #
-            # The OUTCOME is not decided that cleanly, and the difference is a known defect — see
-            # issue #177. Whichever thread reaches this lock first decides: if the caller wins it
-            # reads `finished` unset and raises, so a call whose work had in fact completed is
-            # refused. It fails closed, and the built-in path is shielded by the per-statement
-            # watchdog firing a full skew earlier, so it is reachable only through an injected
-            # executor returning in that same instant. The repair is to signal the end of the WORK
-            # separately from this accounting, so the flag the caller reads cannot be delayed by
-            # lock contention. Do not "fix" it with `worker.is_alive()`: a worker parked here in
-            # its `finally` is still alive, and reads as abandoned in exactly the losing ordering.
+            returned.set()
+            # The slot is released under the same lock the caller takes to claim it, and the
+            # caller reads `returned` under that lock too, so there are exactly two orderings: the
+            # caller sees `returned` set and claims no slot (and `abandoned` stays unset here), or
+            # it sees it unset, claims the slot and marks `abandoned`, which this worker then
+            # reads and releases. Never both, never neither.
             with _abandoned_lock:
                 if outcome.get("abandoned"):
                     _abandoned_workers -= 1
-                outcome["finished"] = True
 
     worker = threading.Thread(target=call, name="agami-bounded-execute", daemon=True)
     worker.start()
-    worker.join(timeout_s + _OUTER_BOUND_SKEW_S)
+    returned.wait(timeout_s + _OUTER_BOUND_SKEW_S)
     with _abandoned_lock:
-        abandoned = not outcome.get("finished")
+        # Re-read under the lock rather than trusting `wait`'s return value: a worker that returns
+        # between the wait expiring and this line has its result used rather than discarded. A
+        # worker that returns after this line was genuinely still running at the bound.
+        abandoned = not returned.is_set()
         if abandoned:
             _abandoned_workers += 1
             outcome["abandoned"] = True

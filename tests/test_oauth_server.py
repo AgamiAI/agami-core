@@ -8,11 +8,15 @@ endpoints are reachable without a bearer while /mcp still 401s.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import functools
 import hashlib
 import json
 import re
+import secrets
 import sys
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -29,6 +33,8 @@ if str(PKG_SRC) not in sys.path:
 
 import jwt  # noqa: E402
 import mcp_http  # noqa: E402
+import oauth_server  # noqa: E402
+import ports  # noqa: E402
 import user_store  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 from store import Store  # noqa: E402
@@ -37,6 +43,9 @@ BASE = "https://your-host.example.com"
 SECRET = "x" * 40  # a throwaway HS256 key for tests (≥32 bytes); obviously not a real secret
 REDIRECT = "https://claude.ai/api/mcp/auth_callback"
 VERIFIER = "a" * 64  # a fixed PKCE code_verifier
+TESTER = "tester"
+# Random per run, so a secret scanner has no value to resolve.
+ADMIN_PW = secrets.token_urlsafe(16)
 
 
 def _challenge(verifier: str) -> str:
@@ -855,3 +864,620 @@ def test_a_blank_sid_is_never_minted(env):
         claims = jwt.decode(issue_jwt("admin", sid=bad), SECRET, algorithms=["HS256"], issuer=BASE)
         assert "sid" not in claims, bad
     assert _sid(issue_jwt("admin", sid="real")) == "real"
+
+
+# --- the redirect allow-list for dynamically registered clients ---
+#
+# `/oauth/register` is unauthenticated, so a URI a client registered says nothing about who owns it: a
+# stranger could register their own page and send a victim a real sign-in link naming that client.
+# Registration and every use of a registered URI therefore go through one allow-list.
+
+CHATGPT_STABLE = "https://chatgpt.com/connector_platform_oauth_redirect"
+CHATGPT_PER_CALLBACK = "https://chatgpt.com/connector/oauth/abc123_XY-z"
+EXTRA_ENV = "AGAMI_OAUTH_REDIRECT_URIS"
+
+
+@pytest.fixture
+def tester(env):
+    """A user of its own for the allow-list tests, so they sign in without the shared admin login."""
+    s = Store.connect(env)
+    user_store.create_user(s, TESTER, ADMIN_PW)
+    s.close()
+
+
+def _register(c: TestClient, uris) -> object:
+    return c.post("/oauth/register", json={"redirect_uris": uris})
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        REDIRECT,  # Claude's callback
+        "https://claude.com/api/mcp/auth_callback",
+        BASE + "/app/oauth/callback",  # same origin as PUBLIC_BASE_URL
+        "http://127.0.0.1:33418/callback",  # RFC 8252 loopback, any port
+        "http://127.0.0.1/callback",
+        "http://[::1]:8080/cb",
+        "http://localhost:6274/oauth/callback",
+        CHATGPT_STABLE,
+        CHATGPT_PER_CALLBACK,
+    ],
+)
+def test_register_accepts_an_allow_listed_redirect(env, uri):
+    r = _register(TestClient(mcp_http.build_app()), [uri])
+    assert r.status_code == 201, r.text
+    assert r.json()["redirect_uris"] == [uri]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://attacker.example/cb",
+        "http://example.com/cb",  # non-loopback http
+        "https://your-host.example.com.evil.example/cb",  # prefixes PUBLIC_BASE_URL, other origin
+        "http://your-host.example.com/cb",  # PUBLIC_BASE_URL's host, downgraded to http
+        "https://user@your-host.example.com/cb",  # userinfo
+        BASE + "/cb#frag",  # RFC 6749 §3.1.2: a redirection endpoint MUST NOT carry a fragment
+        "https://claude.ai/api/mcp/auth_callback/../../steal",
+        "https://chatgpt.com/connector/oauth/",  # the per-callback form needs an id
+        "https://chatgpt.com/connector/oauth/a/b",
+        "https://chatgpt.com/connector/oauth/abc?next=https://attacker.example",
+        "http://127.0.0.1.attacker.example/cb",  # a host that merely starts with a loopback address
+        "https://127.0.0.1:443/cb",  # loopback is the http form only (RFC 8252 §7.3)
+        "http://[::1/cb",  # unparseable
+        BASE + "/a b",  # whitespace would split into two URIs in the stored list
+        "",
+    ],
+)
+def test_register_refuses_a_redirect_off_the_allow_list(env, uri):
+    r = _register(TestClient(mcp_http.build_app()), [uri])
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_redirect_uri"
+
+
+def test_register_refuses_the_whole_request_when_one_redirect_is_off_the_list(env, tmp_path):
+    r = _register(TestClient(mcp_http.build_app()), [REDIRECT, "https://attacker.example/cb"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_redirect_uri"
+    s = Store.connect(env)
+    try:
+        assert s.query("SELECT client_id FROM oauth_client") == []  # nothing was minted
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("body", [{}, {"redirect_uris": []}])
+def test_register_refuses_a_client_with_no_redirect_uris(env, body):
+    # RFC 7591 §2: a client of a redirect-based flow must register its redirect URIs, and the only flow
+    # served here is the authorization code. A client without one could never be sent a code.
+    r = TestClient(mcp_http.build_app()).post("/oauth/register", json=body)
+    assert r.status_code == 400 and r.json()["error"] == "invalid_redirect_uri"
+
+
+def test_register_accepts_operator_configured_extras(env, monkeypatch):
+    monkeypatch.setenv(
+        EXTRA_ENV, "https://partner.example, https://tools.example/exact/cb  myapp://oauth/cb"
+    )
+    c = TestClient(mcp_http.build_app())
+    for uri in (
+        "https://partner.example/any/path",  # an https origin entry admits that origin
+        "https://tools.example/exact/cb",  # an exact entry admits exactly itself
+        "myapp://oauth/cb",
+    ):
+        assert _register(c, [uri]).status_code == 201, uri
+    for uri in (
+        "https://tools.example/exact/cb/more",  # exact means exact
+        "https://tools.example/other",
+        "https://partner.example.evil.example/cb",
+        "http://partner.example/cb",  # the origin entry is https; http is a different origin
+    ):
+        assert _register(c, [uri]).status_code == 400, uri
+
+
+def test_operator_extras_never_take_a_wildcard(env, monkeypatch):
+    monkeypatch.setenv(EXTRA_ENV, "https://*.example, *, http://, https://bad.example/*")
+    c = TestClient(mcp_http.build_app())
+    for uri in ("https://a.example/cb", "https://attacker.example/cb", "https://bad.example/x"):
+        assert _register(c, [uri]).status_code == 400, uri
+
+
+def _seed_client(db_url: str, client_id: str, redirect_uris: str) -> None:
+    """Insert a client row directly — the way a registration made before the allow-list existed sits
+    in a live database."""
+    s = Store.connect(db_url)
+    try:
+        s.execute(
+            "INSERT INTO oauth_client (client_id, redirect_uris, created) VALUES (?, ?, ?)",
+            (client_id, redirect_uris, "2026-01-01T00:00:00Z"),
+        )
+        s.commit()
+    finally:
+        s.close()
+
+
+def test_authorize_refuses_a_pre_existing_client_registered_with_an_attacker_redirect(env, tester):
+    _seed_client(env, "old-client", "https://attacker.example/cb")
+    r = TestClient(mcp_http.build_app()).post(
+        "/oauth/authorize",
+        data={
+            "username": TESTER,
+            "password": ADMIN_PW,
+            "redirect_uri": "https://attacker.example/cb",
+            "client_id": "old-client",
+            "code_challenge": _challenge(VERIFIER),
+            "state": "xyz",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+    s = Store.connect(env)
+    try:
+        assert s.query("SELECT code FROM oauth_state") == []  # no code was minted for it
+    finally:
+        s.close()
+
+
+def test_redirect_allowed_no_longer_trusts_a_registered_uri_on_its_own(env, monkeypatch):
+    from oauth_server import _redirect_allowed
+
+    assert not _redirect_allowed("https://attacker.example/cb", "https://attacker.example/cb")
+    # An allow-listed URI that is not a fixed callback still needs the client to have registered it…
+    loopback = "http://127.0.0.1:5000/cb"
+    assert not _redirect_allowed(loopback, None)
+    assert not _redirect_allowed(loopback, "http://127.0.0.1:5001/cb")
+    assert _redirect_allowed(loopback, f"{REDIRECT} {loopback}")
+    assert _redirect_allowed(CHATGPT_PER_CALLBACK, CHATGPT_PER_CALLBACK)
+    # …and Claude's callback and a same-origin URI pass without one, as they always have.
+    assert _redirect_allowed(REDIRECT, None)
+    assert _redirect_allowed(BASE + "/callback", None)
+    # An operator extra that is later removed from the setting stops working for clients holding it.
+    monkeypatch.setenv(EXTRA_ENV, "https://partner.example")
+    assert _redirect_allowed("https://partner.example/cb", "https://partner.example/cb")
+    monkeypatch.delenv(EXTRA_ENV)
+    assert not _redirect_allowed("https://partner.example/cb", "https://partner.example/cb")
+
+
+def test_a_registered_loopback_client_completes_the_flow(env, tester):
+    c = TestClient(mcp_http.build_app())
+    loopback = "http://127.0.0.1:33418/callback"
+    client_id = _register(c, [loopback]).json()["client_id"]
+    r = c.post(
+        "/oauth/authorize",
+        data={
+            "username": TESTER,
+            "password": ADMIN_PW,
+            "redirect_uri": loopback,
+            "client_id": client_id,
+            "code_challenge": _challenge(VERIFIER),
+            "state": "xyz",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 302 and r.headers["location"].startswith(loopback + "?")
+    code = parse_qs(urlparse(r.headers["location"]).query)["code"][0]
+    t = c.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": VERIFIER,
+            "redirect_uri": loopback,
+        },
+    )
+    assert t.status_code == 200 and t.json()["access_token"]
+
+
+def test_issuing_a_code_rechecks_the_redirect_whoever_calls_it(env):
+    # The one place a code is minted refuses a disallowed redirect itself, so a caller that skipped the
+    # check (or carried a redirect vetted under an older allow-list) still cannot deliver a code.
+    from oauth_server import _issue_authorization_code
+
+    s = Store.connect(env)
+    try:
+        r = _issue_authorization_code(
+            s,
+            client_id="cid",
+            redirect_uri="https://attacker.example/cb",
+            code_challenge=_challenge(VERIFIER),
+            username="admin",
+            client_state="xyz",
+        )
+        assert r.status_code == 400 and "location" not in r.headers
+        assert s.query("SELECT code FROM oauth_state") == []
+    finally:
+        s.close()
+
+
+def test_a_malformed_operator_extra_is_ignored_and_the_valid_ones_still_work(
+    env, tester, monkeypatch, caplog
+):
+    # One unparseable entry in the setting must not take registration and sign-in down with a 500.
+    import oauth_server
+
+    oauth_server._parse_extra_redirects.cache_clear()  # warned once per value, per process
+    monkeypatch.setenv(
+        EXTRA_ENV, "https://[::1, https://partner.example, https://bad.example:99999"
+    )
+    c = TestClient(mcp_http.build_app())
+    with caplog.at_level("WARNING", logger="oauth_server"):
+        r = _register(c, ["https://partner.example/cb"])
+        assert r.status_code == 201, r.text
+        a = c.post(
+            "/oauth/authorize",
+            data={
+                "username": TESTER,
+                "password": ADMIN_PW,
+                "redirect_uri": "https://partner.example/cb",
+                "client_id": r.json()["client_id"],
+                "code_challenge": _challenge(VERIFIER),
+                "state": "xyz",
+            },
+            follow_redirects=False,
+        )
+    assert a.status_code == 302 and a.headers["location"].startswith("https://partner.example/cb?")
+    assert _register(c, ["https://bad.example:99999/cb"]).status_code == 400
+    warnings = [rec.getMessage() for rec in caplog.records if EXTRA_ENV in rec.getMessage()]
+    # Said once for this setting, however many requests read it, and never quoting the entry: an
+    # operator may have pasted a URI with credentials in it.
+    assert len(warnings) == 1
+    assert "[::1" not in warnings[0] and "bad.example" not in warnings[0]
+
+
+@pytest.mark.parametrize("uri", ["https://[::1/cb", "https://partner.example:99999/cb"])
+def test_a_malformed_redirect_is_refused_never_a_500(env, tester, monkeypatch, uri):
+    # A malformed operator extra beside it must not change that either.
+    monkeypatch.setenv(EXTRA_ENV, "https://[::1, https://partner.example")
+    c = TestClient(mcp_http.build_app())
+    r = _register(c, [uri])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_redirect_uri"
+    a = c.post(
+        "/oauth/authorize",
+        data={
+            "username": TESTER,
+            "password": ADMIN_PW,
+            "redirect_uri": uri,
+            "client_id": "cid",
+            "code_challenge": _challenge(VERIFIER),
+            "state": "xyz",
+        },
+        follow_redirects=False,
+    )
+    assert a.status_code == 400 and a.json()["error"] == "invalid_request"
+
+
+# ---------------------------------------------------------------------------
+# The consumer's refresh check (`Adapters.refresh_check`): asked on every refresh-token grant after
+# core has validated the token and before it issues anything. With none registered the grant is
+# exactly what the tests above pin.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def refresh_check_app(env):
+    """Build an app with a given refresh check, and leave none registered afterwards: the check is
+    process-global, like the other composition-root adapters."""
+
+    def build(check):
+        return TestClient(
+            mcp_http.create_app(adapters=replace(mcp_http.default_adapters(), refresh_check=check))
+        )
+
+    yield build
+    oauth_server.set_refresh_check(None)
+
+
+def _refresh_raw(client: TestClient, refresh_token: str):
+    return client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": "cid"},
+    )
+
+
+def _refresh_rows() -> list[dict]:
+    s = Store.from_env()
+    try:
+        return s.query("SELECT token_hash, family, revoked FROM oauth_refresh_token")
+    finally:
+        s.close()
+
+
+def test_refresh_check_that_allows_renews_and_is_asked_with_the_username(refresh_check_app):
+    asked = []
+
+    def check(username):
+        # Off the event loop: the check may make a blocking call to an identity provider.
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        asked.append(username)
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    assert asked == []  # the code exchange is a sign-in, not a renewal
+    second = _refresh(c, first["refresh_token"])
+    claims = jwt.decode(second["access_token"], SECRET, algorithms=["HS256"], issuer=BASE)
+    assert claims["sub"] == "admin" and asked == ["admin"]
+    _refresh(c, second["refresh_token"])
+    assert asked == ["admin", "admin"]
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "rotate"])
+def test_refresh_check_that_refuses_issues_nothing_and_ends_the_lineage(
+    refresh_check_app, monkeypatch, mode
+):
+    monkeypatch.setenv("AGAMI_REFRESH_TOKEN_MODE", mode)
+    refusing = {"on": False}
+
+    def check(username):
+        if refusing["on"]:
+            raise ports.RefreshRefused("removed from the required group")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    refusing["on"] = True
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400
+    body = r.json()
+    assert body["error"] == "invalid_grant"
+    assert "access_token" not in body and "refresh_token" not in body
+    # The consumer's reason stays in the log, never in the body.
+    assert "group" not in r.text
+    after = _refresh_rows()
+    # Nothing rotated or minted: the same rows, now revoked.
+    assert [row["token_hash"] for row in after] == [row["token_hash"] for row in before]
+    assert all(row["revoked"] == 1 for row in after)
+    # Revoked, so the token stays dead even once the check would allow again.
+    refusing["on"] = False
+    again = _refresh_raw(c, first["refresh_token"])
+    assert again.status_code == 400 and again.json()["error"] == "invalid_grant"
+
+
+def test_refresh_check_refusal_leaves_other_lineages_alone(refresh_check_app):
+    refused = set()
+
+    def check(username):
+        if refused:
+            raise ports.RefreshRefused("no")
+
+    c = refresh_check_app(check)
+    first, other = _token_pair(c), _token_pair(c)
+    refused.add("admin")
+    assert _refresh_raw(c, first["refresh_token"]).json()["error"] == "invalid_grant"
+    refused.clear()
+    # A different authorization of the same person is asked on its own renewal, not burned by this.
+    assert _refresh(c, other["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_that_fails_is_a_server_error_not_an_allow(refresh_check_app):
+    broken = {"on": True}
+
+    def check(username):
+        if broken["on"]:
+            raise RuntimeError("provider client misconfigured")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json() and "misconfigured" not in r.text
+    # Nothing changed, so the client's retry with the same token works once the check does.
+    assert _refresh_rows() == before
+    broken["on"] = False
+    assert _refresh(c, first["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_is_not_asked_for_a_token_core_already_refuses(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    r = _refresh_raw(c, "not-a-real-token")
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert asked == []
+
+
+def test_set_refresh_check_refuses_a_non_callable(env):
+    with pytest.raises(TypeError, match="callable"):
+        oauth_server.set_refresh_check("not a function")
+
+
+def test_set_refresh_check_refuses_an_async_function(env):
+    async def check(username):
+        raise ports.RefreshRefused("never reached on a worker thread")
+
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(check)
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(functools.partial(check))
+
+
+def test_set_refresh_check_refuses_an_object_with_an_async_call(env):
+    class Check:
+        async def __call__(self, username):
+            raise ports.RefreshRefused("never reached on a worker thread")
+
+    with pytest.raises(TypeError, match="synchronous"):
+        oauth_server.set_refresh_check(Check())
+
+
+def test_refresh_check_that_returns_an_awaitable_is_a_server_error_not_an_allow(
+    refresh_check_app,
+):
+    async def refuse(username):
+        raise ports.RefreshRefused("never awaited")
+
+    def check(username):
+        # Passes registration as a plain function, yet hands back a coroutine whose body never runs.
+        return refuse(username)
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json()
+    # Neither renewed nor revoked: the unawaited coroutine is no answer at all.
+    assert _refresh_rows() == before
+
+
+def test_an_app_built_without_a_refresh_check_clears_an_earlier_one(refresh_check_app):
+    def refuse(username):
+        raise ports.RefreshRefused("no")
+
+    refresh_check_app(refuse)
+    c = TestClient(mcp_http.build_app())  # no adapters: the default, no check
+    first = _token_pair(c)
+    assert _refresh(c, first["refresh_token"])["refresh_token"]
+
+
+def test_refresh_check_that_returns_a_value_is_a_server_error_not_an_allow(refresh_check_app):
+    c = refresh_check_app(lambda username: False)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 500 and r.json()["error"] == "server_error"
+    assert "access_token" not in r.json()
+    # `False` reads like a no, so it must not renew; but it is no refusal either, so nothing is revoked.
+    assert _refresh_rows() == before
+
+
+def test_set_refresh_check_refuses_an_async_generator(env):
+    async def check(username):
+        yield
+
+    class Check:
+        async def __call__(self, username):
+            yield
+
+    for candidate in (check, functools.partial(check), Check()):
+        with pytest.raises(TypeError, match="synchronous"):
+            oauth_server.set_refresh_check(candidate)
+
+
+def test_refresh_check_does_not_wait_on_the_sign_in_threads(refresh_check_app):
+    """Every sign-in thread busy, as when a burst of /mcp requests is validating tokens: the refresh
+    check still runs, because it has threads of its own. The reverse direction is pinned in
+    test_async_offload."""
+    import anyio
+    import async_offload
+
+    asked = []
+    oauth_server.set_refresh_check(asked.append)
+
+    class _Store:
+        def commit(self):
+            pass
+
+    async def ask():
+        sign_in = async_offload._sign_in_threads()
+        holders = [object() for _ in range(int(sign_in.total_tokens))]
+        for holder in holders:
+            sign_in.acquire_on_behalf_of_nowait(holder)
+        try:
+            with anyio.fail_after(5):
+                return await oauth_server._ask_refresh_check(
+                    _Store(), {"username": "admin", "family": "fam"}
+                )
+        finally:
+            for holder in holders:
+                sign_in.release_on_behalf_of(holder)
+
+    assert anyio.run(ask) is None
+    assert asked == ["admin"]
+
+
+def test_refresh_check_runs_with_no_transaction_held(refresh_check_app, monkeypatch):
+    """On Postgres the validating SELECT opens a transaction; a slow provider must not keep it open,
+    so the grant ends it before asking."""
+    events = []
+    real_commit, real_query = Store.commit, Store.query
+
+    def commit(self):
+        events.append("commit")
+        real_commit(self)
+
+    def query(self, sql, params=()):
+        events.append("query")
+        return real_query(self, sql, params)
+
+    monkeypatch.setattr(Store, "commit", commit)
+    monkeypatch.setattr(Store, "query", query)
+    c = refresh_check_app(lambda username: events.append("check"))
+    first = _token_pair(c)
+    events.clear()
+    _refresh(c, first["refresh_token"])
+    before_check = events[: events.index("check")]
+    assert "query" in before_check and before_check[-1] == "commit"
+
+
+@pytest.mark.parametrize("mode", ["overwrite", "rotate"])
+def test_a_token_revoked_while_the_check_runs_is_still_refused(
+    refresh_check_app, monkeypatch, mode
+):
+    """The check runs between validation and renewal, with no transaction held: an administrator
+    revoking the person in that gap must still win, through the renewal's own `revoked = 0` guard."""
+    monkeypatch.setenv("AGAMI_REFRESH_TOKEN_MODE", mode)
+    revoking = {"on": False}
+
+    def check(username):
+        if revoking["on"]:
+            s = Store.from_env()
+            try:
+                oauth_server.revoke_refresh_tokens_for(s, username)
+            finally:
+                s.close()
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    before = _refresh_rows()
+    revoking["on"] = True
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "access_token" not in r.json() and "refresh_token" not in r.json()
+    after = _refresh_rows()
+    # Nothing rewritten or minted: the same rows, revoked by the administrator rather than renewed.
+    assert [row["token_hash"] for row in after] == [row["token_hash"] for row in before]
+    assert all(row["revoked"] == 1 for row in after)
+
+
+def test_refresh_check_is_not_asked_for_a_revoked_token(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    first = _token_pair(c)
+    s = Store.from_env()
+    try:
+        oauth_server.revoke_refresh_tokens_for(s, "admin")
+    finally:
+        s.close()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert asked == []
+
+
+def test_refresh_check_is_not_asked_for_an_expired_token(refresh_check_app):
+    asked = []
+    c = refresh_check_app(asked.append)
+    first = _token_pair(c)
+    s = Store.from_env()
+    try:
+        s.execute("UPDATE oauth_refresh_token SET expires_at = ?", ("2000-01-01T00:00:00+00:00",))
+        s.commit()
+    finally:
+        s.close()
+    r = _refresh_raw(c, first["refresh_token"])
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "expired" in r.text
+    assert asked == []
+
+
+def test_refresh_refusal_log_names_the_family_not_the_person(refresh_check_app, caplog):
+    def check(username):
+        raise ports.RefreshRefused("removed from the required group")
+
+    c = refresh_check_app(check)
+    first = _token_pair(c)
+    family = _refresh_rows()[0]["family"]
+    with caplog.at_level("INFO", logger="oauth_server"):
+        _refresh_raw(c, first["refresh_token"])
+    lines = [rec.getMessage() for rec in caplog.records if "refresh refused" in rec.getMessage()]
+    assert len(lines) == 1
+    assert family in lines[0]
+    assert "admin" not in lines[0] and first["refresh_token"] not in lines[0]

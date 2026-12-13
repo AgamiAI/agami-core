@@ -325,14 +325,34 @@ def format_rows(headers: list[str], rows: list[list], units: Optional[dict] = No
     return [[_fmt(i, c) for i, c in enumerate(r)] for r in rows]
 
 
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def humanize_header(header: str) -> str:
+    """A SQL alias as a person reads it: `claim_count` → `Claim count`.
+
+    Only an identifier-shaped snake_case name is rewritten, and only its first letter is raised.
+    An unaliased expression (`SUM(amount_usd)`) or literal (`'not_paid'`) is shown as written:
+    rewriting inside it would misquote what the query computed. Lowering the rest would turn
+    `ARR_by_region` into `Arr by region`."""
+    if "_" not in header or not _IDENTIFIER.fullmatch(header):
+        return header
+    words = " ".join(w for w in header.split("_") if w)
+    return words[:1].upper() + words[1:] if words else header
+
+
 def format_table(headers: list[str], rows: list[list], units: Optional[dict] = None,
-                 labels: Optional[Iterable[str]] = None) -> str:
+                 labels: Optional[Iterable[str]] = None, *, humanize_headers: bool = False) -> str:
     """Render a GitHub-flavoured markdown table with every numeric cell formatted
     deterministically and in full (exact value, thousands/lakh grouping, currency
     symbol) — never abbreviated. `units` maps a header to its unit (currency code or
     label). The query skill and the MCP both call this so the numbers a user verifies
-    are identical regardless of which LLM renders the surrounding answer."""
-    cols = [str(h) for h in headers]
+    are identical regardless of which LLM renders the surrounding answer.
+
+    `humanize_headers` rewrites only the header row this function prints: units and labels are
+    still looked up by the raw alias, and the caller's structured rows keep it, because a client
+    reads columns by that name."""
+    cols = [humanize_header(str(h)) if humanize_headers else str(h) for h in headers]
     fmt_rows = format_rows(headers, rows, units, labels)
     head = "| " + " | ".join(cols) + " |"
     sep = "| " + " | ".join("---" for _ in cols) + " |"
@@ -341,4 +361,5 @@ def format_table(headers: list[str], rows: list[list], units: Optional[dict] = N
 
 
 __all__ = ["CURRENCY_SYMBOLS", "SCALES", "PERIODS", "CurrencyUnit", "parse_unit", "is_currency", "currency_symbol", "is_date_format",
-           "format_value", "format_date", "format_cell", "format_rows", "format_table"]
+           "format_value", "format_date", "format_cell", "format_rows", "format_table",
+           "humanize_header"]
