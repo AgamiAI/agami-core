@@ -14,7 +14,7 @@
     REPORT_TITLE             — "Seed examples · <profile>"
     GENERATED_AT             — ISO8601 UTC timestamp
     ITEMS_JSON                — JSON array of example-item objects
-    PROFILE                   — the active profile name
+    PROFILE_JSON              — the active profile name, as a JSON string literal
     TOTAL_ROW_COUNT           — (legacy placeholder, unused in the new layout)
     AGAMI_LOGO_DARK_TEXT      — full SVG content of agami-logo-dark.svg
     AGAMI_LOGO_LIGHT_TEXT     — full SVG content of agami-logo-light.svg
@@ -411,7 +411,7 @@
   <script>
     const items = {{ITEMS_JSON}};
     const generatedAt = "{{GENERATED_AT}}";
-    const profile = "{{PROFILE}}";
+    const profile = {{PROFILE_JSON}};
 
     // pendingActions[n] = { action: "validate" | "reject" | "edit" | "note",
     //                        sql?: string, note?: string, editSaved?: boolean }

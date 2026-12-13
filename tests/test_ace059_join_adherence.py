@@ -1108,7 +1108,7 @@ def test_a_join_the_cap_drops_is_never_built(org, monkeypatch):
     built: list[object] = []
     real = rt._join_condition
     monkeypatch.setattr(rt, "_join_condition",
-                        lambda join: (built.append(join), real(join))[1])
+                        lambda join, *a: (built.append(join), real(join, *a))[1])
 
     over = rt._RECEIPT_MAX_REFS + 7
     section = _section(org, _many_comma_joins(over))

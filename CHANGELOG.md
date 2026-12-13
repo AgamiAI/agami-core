@@ -20,6 +20,399 @@ below corresponds to one such version.
   `destructiveHint: true` instead of stating nothing, which is the same caution a client already
   applied. Claude's connector directory requires both on every tool.
 
+### Fixed
+
+- **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
+  server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
+  wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
+  was recorded, so the commonest client mistake never appeared in `tool_calls`. The server now makes
+  the same check itself and records the call with `success=0`, `error_kind` `schema_invalid` and its
+  arguments, bounded as on any other call. The handler still never runs, and the client gets the
+  same "Input validation error" reply. A parameter with a column of its own sent in a shape that
+  column cannot hold (`sql` as a list) is kept with the other arguments instead of dropped. A tool
+  hidden from the caller now answers `Unknown tool` whatever arguments it is sent; before, a call
+  with bad arguments could get a schema error instead, which told the caller the tool exists. The
+  `server` extra now needs `mcp>=1.10`, the first release that lets the server turn the SDK's check
+  off.
+- **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
+  JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
+  include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now
+  listed for both joined tables, the way `ON o.email = c.email` is, including several keys, outer
+  joins, joins inside a subquery or CTE, and a chain of joins. A `NATURAL JOIN` lists the columns both
+  tables share when the model declares both, reading each table's columns from the schema it names;
+  when it cannot tell (a CTE or subquery on one side, or a name declared in two schemas), the columns
+  section says so instead of listing nothing. When a table left of a USING may hold the key but the
+  model does not declare it, the read is counted on the same marker. A USING key projected
+  unqualified (`SELECT email ... USING (email)`) is now flagged `sensitive` when the model marks it
+  so, and a sensitive column read only as a USING or NATURAL JOIN key withholds the values of a
+  condition holding a subquery, as a sensitive column named anywhere else does.
+- **A value with a quote or a backslash in it now stays one string literal on Redshift, BigQuery
+  and Databricks** (#647). Redshift reads a backslash as an escape, so a value ending in one left
+  the literal open; it is now doubled there, as on MySQL and Snowflake. BigQuery and Databricks do
+  not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
+  written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
+  now cut a long condition knowing that a backslash escapes there too.
+- **Text on a local page can no longer change the page, and another user on the machine can't read
+  it** (#652). A model description, a question or a chart section holding a placeholder name such as
+  `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
+  the examples page and the chart died on load. Every page renderer now fills its template in one
+  pass, so such text is shown as written. The title and the profile name are escaped as text in
+  the HTML and written as a JSON string inside a script (the examples page had
+  `const profile = "<profile>";`), on the model explorer, examples, chart and golden pages. The
+  view-only server (`serve_page.py` without `--decisions`) now serves the page and the files beside
+  it only under a random token, `http://localhost:<port>/<token>/<name>`, as the saving mode does,
+  and every rendered page is written owner-only (0600) where the chart, golden-run, golden-datasets
+  and reconcile pages were written at the default umask.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
+
+## [0.9.34] — 2026-12-05
+
+### Added
+
+- **`oidc.verify_refreshed_id_token(p, id_token, *, subject)`** verifies an ID token an identity
+  provider returned from a refresh-token grant. It makes every check sign-in makes except the nonce,
+  which a refreshed token never carries, and requires `sub` to equal the subject the account is
+  already bound to. `verify_id_token` is unchanged.
+- **An optional refresh check on the OAuth token endpoint** (`Adapters.refresh_check`, or
+  `oauth_server.set_refresh_check`). A consumer's synchronous `check(username)` (an async function
+  or async generator is refused at registration) is asked on every refresh-token grant after the
+  token is validated and before anything is issued, on a small worker pool of its own, so a slow
+  identity provider cannot hold the threads token validation runs on. No transaction is held open
+  while it runs. Returning None allows; raising `ports.RefreshRefused` answers `invalid_grant` and
+  revokes that token's lineage; any other exception, or any other return value (`False` included),
+  answers 500 and changes nothing. A token revoked while the check runs is still refused. With no
+  check registered, renewal is unchanged.
+
+## [0.9.33] — 2026-12-02
+
+### Added
+
+- **Every connector tool call writes one INFO line** to the server log: the tool, the organization
+  it ran as, the calling app (its registered name, else the User-Agent's product token), the outcome
+  (`ok`, `refused:<rule>`, `failed:<kind>`, `unknown_tool`, `exception`) and the latency. Never the
+  arguments, the statement or any row.
+- **A /mcp request the transport rejects is logged with its reason** (WARNING, on a 400 or 404):
+  an unsupported protocol version, a missing or unknown session, a body that would not parse. The
+  protocol-version header is logged; the session id only as present or absent; the bearer never.
+- **The execute_sql refusal line carries more**: the surface the call came through (`mcp` for a
+  /mcp call, settable by an in-process consumer), the table or column a scope refusal names, and the
+  first 12 hex digits of the statement's SHA-256. Never the statement itself.
+- **list_datasources returns `count`**, so a client says how many datasources there are from the
+  server rather than by counting the list.
+
+### Changed
+
+- **A call to the removed `select_organization` tool now says what to do**: "This Agami connection is
+  out of date. Remove Agami from your apps and add it again (signing in again is not enough), then
+  start a new chat." It used to get the bare "Unknown tool", and a stale ChatGPT connection then
+  searched the web for its numbers. Logged at WARNING with the app's name and User-Agent. The tool is
+  not brought back: it kept one organization for every chat.
+- **A call refused because it named no organization (`org_required`) logs one WARNING line.**
+- **The `org_id` description says a call without it is refused** when the person can reach more
+  than one organization, and to call list_organizations first when the id is unknown. Still
+  optional in the schema, so no connector has to reconnect.
+- **The connector's instructions say any ranking, ratio, gap or difference in an answer must come
+  from a column the query computed**, not from arithmetic on the returned table.
+- **The markdown table execute_sql returns has readable headers** (`claim_count` → `Claim count`).
+  The `columns` and `rows` fields keep the raw aliases. `units.format_table` takes
+  `humanize_headers=True` for this; it is off by default, so the skill's tables are unchanged.
+- **Postgres store connections time out after 10 seconds** (`store.PG_CONNECT_TIMEOUT_S`) instead
+  of waiting on the network indefinitely. A `connect_timeout` in the URL still wins.
+
+### Fixed
+
+- **A database failure while reading the model is no longer reported as "no semantic model could be
+  resolved."** The read is retried once; if the store still fails, execute_sql refuses with the new
+  rule `store_unavailable` ("The service is busy — try again in a moment.") and the exception's class
+  is logged at WARNING, never its text. `model_unavailable` keeps its meaning: no model is deployed
+  for this datasource. A model that loads but will not rebuild, or a database never migrated, is
+  still `model_unavailable`.
+
+## [0.9.32] — 2026-12-01
+
+### Added
+
+- **The activity log records which app made each call** (#737). The hosted server now keeps the
+  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into each access
+  token it issues, reading it from the registration every time a token is issued or refreshed, and
+  stamps it on every tool call's audit row in a new `client_app` column. Consumers read it as
+  `Principal.client`. The name is the app's own label, cleaned and capped at 100 characters, and
+  nothing grants access by it. A connection registered before this change keeps working but shows no
+  app name until the app registers again; no tool input changes, so no one has to reconnect.
+  Migration `029_oauth_client_name.sql` adds the two columns.
+  Token checks now run off the event loop: the server calls `AuthProvider.validate_token` on a
+  worker thread, from a small pool tool calls do not share, so a provider that reads a database on
+  every call delays only its own request instead of stalling the server, and slow queries cannot
+  stop a request from signing in. The port now says an implementation may block and must be
+  thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
+  resolver may own a connection only its opening thread can use, so it must answer from memory.
+
+### Changed
+
+- **The model explorer takes the admin console's look and its section names.** The page wears the
+  warm "Paper" palette with Geist type where it is installed, rounded buttons and white cards, and
+  its tabs move into a sidebar under the logo. Each subject area gets a page of its own there. The
+  Datasource tab is now the Overview, with the admin console's sections in its order: Subject areas,
+  What your company calls things (the glossary, still editable), Metrics across every area,
+  Questions with more than one meaning, and Storage connections. After those come your own note
+  (datasource.md, still editable) and what agami worked out from your schema. An area's page lists
+  its Tables, Metrics, the questions with more than one meaning that reach it, Entities and Joins.
+  A table's card adds Always filtered by, Columns, Defining SQL and Joins. Review, editing and
+  saving work as before.
+- **The model explorer shows the questions you declared as having more than one meaning.** Each one
+  shows when it applies, its options with the default marked, what agami does ("Asks the person
+  first" or "Answers with the default and offers the others") and the metrics, tables or columns
+  it concerns. The list is read-only. When none are declared, one quiet line says so.
+
+## [0.9.31] — 2026-12-01
+
+### Changed
+
+- **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
+  Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
+  full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and
+  "Approve selected" and "Reject selected" queue the same changes as each row's own buttons. Every
+  metric and join says who approved it and when, or that agami approved it itself. A strip under the
+  header counts what is approved. The tabs now start with Review, and the page opens on Datasource
+  when nothing is waiting for review (it used to open on Tables). The Review count is red while
+  anything waits. A read-only page still hides every control that changes something.
+
+### Added
+
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`call_organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
+- **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
+  datasource and another one, read from `organization.yaml`. They are shown but not changed from the
+  page.
+
+### Fixed
+
+- **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
+  differently, so the answer lost the fact that a person signed the metric off. Rounding to a
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
+
+- **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
+  like personal data", adding columns flagged as personal data to ones only suspected from their
+  name or a sampled value. It now says the two apart, and leaves out either when it is 0. The skills,
+  the model explorer's PII tab, the model spec format and the README also stop saying a flag hides a
+  column's values: it steers answers toward counts and filters, and only hiding a column keeps its
+  values out of queries.
+
+- **A page that saves its decisions always gets its link in the chat.** The model explorer was
+  served in the background and the reply never printed its URL, so the person had to find it in the
+  task's output. Question-cards rule 6a now requires the reply to print the URL as a link, with the
+  time it expires, before the card that waits for the save, and to keep it out of logs, files and
+  shell commands. `/agami-model`'s full view and `/agami-connect`'s table picker, open questions page,
+  full view and examples page each point at that rule.
+
+- **The model explorer's tables keep their text in a narrow window.** In a browser about 900 to
+  1,100 pixels wide, the Review table squeezed "Why it's here" to nothing and its "more" link wrapped
+  one letter to a line, and Metrics, Joins and Cross datasource could do the same. Every column now
+  has a minimum width, the table scrolls sideways instead of shrinking, and the Actions column stays
+  pinned at the right edge.
+
+- **The approval date in the explorer's Status column is never cut off.** It read
+  "you@example.com · 12 Nov 20…" in a wide window. Who and when now wrap to a second line inside
+  the cell, the date always shows in full, and "✓ Approved" stays on one line.
+
+## [0.9.30] — 2026-11-25
+
+### Security
+
+- **Functions that run a nested query or dump a table are refused.** The read-only gate denied
+  `query_to_xml` and a few siblings, but not the rest of the family: `table_to_xml`, `schema_to_xml`,
+  `database_to_xml`, the `_xmlschema` and `_and_xmlschema` forms, `ts_stat`, `ts_rewrite`,
+  `crosstab`, `connectby`, `xpath_table` and pgRouting's `pgr_*`. Each of these names its table or query inside a string, which no scope
+  check can see, so a call in the select list could return columns the model leaves out. These
+  function families are now denied by prefix rather than one name at a time, because each entry
+  matched only its exact name. The same pass covers DuckDB `query()`, `query_table()` and
+  `json_execute_serialized_sql`, Oracle `DBURITYPE` / `XDBURITYPE` / `URIFACTORY`, `DBMS_XMLQUERY` and `DBMS_SQL`,
+  Postgres `get_raw_page` and the B-tree page readers, `pg_get_wal_*` and peeked logical slots, and every `pg_ls_*`
+  directory listing.
+
+## [0.9.29] — 2026-11-23
+
+### Fixed
+
+- **A refused Google or Microsoft sign-in goes back to the app that started it.** The OIDC callback
+  used to end a connector sign-in that was turned away (an account nobody invited, a failed
+  verification, or a person declining at the provider) on a bare JSON error page. It now redirects
+  to the client's redirect URI with `error=access_denied` and the client's own `state`, as RFC 6749
+  §4.1.2.1 returns an authorization error. Claude and the web app can then show their own message.
+  A provider that could not be reached sends `temporarily_unavailable` instead, because the person
+  was not refused.
+  That happens only once the redirect has passed the allow-list in the same request; one the list no
+  longer holds still gets the bare error. Admin sign-in is unchanged.
+
+## [0.9.28] — 2026-11-23
+
+### Added
+
+- **Microsoft sign-in for any Microsoft account.** `AGAMI_OIDC_MICROSOFT_TENANT=common` admits
+  personal accounts and work or school accounts from any organization. Before, a server could take
+  personal accounts (`consumers`) or one organization's accounts, never both. A work account is
+  admitted only when its token carries `xms_edov`, Microsoft's statement that the organization has
+  verified the address's domain. The app registration has to request that optional claim, and without
+  it every work account is refused. Each token's issuer must be its own organization's, because
+  Microsoft signs for every organization with the same keys. The new
+  `AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS` limits `common` to the listed organizations (and personal
+  accounts when it lists `consumers`). The list only narrows: a listed organization's work accounts
+  still need `xms_edov`, so `Provider.require_email_verified` is true on `common` either way. A
+  setting that is not valid hides the Microsoft button and logs a warning. `Provider` gains
+  `any_tenant` and `allowed_tenants`. Admin sign-in still needs a pinned tenant, and `organizations`
+  is still refused. Because `pinned` is false on `common`, a caller that maps roles or groups from the
+  token has to refuse them there: any organization's administrator can assign their own people the
+  app's roles.
+
+### Changed
+
+- **Microsoft sign-in shows the account picker** (`prompt=select_account`). Before, Microsoft reused
+  whichever account the browser was signed in to, so a person with a personal and a work account
+  could not choose.
+- **A refused Google or Microsoft sign-in logs why.** The callback still answers one generic 403, but
+  it now logs `oidc sign-in refused (<provider>): <check>`. The message names the check that failed and
+  never a claim value. Errors from outside the verifier, such as a failed token exchange, are logged by
+  class name only.
+
+## [0.9.27] — 2026-11-20
+
+### Security
+
+- **OAuth redirect URIs are allow-listed at registration and at every use.** `/oauth/register` is
+  unauthenticated, and it used to store any redirect URI it was sent; the authorize step then
+  trusted it. Anyone could register their own page and send a person a real sign-in link that
+  delivered the sign-in code to that page. Registration now refuses (`400 invalid_redirect_uri`) a
+  URI that is not Claude's or ChatGPT's connector callback, on `PUBLIC_BASE_URL`'s origin, an
+  `http://127.0.0.1` / `[::1]` / `localhost` loopback URI on any port (RFC 8252), or listed in the new
+  optional `AGAMI_OAUTH_REDIRECT_URIS` (exact URIs or https origins, no wildcards; an entry that does
+  not parse is ignored with a warning, never fatal). A registration with no redirect URI is refused
+  too. A client registered earlier with any other URI is refused at sign-in, so it never receives a
+  code. The check runs again when a Google or Microsoft sign-in
+  returns, so a sign-in started before the upgrade, or before an operator removed an entry from
+  `AGAMI_OAUTH_REDIRECT_URIS`, cannot finish at a URI that is no longer allowed.
+- **The server sends HSTS and an anti-framing policy from one layer.** A new `SecurityHeaders`
+  layer wraps the whole HTTP app, outside Starlette's own error handler, so every response carries
+  the headers, a 500 from an unhandled error and the auth layer's 401 included. When
+  `PUBLIC_BASE_URL` is https it sends `Strict-Transport-Security: max-age=31536000` (no
+  `includeSubDomains`, no `preload`; a loopback http deployment gets none). Every response gets
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. Every
+  HTML page (the OAuth sign-in, the admin sign-in and console, the landing page), recognised
+  however its content type is spelled, gets a `Content-Security-Policy` with `frame-ancestors
+  'none'`, `base-uri 'none'`, `object-src 'none'` and `script-src 'self'` plus hashes of core's
+  inline scripts, and `X-Frame-Options: DENY`. Every HEAD response gets `frame-ancestors 'none'`
+  and `X-Frame-Options: DENY` too, because `/oauth/authorize` answers HEAD with a JSON error rather
+  than the page. There is deliberately no `form-action`, which would break the OAuth sign-in's
+  redirect to the client. A header a route already set is never replaced.
+- **`/admin/login` shows the password form only when a password can sign the admin in**: always
+  with no identity provider configured, and with one only when the admin's account has a password
+  (the way back in when the provider is down). A provider-only admin no longer sees a form that
+  could only ever say "invalid".
+
+## [0.9.26] — 2026-11-19
+
+### Fixed
+
+- **Link and UNC hardening after 0.9.25** (#699). The permission hook reads every link on a model,
+  scratch or plugin path as text before following it, so a link to a network share is refused
+  without being opened, and it no longer approves a Read of a hard-linked plugin file. Under
+  `AGAMI_SCRATCH_ONLY`, folders are checked outside in without following links (a dangling link
+  at `local/samples` is refused instead of the sample being written where it points), the examples
+  dashboard reads its items files link-safe, the model explorer checks its output paths before
+  resolving them, and the open-questions page and table picker take their inputs only from scratch
+  (or, for the inventory, the profile's own `.introspect/inventory.json`). `connect_helper` refuses
+  a linked `local/` or credentials file before writing. When `local/` can't be kept private, the
+  refusal names a folder change that works. The hook also approves nothing on a path, or through a
+  link target, with a `..` segment, which it once normalized away before reading the link in front
+  of it. `sm seed-examples` with no `--area` now runs every area under the guard instead of exiting
+  2 with no output.
+
+### Added
+
+- **A metric over two tables can say how they join, and a query that joins them that way is
+  credited** (#42 on the running list). A metric takes an optional `joins: [{table, kind}]`, each
+  `table` one of its `source_tables` and `kind` `left` or `inner`; the key is the declared
+  relationship's. A figure written as the binding over that join (same tables, a declared
+  relationship's key, the same kind, the declared table on a LEFT join's optional side) is now
+  `matched`, and the declared LEFT join is not listed as a restriction. Another kind, a different
+  key, a FULL join or a window stays `undetermined` with `unconfirmed`, as before. The model
+  rejects an unknown kind, a table outside `source_tables` and a table named twice; the validator
+  warns (`metric_join_unrelated`) when no relationship links the table to the metric's others.
+  `sm curate` edits the field (an edit sends an approved metric back to review; clearing it removes
+  the key), and the schema reply serves it beside the binding. A declared `inner` join is credited
+  only on exactly the declared key, like a `left` one: another key or an extra ON condition stays
+  `undetermined` with `unconfirmed`. A second-order metric over a base that declares a `left` join
+  is synthesized with that LEFT JOIN, and refused when the declared optional side is the table the
+  base measures; a base with no `joins` synthesizes as before.
+
+- **A model of more than 12 tables is described in parallel** (#662). agami-connect hands
+  describing the tables to one `agami-enricher` subagent per chunk of at most 12 tables, and
+  drafting example questions to one `agami-example-writer` per subject area, when the session has an
+  Agent tool. The subagents run no commands and ask nothing: they read files the main chat prepared
+  with agami's own commands (`sm bundle --out`, and the new `sm profile --out`) and write `agami-`
+  result files in the scratch folder, which the main chat applies one at a time through existing
+  verbs. An enricher's edits go through the new `sm curate --allow <fields> --area <area> --tables
+  <t1,t2>`, which refuses the whole batch if one op does anything but edit a description, a value
+  list or a wide table's column groups on the chunk's own tables. At 12 tables or fewer, or with no
+  Agent tool, the phases run inline as before.
+
+### Changed
+
+- **Each join candidate says which answer its card recommends** (ported from #662). Every entry
+  in `join_candidates.json` carries `recommend`: `add` only when the data clears the match bar and
+  either the column's name reads as a reference to the table (named for the key, or the table's word
+  with at most one of `id`/`ref`/`key`/`no`/`num`/`fk`, or `code` against a code key) or the
+  dictionary states the join (a dictionary-stated join the data does not bear out is never
+  recommended); `leave_out` for anything else (`store_visits`, `seats_taken`, a type-only match, a near
+  miss). The join cards put that answer first with "(Recommended)", and the one-by-one cards add
+  only the remaining recommended joins, so the first answer is no longer the chance match.
+
+- **Long text ends its turn** (from #662). In Claude apps, prose over about 200 characters written
+  before a card or another tool call reached the person only as a one-sentence summary, so tables
+  and summaries went missing. The rule is now one shared file (`long-text.md`) and each skill's last
+  message follows it: onboarding ends on one closing message (the summary and the starter
+  questions, with typed replies for review, the model and the full view) and no card; an answer ends
+  on a typed-reply line ("looks right", what is off, "chart", "sign off") with no card after it, and
+  the one-time star ask is asked first, at the start of the next turn, before that reply is
+  handled; in agami-connect the credentials hand-off, the schema summary, the join list, the sign-off
+  list and the seed results each end on a typed-reply line ("approve all", "review each" or "later"
+  for sign-off); and nothing a person needs to answer a card lives only in an option's preview.
+
 ## [0.9.25] — 2026-11-18
 
 ### Added

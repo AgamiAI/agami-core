@@ -33,10 +33,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import _interp  # noqa: F401 — re-exec under agami's configured interpreter if PyYAML is missing
 import _scratch_out
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only, make_saving, saved_signoff
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
@@ -50,6 +51,145 @@ REVIEW_SECTIONS = {
     "entities": ["Entities"],
     "joins": ["Joins", "Cross-schema joins"],
 }
+
+
+def signoff_date(raw: Any) -> str:
+    """`signed_off_at` as the page shows it ("12 Nov 2026"), or "" when it is missing or not a date.
+    Sign-offs are stamped as ISO text, but a hand-edited YAML can hold anything; an unreadable
+    value shows no date rather than a wrong one or an error."""
+    if isinstance(raw, (datetime.datetime, datetime.date)):   # YAML can load an unquoted date as one
+        d = raw
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            d = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+    return f"{d.day} {d:%b %Y}"   # not %-d: glibc-only, Windows raises
+
+
+def _signoff(obj: Any) -> dict:
+    """Who signed an item off, in what role, and when: the Status column's approval tag."""
+    at = getattr(obj, "signed_off_at", None)
+    return {"signed_off_by": getattr(obj, "signed_off_by", None),
+            "signed_off_role": getattr(obj, "signed_off_role", None),
+            "signed_off_at": str(at) if at else None, "signed_off_date": signoff_date(at)}
+
+
+def cross_datasource_links(artifacts_dir: Path, datasource: str) -> list[dict]:
+    """The organization's cross-datasource joins that touch `datasource`, from organization.yaml
+    (the parent of the profile dir) through its own loader. Rows are never joined across two
+    databases: the assistant asks each one its own question and combines the answers. A deployment
+    without a record, or with one that does not load, has none to show rather than no page."""
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from semantic_model import org_record as _OR
+    try:
+        record = _OR.load_org_record(artifacts_dir)
+    except Exception as e:   # a broken organization.yaml must not take the explorer down with it
+        sys.stderr.write(f"agami: organization.yaml did not load, so no cross-datasource joins are shown ({e})\n")
+        return []
+    out: list[dict] = []
+    for b in (record.cross_datasource_relationships if record else []):
+        if datasource not in (b.from_datasource, b.to_datasource):
+            continue
+        out.append({
+            "qname": "org~" + "|".join([b.from_datasource, b.from_dataset, ",".join(b.from_columns),
+                                        b.to_datasource, b.to_dataset, ",".join(b.to_columns)]),
+            "name": b.name or "",
+            "from_datasource": b.from_datasource, "from_dataset": b.from_dataset,
+            "from_columns": list(b.from_columns),
+            "to_datasource": b.to_datasource, "to_dataset": b.to_dataset, "to_columns": list(b.to_columns),
+            "cardinality": b.relationship or "", "description": b.description, "executable": b.executable,
+            "review_state": b.review_state, "confidence": b.confidence,
+            "excluded": b.review_state == "rejected", **_signoff(b),
+        })
+    return out
+
+
+def approval_summary(manifest: dict) -> dict:
+    """The strip under the header: how many metrics, joins and cross-datasource joins are approved,
+    of those still in the model (a rejected one is out of it), and the last approval a person made."""
+    def tally(items: list[dict]) -> dict:
+        live = [x for x in items if not x.get("excluded")]
+        return {"approved": sum(1 for x in live if x.get("review_state") == "approved"), "total": len(live)}
+
+    every = (manifest["metrics"] + manifest["entities"] + manifest["relationships"]
+             + manifest["cross_relationships"] + manifest["cross_datasource_relationships"])
+    last: dict = {}
+    for x in every:
+        if x.get("review_state") != "approved" or x.get("signed_off_role") == "system":
+            continue
+        try:
+            at = datetime.datetime.fromisoformat(str(x.get("signed_off_at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        at = at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)   # a bare date compares too
+        if not last or at > last["_at"]:
+            last = {"_at": at, "by": x.get("signed_off_by") or "", "date": x.get("signed_off_date") or ""}
+    last.pop("_at", None)
+    return {"metrics": tally(manifest["metrics"]),
+            "joins": tally(manifest["relationships"] + manifest["cross_relationships"]),
+            "cross_datasource": tally(manifest["cross_datasource_relationships"]),
+            "last": last}
+
+
+def has_pending_review(manifest: dict) -> bool:
+    """Anything waiting on the Review tab: unreviewed or stale metrics, entities and joins (in an
+    area or between two), columns agami couldn't read, and placeholder values nobody has named."""
+    for arr in (manifest["metrics"], manifest["entities"], manifest["relationships"],
+                manifest["cross_relationships"]):
+        if any(x.get("review_state") in ("unreviewed", "stale") and not x.get("excluded") for x in arr):
+            return True
+    for sc in manifest["schemas"]:
+        for t in sc.get("tables", []):
+            if t.get("description_source") == "ai_unknown" and not t.get("excluded"):
+                return True
+            if any(f.get("description_source") == "ai_unknown" and not f.get("excluded")
+                   for f in t.get("fields", [])):
+                return True
+            if not t.get("excluded") and t.get("review_state") != "stale" and any(
+                    p.get("review_state") == "unreviewed"
+                    for f in t.get("fields", []) if not f.get("excluded") and f.get("review_state") != "stale"
+                    for p in f.get("placeholders", [])):
+                return True
+    return False
+
+
+def ambiguity_areas(org: Any) -> dict[str, list[str]]:
+    """Each ambiguity's name → the subject areas it shows on: the areas whose schema reply, served by
+    core, reaches it. Asked of core itself (tools._add_ambiguities, with an area scope and nothing
+    opened, so every entry the area reaches comes back as a signpost) rather than restated here,
+    because the rule weighs column-group restrictions, schemas and cross-area metrics, and a copy
+    drifts on each. One tied to nothing belongs to the whole datasource and shows on no area page."""
+    import tools
+
+    all_metrics = tools._all_metrics(org)
+    out: dict[str, list[str]] = {}
+    for sa in org.subject_areas:
+        scope = tools.Scope(level="area", area=sa.name, tables=())
+        reply: dict[str, Any] = {}
+        tools._add_ambiguities(reply, org, scope, tools._scoped_metrics(org, all_metrics, scope))
+        for s in reply.get("ambiguity_signposts", []):
+            out.setdefault(s["name"], []).append(sa.name)
+    return out
+
+
+def ambiguities_for_page(org: Any, served: Callable[[], Any]) -> list[dict]:
+    """The datasource's declared ambiguities (#473), as the page shows them, read-only: each option's
+    `how` (shown on the overview only), what it is tied to, and the areas it shows on. `served` is the
+    model as the server loads it, without rejected entries: the page's `org` keeps them so they can be
+    toggled, and a rejected metric or table must not make an ambiguity look as if it reaches an area."""
+    declared = getattr(org, "ambiguities", None) or []
+    areas = ambiguity_areas(served()) if declared else {}
+    return [{
+        "name": a.name, "when": a.when, "behaviour": a.behaviour,
+        "options": [{"label": o.label, "how": o.how, "default": o.default} for o in a.options],
+        "metrics": list(a.metrics), "tables": list(a.applies_to), "columns": list(a.columns),
+        "column_groups": list(a.column_groups), "areas": areas.get(a.name, []),
+    } for a in declared]
 
 
 def build_manifest(profile_dir: Path, profile: str) -> dict:
@@ -146,6 +286,8 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                               if t.performance_hints else None),
                 "review_state": t.review_state, "origin": "", "excluded": t_excluded,
                 "yaml_path": f"subject_areas/{sa.name}/tables/{t.name}.yaml",
+                # the SELECT a table defined by SQL rather than stored stands for ("Defining SQL")
+                "defining_sql": (t.sql or "") if t.source_type == "sql" else "",
                 "grain": t.grain, "unique_keys": t.unique_keys, "caveats": t.caveats, "default_filters": t.default_filters,
                 "synonyms": [], "area": sa.name, "db_schema": t.schema_name or "",
                 # ordered group names for the wide-table grouped field view (empty on
@@ -163,7 +305,7 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                 "primary_table": e.resolved_primary_table,
                 "description": e.description, "review_state": e.review_state,
                 "confidence": e.confidence, "excluded": e.review_state == "rejected",
-                "signed_off_by": e.signed_off_by, "signed_off_role": e.signed_off_role,
+                **_signoff(e),
                 "rule": 2, "area": sa.name, **since_approval("entity", sa.name, e),
             })
 
@@ -177,7 +319,7 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                 "description": mm.description, "caveats": mm.caveats,
                 "review_state": mm.review_state, "confidence": mm.confidence,
                 "excluded": mm.review_state == "rejected",
-                "signed_off_by": mm.signed_off_by, "signed_off_role": mm.signed_off_role,
+                **_signoff(mm),
                 "rule": 1, "area": sa.name, **since_approval("metric", sa.name, mm),
             })
 
@@ -191,7 +333,7 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
                 "cardinality": r.relationship, "description": r.description,
                 "review_state": r.review_state, "confidence": r.confidence,
                 "excluded": r.review_state == "rejected",
-                "signed_off_by": r.signed_off_by, "signed_off_role": r.signed_off_role,
+                **_signoff(r),
                 "rule": 2, "area": sa.name, **since_approval("relationship", sa.name, r),
             })
 
@@ -234,15 +376,28 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
             "cardinality": r.relationship, "description": r.description,
             "review_state": r.review_state, "confidence": r.confidence,
             "excluded": r.review_state == "rejected",
-            "signed_off_by": r.signed_off_by, "signed_off_role": r.signed_off_role,
+            **_signoff(r),
             # rendered as a reviewable join (Joins tab + Review queue), like intra-area joins;
             # `area` (the from-side) is what a curate op targets — the org-level fallback in
             # curate resolves it to cross_subject_area_relationships.
             "rule": 2, "cross_area": True, "area": fa, **since_approval("relationship", fa, r),
         })
 
-    return {
+    # organization-level joins between this datasource and another (organization.yaml, one level up)
+    xds_out = cross_datasource_links(profile_dir.parent, profile_dir.name)
+
+    manifest = {
         "profile": profile,
+        "datasource_name": org.datasource,
+        "description": org.description or "",
+        # name and type only, as the admin explorer shows them: a connection's config holds hosts
+        # and credential references, which have no place on a page.
+        "storage_connections": [{"name": c.name, "storage_type": c.storage_type}
+                                for c in (org.storage_connections or [])],
+        "ambiguities": ambiguities_for_page(org, lambda: _L.load_datasource(profile_dir)),
+        # the overview's Fiscal year figure, drawn only once a person has stated it: core's own rule,
+        # under which a month other than January on file counts as stated even without the flag
+        "fiscal_year_start_month": None if org.fiscal_year_start_unasked() else org.fiscal_year_start_month,
         "datasource_md": datasource_md,
         # model-derived domain summary (read-only in the UI; not part of the editable file)
         "derived_context_md": derived_context_md,
@@ -257,14 +412,19 @@ def build_manifest(profile_dir: Path, profile: str) -> dict:
             "metrics": len(metrics_out), "entities": len(entities_out),
             "relationships": len(rels_out), "examples": len(examples_out), "named_filters": 0,
             "cross_relationships": len(cross_out),
+            "cross_datasource_relationships": len(xds_out),
+            "ambiguities": len(getattr(org, "ambiguities", None) or []),
             # the model was validated on write (the loader only succeeds on a valid tree),
             # so a successful render implies a structurally-valid model.
             "validated": True,
         },
         "schemas": out_schemas, "subject_areas": areas_out, "cross_relationships": cross_out,
+        "cross_datasource_relationships": xds_out,
         "metrics": metrics_out, "entities": entities_out,
         "relationships": rels_out, "examples": examples_out, "named_filters": [],
     }
+    manifest["approvals"] = approval_summary(manifest)
+    return manifest
 
 
 def render(*, title: str, profile: str, manifest: dict) -> str:
@@ -273,28 +433,27 @@ def render(*, title: str, profile: str, manifest: dict) -> str:
     logo_light = LOGO_LIGHT_PATH.read_text(encoding="utf-8") if LOGO_LIGHT_PATH.exists() else ""
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
 
-    # The manifest embeds arbitrary model text (descriptions, datasource.md, SQL).
-    # Escape `</` so a `</script>` in that text can't terminate the <script> block that
-    # holds `const manifest = …` (JS unescapes `<\/` back to `</`). The template's doc
-    # comment carries no real `{{…}}` tokens, so a `-->` in the text can't close it.
-    manifest_json = json.dumps(manifest, separators=(",", ":")).replace("</", "<\\/")
+    # The manifest embeds arbitrary model text (descriptions, datasource.md, SQL); `script_json`
+    # keeps it from ending or holding open the <script> block that holds `const manifest = …`.
+    # The template's doc comment carries no real `{{…}}` tokens, so a `-->` in the text can't close it.
+    manifest_json = script_json(manifest, compact=True)
 
     # Human-readable generation timestamp (e.g. "10 Jun 2026, 13:57 UTC") — the
     # explorer shows this verbatim, so format it here rather than re-parsing ISO in JS.
     now = datetime.datetime.now(datetime.timezone.utc)
     generated_at = f"{now.day} {now:%b %Y, %H:%M} UTC"  # not %-d: glibc-only, Windows raises
 
-    out = (
-        template
-        .replace("{{REPORT_TITLE}}", title)
-        .replace("{{PROFILE}}", profile)
-        .replace("{{GENERATED_AT}}", generated_at)
-        .replace("{{MANIFEST_JSON}}", manifest_json)
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light)
-        .replace("{{THEME_CSS}}", theme_css)
-    )
-    return out
+    # One pass: model text that names a placeholder stays text instead of being filled in by a
+    # later replace, which would splice a stylesheet into the manifest and stop the page loading.
+    return fill(template, {
+        "REPORT_TITLE": html_text(title),
+        "PROFILE": html_text(profile),
+        "GENERATED_AT": generated_at,
+        "MANIFEST_JSON": manifest_json,
+        "AGAMI_LOGO_DARK_TEXT": logo_dark,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light,
+        "THEME_CSS": theme_css,
+    })
 
 
 def _join_key(r: Any) -> str:
@@ -323,9 +482,9 @@ def main() -> int:
                    help="Optional: also dump the raw manifest JSON to this path")
     p.add_argument("--initial-tab", default="auto",
                    choices=["auto", "datasource", "tables", "pii", "metrics", "entities",
-                            "joins", "examples", "review", "queued"],
+                            "joins", "cross_datasource", "examples", "review", "queued"],
                    help="Tab the dashboard opens on. 'auto' (default) opens on Review when "
-                        "anything needs sign-off, else Tables; 'review' forces the sign-off queue; "
+                        "anything needs sign-off, else the Overview ('datasource'); 'review' forces the sign-off queue; "
                         "'pii' the personal-data columns.")
     p.add_argument("--section", choices=sorted(REVIEW_SECTIONS),
                    help="With --initial-tab review: open on this kind of item, so a review card "
@@ -338,8 +497,9 @@ def main() -> int:
                            "(serve_page.py --decisions); approvals are signed as the saved identity")
     args = p.parse_args()
 
-    out_path = Path(os.path.expanduser(args.out)).resolve()
-    mpath = Path(os.path.expanduser(args.manifest_out)).resolve() if args.manifest_out else None
+    # Under the guard the paths are checked before anything resolves them: resolving a UNC path on
+    # Windows contacts the share (and sends the person's credentials) even if it is then refused.
+    mpath = None
     if _scratch_out.guarded():
         try:
             out_path = _scratch_out.scratch_file(args.out, _scratch_out.PAGE)
@@ -347,6 +507,10 @@ def main() -> int:
                 mpath = _scratch_out.scratch_file(args.manifest_out, ("json",))
         except _scratch_out.Refused as e:
             return _scratch_out.refuse("render_model_explorer.py", e)
+    else:
+        out_path = Path(os.path.expanduser(args.out)).resolve()
+        if args.manifest_out:
+            mpath = Path(os.path.expanduser(args.manifest_out)).resolve()
     artifacts_dir = Path(os.path.expanduser(args.artifacts_dir)).resolve()
     profile_dir = artifacts_dir / args.profile
     if not profile_dir.is_dir():
@@ -354,23 +518,11 @@ def main() -> int:
         return 1
 
     manifest = build_manifest(profile_dir, args.profile)
-    # 'auto' default: lead with the sign-off queue when there's pending review work
-    # (unreviewed metrics/entities/joins, or columns agami couldn't read), else Tables.
+    # 'auto' default: lead with the sign-off queue when anything waits on it, else the Overview (the 'datasource' tab),
+    # which says what the model is about before its parts.
     initial = args.initial_tab
     if initial == "auto":
-        pending = 0
-        for arr in (manifest["metrics"], manifest["entities"], manifest["relationships"]):
-            pending += sum(1 for x in arr
-                           if x.get("review_state") in ("unreviewed", "stale") and not x.get("excluded"))
-        for sc in manifest["schemas"]:
-            for t in sc.get("tables", []):
-                pending += sum(1 for f in t.get("fields", [])
-                               if f.get("description_source") == "ai_unknown" and not f.get("excluded"))
-                if not t.get("excluded") and t.get("review_state") != "stale":
-                    pending += sum(1 for f in t.get("fields", [])
-                                   if not f.get("excluded") and f.get("review_state") != "stale"
-                                   for p in f.get("placeholders", []) if p.get("review_state") == "unreviewed")
-        initial = "review" if pending > 0 else "tables"
+        initial = "review" if has_pending_review(manifest) else "datasource"
     manifest["initial_tab"] = initial
     if args.section:
         if initial != "review":

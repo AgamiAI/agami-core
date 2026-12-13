@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 
 import _scratch_out
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only, make_saving, saved_signoff
 
 SHARED_DIR = Path(__file__).resolve().parent.parent / "shared"
@@ -99,23 +100,22 @@ def render(
 
     total_rows = sum(int(it.get("row_count") or 0) for it in items)
 
-    # Escape `</` so a `</script>` in an example's question/SQL can't terminate the
-    # <script> block holding the items JSON (JS unescapes `<\/` → `</`).
-    items_json = json.dumps(items).replace("</", "<\\/")
+    # An example's question/SQL can't end the <script> block holding the items JSON, nor keep it
+    # open with a `<!--` (see `script_json`).
+    items_json = script_json(items)
 
-    out = (
-        template
-        .replace("{{REPORT_TITLE}}", title)
-        .replace("{{GENERATED_AT}}",
-                 datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
-        .replace("{{ITEMS_JSON}}", items_json)
-        .replace("{{PROFILE}}", profile or "")
-        .replace("{{TOTAL_ROW_COUNT}}", str(total_rows))
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark_svg)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light_svg)
-        .replace("{{THEME_CSS}}", theme_css)
-    )
-    return out
+    # One pass: an example's text is somebody's question and SQL, and a placeholder name in it must
+    # stay text rather than be filled in by a later replace.
+    return fill(template, {
+        "REPORT_TITLE": html_text(title),
+        "GENERATED_AT": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "ITEMS_JSON": items_json,
+        "PROFILE_JSON": script_json(profile or ""),
+        "TOTAL_ROW_COUNT": str(total_rows),
+        "AGAMI_LOGO_DARK_TEXT": logo_dark_svg,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light_svg,
+        "THEME_CSS": theme_css,
+    })
 
 
 def _read_items(path: str, read=None) -> tuple[object, list]:
@@ -148,7 +148,12 @@ def _read_files(args: list[str], read=None) -> list[tuple[str, object, list]]:
     files, seen = [], {}
     for arg in args:
         area, path = _split_label(arg)
-        real = os.path.realpath(os.path.expanduser(path))
+        # Under the guard (`read` given) the key is lexical: resolving links here would follow a
+        # file swapped for a network-share link before the no-follow reader could refuse it. Case
+        # is folded where the filesystem folds it, so `a.json` and `A.json` stay one file.
+        expanded = os.path.expanduser(path)
+        real = (os.path.normcase(os.path.normpath(os.path.abspath(expanded))) if read is not None
+                else os.path.realpath(expanded))
         if real in seen:
             # Its examples would get two numbers, and write-back keeps only the last.
             raise ValueError(f"{path}: given twice (also as {seen[real]})")
@@ -201,7 +206,10 @@ def main() -> int:
             return _scratch_out.refuse("render_examples_validation.py", e)
 
     try:
-        files = _read_files(args.items_file)
+        # Under the guard each file is read link-safe (a link swapped in since its check is refused),
+        # as the decisions parser reads it.
+        files = _read_files(args.items_file,
+                            _scratch_out.read_scratch_text if _scratch_out.guarded() else None)
     except ValueError as e:
         sys.stderr.write(f"--items-file {e}\n")
         return 1

@@ -1818,7 +1818,7 @@ def _echo_expr(text: str) -> str:
 _ECHO_MAX_CONDITION_CHARS = 500
 # The dialects whose string literals take a backslash escape (`'it\'s'`).
 _BACKSLASH_DIALECTS = frozenset({"mysql", "bigquery", "spark", "spark2", "databricks", "hive",
-                                 "snowflake", "clickhouse", "doris", "starrocks"})
+                                 "snowflake", "clickhouse", "doris", "starrocks", "redshift"})
 
 
 def _echo_condition(text: str, dialect: "str | None" = None) -> str:
@@ -2918,6 +2918,8 @@ def _aggregate_reports(tree, org: Datasource,
                        *, visible: Optional[set[str]] = None,
                        tidx: Optional[dict[str, tuple]] = None,
                        join_statuses: "tuple[list[tuple[frozenset, str, str]], int] | None" = None,
+                       sensitive: "set[str] | frozenset[str]" = frozenset(),
+                       statement_sensitive: bool = False,
                        ) -> list[AggregateReport]:
     """The analysis half, on an already-parsed tree: one report per aggregate the statement outputs.
 
@@ -2963,7 +2965,8 @@ def _aggregate_reports(tree, org: Datasource,
             reports.extend(_preflight_select(
                 sel, org, ctx=ctx,
                 scope="main" + suffixes.get(id(sel), ""), visible=visible, tidx=tidx,
-                sidx=sidx, smemo=smemo,
+                sidx=sidx, smemo=smemo, sensitive=sensitive,
+                statement_sensitive=statement_sensitive,
             ))
     if join_statuses is None and reports:
         # The pre-flight path (`sm prepare`) holds no joins section, so it settles the joins here —
@@ -3095,7 +3098,9 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
                       visible: Optional[set[str]] = None,
                       tidx: dict[str, tuple],
                       sidx: "dict | None" = None,
-                      smemo: "dict | None" = None) -> list[AggregateReport]:
+                      smemo: "dict | None" = None,
+                      sensitive: "set[str] | frozenset[str]" = frozenset(),
+                      statement_sensitive: bool = False) -> list[AggregateReport]:
     """Fan/chasm + aggregation-semantics analysis of a SINGLE SELECT, read entirely off the tree.
     A top-level SELECT and a set-operation arm are analyzed identically; there is no longer a
     rewrite for one to be eligible for, and no statement text for either to carry.
@@ -3191,7 +3196,7 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
     if partial:
         rels = [r for r in rels if id(r) not in partial]
 
-    sites = _aggregate_sites(tree, tables_in_scope, scope, visible)
+    sites = _aggregate_sites(tree, tables_in_scope, scope, visible, sensitive, statement_sensitive)
     if unclear:
         sites = [site._replace(resolved=False, unresolved_because=(
             "a USING or NATURAL join may equate only part of a composite key, and which table one of "
@@ -4224,7 +4229,8 @@ def _aggregates_marker(tree, reports: list[AggregateReport],
 
 
 def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
-                    dropped_outputs: int, truncated: int = 0) -> Optional[str]:
+                    dropped_outputs: int, truncated: int = 0, unattributed_keys: int = 0,
+                    natural_unread: int = 0) -> Optional[str]:
     """What the `columns` section did NOT establish about THIS statement — null when nothing.
 
     Composed per receipt, the way `tables`, `joins` and `aggregates` compose theirs. The fixed
@@ -4246,6 +4252,10 @@ def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
     And `truncated`, the output columns with more conditions (or more metrics missing a condition, or
     more joins the model does not declare) than an item lists (ACE-177, ACE-178): a list cut short
     must not read as the whole slice.
+
+    And the join keys the references could not list (#626): a `USING` key whose table could not be
+    named, and a `NATURAL JOIN` whose shared columns the model could not tell. Either is a read the
+    list leaves out, so without a clause the list would claim to be every column the statement read.
     """
     unsettled = sum(1 for item in output_items if item["status"] == UNDETERMINED)
     differently = sum(1 for item in output_items if item["status"] == COMPUTED_DIFFERENTLY)
@@ -4260,6 +4270,10 @@ def _columns_marker(output_items: list[dict[str, Any]], dropped_refs: int,
          if truncated else ""),
         (f"{dropped_outputs} further output column(s) are not listed." if dropped_outputs else ""),
         (f"{dropped_refs} further column reference(s) are not listed." if dropped_refs else ""),
+        (f"{unattributed_keys} column(s) a JOIN ... USING reads could not be attributed to a table, "
+         "so they are not listed." if unattributed_keys else ""),
+        (f"{natural_unread} NATURAL JOIN(s) join on columns the model does not declare for both "
+         "sides, so the columns they read are not listed." if natural_unread else ""),
     ) if clause) or None
 
 
@@ -4379,7 +4393,26 @@ def _join_site_status(js: "_JoinSite", declared_pairs: list) -> "tuple[str, Opti
     return status, match
 
 
-def _join_links(join_sites: list, declared_pairs: list) -> "tuple[dict, dict, frozenset]":
+def _exact_key_joins(join_sites: list, join_results: list, declared_pairs: list) -> frozenset:
+    """id(join) of every written join whose ON is exactly the key of the relationship it matched:
+    the declared column pairs (and fixed values), each written once, and no other condition. The
+    joins section's own match is a SUBSET match, so `ON h.ticket_id = t.id AND h.id = t.id` is
+    `declared` there; a metric's declared LEFT join is credited only on this narrower fact, since an
+    extra ON condition keeps every row of the other side and so changes the figure (#42)."""
+    out = set()
+    for js, (status, match) in zip(join_sites, join_results):
+        on = js.node.args.get("on")
+        if status != DECLARED or match is None or on is None:
+            continue
+        pairs = next((p for rel, p in declared_pairs if rel is match), None)
+        if pairs and (js.pairs | js.fixed) == pairs and len(list(_and_conjuncts(on))) == len(pairs):
+            out.add(id(js.node))
+    return frozenset(out)
+
+
+def _join_links(join_sites: list, declared_pairs: list,
+                sensitive: "set[str] | frozenset[str]" = frozenset(),
+                dialect: "str | None" = None) -> "tuple[dict, dict, frozenset]":
     """(id(join) -> which declared relationship a written join used, table pair -> the tables a
     condition on means something different through each), over every pair of tables the model
     declares MORE than one relationship between (`tickets.assigned_to` and `tickets.opened_by`, both
@@ -4413,7 +4446,8 @@ def _join_links(join_sites: list, declared_pairs: list) -> "tuple[dict, dict, fr
             continue
         fit = [rel for rel, pairs in groups[tables]
                if pairs is not None and pairs <= js.pairs | js.fixed]
-        links[id(js.node)] = _link_label(fit[0]) if len(fit) == 1 else ("" if fit else None)
+        links[id(js.node)] = (_link_label(fit[0], sensitive, dialect) if len(fit) == 1
+                              else ("" if fit else None))
     return links, far_by_pair, frozenset(groups)
 
 
@@ -4446,12 +4480,14 @@ def _link_columns(rel: Relationship, between: list, dialect: "str | None") -> "l
     return None
 
 
-def _link_label(rel: Relationship) -> str:
-    """`via assets.assigned_to_id → users.id`, or the declared `on:` when it is written that way."""
+def _link_label(rel: Relationship, sensitive: "set[str] | frozenset[str]" = frozenset(),
+                dialect: "str | None" = None) -> str:
+    """`via assets.assigned_to_id → users.id`, or the declared `on:` when it is written that way,
+    its values withheld when it names a sensitive column (`_withheld_text`)."""
     if rel.from_column is not None and rel.to_column is not None:
         return (f"via {_echo_name(_bare(rel.from_table))}.{_echo_name(rel.from_column)} → "
                 f"{_echo_name(_bare(rel.to_table))}.{_echo_name(rel.to_column)}")
-    return f"via {_echo_expr(rel.on or '')}"
+    return f"via {_echo_expr(_withheld_text(rel.on or '', sensitive, dialect))}"
 
 
 def _pins(model_version: Optional[str]) -> dict[str, Any]:
@@ -4554,6 +4590,31 @@ def assemble_receipt(
     # it — `_model_table_index` walks the whole model and this path runs for every executed query.
     visible = set(tidx) - cte_names
 
+    sensitive_names = {_tkey(name) for name in _sensitive_by_table(org)[1]}
+    table_sidx, table_decls = _schema_index(org), _table_decls(org)
+
+    def _declared_columns(source: "exp.Expression") -> "dict[str, str] | None":
+        # Only a plain table the model declares has a column list to trust; a CTE, a derived table
+        # or a renamed column list would need the statement's own projection read instead. Resolved
+        # by (schema, name), the scope gate's rule, so `sales.t` never borrows `public.t`'s columns.
+        if not isinstance(source, exp.Table) or _alias_columns(source):
+            return None
+        t = _declared_reference(source, table_sidx, table_decls, dialect)[0]
+        return {_tkey(c.name): c.name for c in t.columns} if t else None
+
+    # USING and NATURAL keys name no `exp.Column`, so the column walk below never sees them (#626).
+    join_keys = _join_key_references(tree, _declared_columns)
+
+    # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
+    # its values withheld too (`_withholds`).
+    # A USING or NATURAL key is no `exp.Column`, so it is read off the joins as well (#626): every
+    # USING identifier, attributed or not, and every NATURAL key the model could tell.
+    statement_sensitive = (
+        any(_tkey(col.name) in sensitive_names for col in _find_all(tree, exp.Column))
+        or any(_tkey(key.name) in sensitive_names
+               for join in _find_all(tree, exp.Join) for key in join.args.get("using") or [])
+        or any(_tkey(cname) in sensitive_names for _, cname in join_keys.refs))
+
     # ONE ITEM PER JOIN THE STATEMENT WROTE, not per declared relationship whose two tables are both
     # in scope. The old walk described the MODEL filtered by the statement: it listed a relationship
     # the statement never traversed as though the answer had leaned on it, and a join the statement
@@ -4572,7 +4633,11 @@ def assemble_receipt(
     # The cap goes IN rather than being a slice of what came back. Every join past it was resolved,
     # serialized and reduced only to be dropped here, and how many of those there are is the
     # caller's choice — which is the whole reason the section is capped in the first place.
-    join_sites, joins_written = _join_sites(tree, visible, _RECEIPT_MAX_REFS, _schema_index(org))
+    # Each predicate with any value compared with a sensitive column withheld, the rule the columns
+    # section's conditions follow: the receipt is stored with the query.
+    join_sites, joins_written = _join_sites(tree, visible, _RECEIPT_MAX_REFS, table_sidx,
+                                            sensitive=sensitive_names,
+                                            statement_sensitive=statement_sensitive)
     dropped_joins = joins_written - len(join_sites)
     # Every relationship the model declares, through `_cardinality_index` — per subject area PLUS
     # `org.cross_subject_area_relationships`. The old walk read only the subject areas, so a
@@ -4611,7 +4676,7 @@ def assemble_receipt(
                 # Only the state: who signed it off stays in the model and never reaches the client.
                 "review_state": match.review_state,
                 "cross_schema": match.cross_schema,
-                "on": match.on,
+                "on": _withheld_text(match.on, sensitive_names, dialect) if match.on else match.on,
             }
         # Which link, when the model declares several between these two tables: the column(s)
         # the join goes through, and a line saying so. Null when there is one link, or when the
@@ -4693,14 +4758,23 @@ def assemble_receipt(
     own_alias_memo: dict[int, dict[str, str]] = {}
     # One restriction set per SELECT (ACE-177), its own memo and never `own_alias_memo`.
     restriction_memo: dict = {}
-    sensitive_names = {_tkey(name) for name in _sensitive_by_table(org)[1]}
     # The column names the model types boolean, wherever declared: only those read `x = FALSE`.
     boolean_names = frozenset(_tkey(c.name) for info in tidx.values() for c in info[0].columns
                               if str(getattr(c, "type", "") or "").lower() == "boolean")
-    # Whether the statement names a sensitive column anywhere: then a condition holding a subquery has
-    # its values withheld too (`_withholds`).
-    statement_sensitive = any(_tkey(col.name) in sensitive_names
-                              for col in _find_all(tree, exp.Column))
+
+    def _declared_table(bare: str) -> Optional[tuple]:
+        """The model row a table name resolves to, or None when the model declares no such table.
+
+        A CTE name never resolves here, however closely it resembles a declared one: the statement
+        defined that name for itself, so the model's row is a fact about a table this statement did
+        not read. EVERY site that turns a name into model facts goes through this one function,
+        because the subtraction reaching only some of them is what let one receipt contradict
+        itself — `WITH orders AS (…) SELECT o.amount FROM orders o` reported `declared: false` in
+        `tables` while `columns` handed back `public.orders.amount` and `assumptions` handed back
+        the AI-written prose for a column the answer never touched.
+        """
+        return None if _tkey(bare) in cte_names else tidx.get(_tkey(bare))
+
     # Output items whose condition lists did not fit (by position), counted onto the marker rather
     # than the item.
     truncated: set[int] = set()
@@ -4754,7 +4828,8 @@ def assemble_receipt(
     # it; each written join's status and label, so a number counted through one the model does not
     # declare can name it; and the declared second-order metrics, by what they are built from.
     trace = _Trace(metric_dialect, tidx, visible, restriction_memo, own_alias_memo, {}, {},
-                   *_join_links(join_sites, declared_pairs))
+                   *_join_links(join_sites, declared_pairs, sensitive_names, metric_dialect),
+                   exact=_exact_key_joins(join_sites, join_results, declared_pairs))
     join_status = {id(js.node): (status, f"{_echo_name(js.endpoints[0])} → {_echo_name(js.endpoints[1])}")
                    for js, (status, _match) in zip(join_sites, join_results)}
     second_order = _second_order_index(candidates, metric_storage_type)
@@ -4789,7 +4864,8 @@ def assemble_receipt(
                 # The binding as the MODEL AUTHOR wrote it, not the normalized form the comparison
                 # was made on: the reader is being told which declaration this is, and a
                 # qualifier-stripped, case-folded rendering is not text they would recognise.
-                "expression": match.binding,
+                # Its values withheld when it names a sensitive column, as a condition's are.
+                "expression": _withheld_text(match.binding, sensitive_names, metric_dialect),
                 "confidence": match.metric.confidence,
                 "origin": getattr(match.metric, "source", None),
                 # The sign-off state a consumer filters on to raise its own approve/change banner.
@@ -4844,19 +4920,6 @@ def assemble_receipt(
                             if status == UNDETERMINED and result.unconfirmed is not None else None),
         })
 
-    def _declared_table(bare: str) -> Optional[tuple]:
-        """The model row a table name resolves to, or None when the model declares no such table.
-
-        A CTE name never resolves here, however closely it resembles a declared one: the statement
-        defined that name for itself, so the model's row is a fact about a table this statement did
-        not read. EVERY site that turns a name into model facts goes through this one function,
-        because the subtraction reaching only some of them is what let one receipt contradict
-        itself — `WITH orders AS (…) SELECT o.amount FROM orders o` reported `declared: false` in
-        `tables` while `columns` handed back `public.orders.amount` and `assumptions` handed back
-        the AI-written prose for a column the answer never touched.
-        """
-        return None if _tkey(bare) in cte_names else tidx.get(_tkey(bare))
-
     def _tables_defining(cname: str) -> list[str]:
         out = []
         for b in used:
@@ -4893,6 +4956,8 @@ def assemble_receipt(
             bare = cands[0] if len(cands) == 1 else None
         if bare is not None:
             ref_cols.add((bare, col.name))
+
+    ref_cols |= join_keys.refs
 
     # assumptions: the load-bearing columns the answer leaned on whose description is
     # AI-written (ai_unvalidated) or unknown (ai_unknown). ai_unknown first, capped.
@@ -4998,7 +5063,6 @@ def assemble_receipt(
     # not called here for that reason.
     sites = _reference_sites(tree)
     node_of_ref = {id(site.ref): site.node for site in sites}
-    table_sidx, table_decls = _schema_index(org), _table_decls(org)
     dropped_refs = max(0, len(sites) - _RECEIPT_MAX_REFS)
     # How many of the LISTED references the accounting could not settle, for the marker below. A
     # reference counts here when it has declared filters and ANY one of them came back
@@ -5067,8 +5131,10 @@ def assemble_receipt(
             # statement can inflate, so the response-amplification argument behind the cap does not
             # apply to it — the same reasoning that exempts `metric_items` above. A reference the
             # model does not declare, a CTE name, or a declared table with nothing declared about
-            # its rows all get `[]`; `declared` above already says which of those it was.
-            "filters": ref_filters,
+            # its rows all get `[]`; `declared` above already says which of those it was. A filter
+            # naming a sensitive column has its values withheld, as a written condition's are.
+            "filters": [{**f, "expr": _withheld_text(f["expr"], sensitive_names, dialect)}
+                        for f in ref_filters],
         })
         # Counted from the same list that was just written onto the item, so the marker below cannot
         # disagree with what a reader sees beside it.
@@ -5112,6 +5178,7 @@ def assemble_receipt(
         join_statuses=([(js.feeds, status, it["from_to"]) for js, status, it in zip(
                         join_sites, _weighed_statuses(join_sites, join_results, tidx, org), join_items)],
                        dropped_joins),
+        sensitive=sensitive_names, statement_sensitive=statement_sensitive,
     )
     dropped_aggregates = max(0, len(reports) - _RECEIPT_MAX_REFS)
     aggregate_items: list[dict[str, Any]] = [
@@ -5123,7 +5190,8 @@ def assemble_receipt(
         "columns": {
             "items": column_items,
             "undetermined": _columns_marker(output_items, dropped_cols, dropped_outputs,
-                                            len(truncated)),
+                                            len(truncated), join_keys.unattributed,
+                                            join_keys.natural_unread),
         },
         "tables": {
             "items": table_items,
@@ -6200,6 +6268,128 @@ def _qualified_reference_origin(col: "exp.Column") -> Optional[tuple[str, str]]:
     return None
 
 
+class _JoinKeys(NamedTuple):
+    """The columns a statement reads as `USING` or `NATURAL` join keys, for the receipt's labels."""
+
+    refs: set[tuple[str, str]]
+    # USING keys whose table on one side could not be named, and NATURAL joins whose shared columns
+    # the model could not tell: both are reads the receipt cannot list, so they are counted instead.
+    unattributed: int
+    natural_unread: int
+
+
+def _is_comma_join(join: "exp.Join") -> bool:
+    """Whether a join is the comma in `FROM a, b`: sqlglot gives it no condition and no kind."""
+    return not any(join.args.get(key) for key in ("on", "using", "kind", "side", "method"))
+
+
+def _left_of(join: "exp.Join") -> list["exp.Expression"]:
+    """The relations a join's USING or NATURAL resolves against: everything written to its left,
+    nearest first, back to the nearest comma. `a, b JOIN c USING (k)` joins `c` to `b` alone,
+    because an explicit JOIN binds tighter than a comma, and sqlglot flattens both into one list."""
+    parent = join.parent
+    if parent is None:
+        return []
+    joins = parent.args.get("joins") or []
+    at = next((i for i, j in enumerate(joins) if j is join), len(joins))
+    left: list["exp.Expression"] = []
+    for prior in reversed(joins[:at]):
+        if prior.this is not None:
+            left.append(prior.this)
+        if _is_comma_join(prior):
+            return left
+    # A parenthesized join hangs its joins off the table it starts from, not off a SELECT.
+    if isinstance(parent, exp.Table):
+        return [*left, parent]
+    frm = parent.args.get("from_") or parent.args.get("from")
+    if isinstance(frm, exp.From) and frm.this is not None:
+        left.append(frm.this)
+    return left
+
+
+def _written_origin(source: "exp.Expression", cname: str) -> Optional[tuple[str, str]]:
+    """(name, column) for a key read from a source nothing could follow: the table it names, or
+    the alias a derived table was given, the way `_qualified_reference_origin` labels one."""
+    written = source.name if isinstance(source, exp.Table) else source.alias_or_name
+    return (written, cname) if written else None
+
+
+def _left_key_origin(source: "exp.Expression", cname: str,
+                     columns: "dict[str, str] | None") -> "tuple[str, str] | bool | None":
+    """Whether one relation left of a USING holds key `cname`: its (table, column) when it does,
+    False when the model says it does not, None when that cannot be told.
+
+    A plain table the model declares (`columns`) holds the key when its columns include it. Any
+    other relation holds it when a plain projection of a CTE or derived table hands it back, and is
+    unknown otherwise: an undeclared table, a star, a computed column."""
+    if columns is not None:
+        return (source.name, columns[_tkey(cname)]) if _tkey(cname) in columns else False
+    if isinstance(source, exp.Table) and _cte_binding(source) is None and not _alias_columns(source):
+        return None
+    return _origin_through(source, cname, 0)
+
+
+def _join_key_references(
+    tree: "exp.Expression",
+    columns_of: Callable[["exp.Expression"], "dict[str, str] | None"],
+) -> _JoinKeys:
+    """The (table, column) pairs `USING` and `NATURAL` joins read, which no `exp.Column` names.
+
+    A USING key is a bare identifier on the join, so the column walk never saw it, and a column read
+    only there was missing from the receipt — invisible to anything deciding from it whether a
+    sensitive column was touched (#626). Each key is listed for both sides, as `ON a.k = b.k` is.
+    The joined side always holds it, since the engine refuses a USING it does not. On the left, it
+    is every relation to the left known to hold the column — after `a JOIN b USING (k)` the two `k`s
+    are one merged column, so a later `USING (k)` reads both; a lone relation on the left must hold
+    it, so it is listed even when the model does not say so. When several relations are there, any
+    whose columns cannot be told may hold it too, so the read is counted rather than guessed, the
+    way `_using_pairs` counts it for the joins section — also when another relation is known to.
+
+    A NATURAL join's keys are the column names both sides share, which only the model can say:
+    `columns_of` gives a relation's declared columns (folded name -> spelling) or None. When any
+    side's columns are unknown the join is counted, never silently read as keyless.
+    """
+    refs: set[tuple[str, str]] = set()
+    unattributed = natural_unread = 0
+    for join in _find_all(tree, exp.Join):
+        right = join.this
+        if right is None:
+            continue
+        using = join.args.get("using") or []
+        left = _left_of(join)
+        left_columns = [columns_of(src) for src in left]
+        if using:
+            names = [key.name for key in using if isinstance(key, (exp.Identifier, exp.Column)) and key.name]
+        elif str(join.args.get("method") or "").upper() == "NATURAL":
+            mine = columns_of(right)
+            if not left or mine is None or any(side is None for side in left_columns):
+                natural_unread += 1
+                continue
+            shared = set(mine) & set().union(*left_columns)
+            names = [mine[key] for key in sorted(shared)]
+        else:
+            continue
+        for name in names:
+            right_origin = _origin_through(right, name, 0) or _written_origin(right, name)
+            if right_origin is None:
+                unattributed += 1
+            else:
+                refs.add(right_origin)
+            origins = [_left_key_origin(src, name, cols) for src, cols in zip(left, left_columns)]
+            hits = [o for o in origins if isinstance(o, tuple)]
+            if len(left) == 1:
+                lone = hits[0] if hits else _origin_through(left[0], name, 0) or _written_origin(left[0], name)
+                if lone:
+                    refs.add(lone)
+                else:
+                    unattributed += 1
+                continue
+            refs.update(hits)
+            if not hits or any(o is None for o in origins):
+                unattributed += 1
+    return _JoinKeys(refs, unattributed, natural_unread)
+
+
 def _computed_relations(sel: "exp.Select | None") -> frozenset[str]:
     """The names THIS SELECT binds to a relation it COMPUTED, folded through `_tkey`.
 
@@ -6507,7 +6697,8 @@ def _on_key_pairs(text: str, ft: str, tt: str, dialect: "str | None",
     return tuple(out) or None
 
 
-def _join_condition(join: "exp.Join") -> "str | None":
+def _join_condition(join: "exp.Join", sensitive: "set[str] | frozenset[str]" = frozenset(),
+                    statement_sensitive: bool = False) -> "str | None":
     """The condition THIS join wrote, serialized for a label — None when it wrote none.
 
     Three spellings rather than one. Reading `args["on"]` alone reported `USING (id)` and
@@ -6519,12 +6710,14 @@ def _join_condition(join: "exp.Join") -> "str | None":
 
     Bounded through `_echo_expr`, the same bound the ON takes: a `USING` column list is
     caller-written text and the receipt is tool output the calling model weights as server-authored.
+    An ON naming a sensitive column has its values withheld (`_withheld`); a USING list and a
+    NATURAL join carry names only.
     """
     on = join.args.get("on")
     if on is not None:
         # The ON is serialized as a FRAGMENT for a label — see `_aggregate_sites` for the whole of
         # that argument, and `tests/test_ace093_byte_identity.py` for where it is spent.
-        return _echo_expr(on.sql())
+        return _echo_expr(_withheld(on, sensitive, statement_sensitive).sql())
     using = join.args.get("using")
     if using:
         return _echo_expr("USING (" + ", ".join(col.sql() for col in using) + ")")
@@ -6557,7 +6750,9 @@ def _relation_name(rel: "exp.Expression") -> str:
 
 def _join_sites(node: "exp.Expression", visible: set[str], limit: int,
                 sidx: "dict | None" = None,
-                smemo: "dict | None" = None) -> "tuple[list[_JoinSite], int]":
+                smemo: "dict | None" = None,
+                sensitive: "set[str] | frozenset[str]" = frozenset(),
+                statement_sensitive: bool = False) -> "tuple[list[_JoinSite], int]":
     """The one walk of `exp.Join`: the first `limit` joins the STATEMENT wrote, resolved to their
     scope, beside the number of joins it wrote in total.
 
@@ -6668,7 +6863,7 @@ def _join_sites(node: "exp.Expression", visible: set[str], limit: int,
             feeds = frozenset({label})
         sites.append(_JoinSite(
             node=join,
-            predicate=_join_condition(join),
+            predicate=_join_condition(join, sensitive, statement_sensitive),
             scope=label,
             endpoints=(left, right),
             # STRUCTURAL on the right, where the source node is in hand: only a table REFERENCE can
@@ -6877,7 +7072,9 @@ class _AggSite(NamedTuple):
 
 
 def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
-                     visible: Optional[set[str]] = None) -> list["_AggSite"]:
+                     visible: Optional[set[str]] = None,
+                     sensitive: "set[str] | frozenset[str]" = frozenset(),
+                     statement_sensitive: bool = False) -> list["_AggSite"]:
     """Every aggregate in this SELECT's output list, in the order the statement wrote it.
 
     This was `_aggregate_source_tables`, which returned a `set[str]` of table names. The set was
@@ -6916,7 +7113,8 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
     nothing, is handed to no driver, and the statement that executes is still the one received.
     ACE-093's byte-identity pin is about the executed statement and is untouched. It is the
     aggregate as the PARSER read it rather than as the caller typed it, because sqlglot normalizes
-    spacing and keyword case, and the receipt may not promise more than it has.
+    spacing and keyword case, and the receipt may not promise more than it has. An aggregate naming
+    a sensitive column has its values withheld (`_withheld`), as a restriction does.
     """
     sites: list[_AggSite] = []
     for agg in _select_aggregates(tree):
@@ -6938,7 +7136,7 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
             # Computed inside a nested SELECT: its columns bind in that scope, not in `scope_map`.
             sites.append(_AggSite(
                 node=agg,
-                aggregate=_echo_expr(agg.sql()),
+                aggregate=_echo_expr(_withheld(agg, sensitive, statement_sensitive).sql()),
                 scope=scope,
                 sources=frozenset(),
                 value_sources=frozenset(),
@@ -6974,7 +7172,7 @@ def _aggregate_sites(tree: "exp.Select", scope_map: dict[str, str], scope: str,
         why = nested or holds_subquery or _why_unresolved(cols, resolved, scope_map, visible)
         sites.append(_AggSite(
             node=agg,
-            aggregate=_echo_expr(agg.sql()),
+            aggregate=_echo_expr(_withheld(agg, sensitive, statement_sensitive).sql()),
             scope=scope,
             sources=frozenset(t for t in resolved if t),
             value_sources=_value_sources(agg, scope_map, zero_arms_inert=isinstance(agg, exp.Sum)),
@@ -9346,16 +9544,98 @@ def _binding_shapes(candidates: list[MetricCandidate]) -> set:
     return {_shape(c.reduced) for c in candidates if c.reduced is not None}
 
 
-def _lookup(reduced: "exp.Expression", index: dict) -> list:
-    """The candidates declaring `reduced`, looking through one ROUND wrapper.
+# The casts that may be read as presentation of the number inside them, and only these. A decimal
+# keeps the value only when its scale keeps the fraction: a bare NUMERIC is NUMERIC(18, 0) on
+# Redshift and NUMBER(38, 0) on Snowflake, which turns a 0.37 rate into 0 — so a decimal must state a
+# scale of at least 1, except bare on Postgres (`::numeric`, unconstrained there and the usual way to
+# make ROUND take a rate) and BigQuery's BIGNUMERIC (scale 38). Double precision always; FLOAT only
+# where it is double (Snowflake always, T-SQL without a stated precision) — elsewhere it is single
+# precision, about seven digits, and moves a large total. Not an integer type, MONEY (rounds to the
+# currency's places), text, or an unsigned type (a negative value errors).
+_DECIMAL_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in (
+        "DECIMAL", "DECIMAL32", "DECIMAL64", "DECIMAL128", "DECIMAL256", "BIGDECIMAL")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_DOUBLE_CAST_TYPES = frozenset(
+    getattr(exp.DataType.Type, name) for name in ("DOUBLE", "DECFLOAT")
+    if hasattr(exp.DataType.Type, name)) if _HAVE_SQLGLOT else frozenset()
+_FLOAT_IS_DOUBLE = frozenset({"snowflake", "tsql"})
+_BARE_DECIMAL_UNCONSTRAINED = frozenset({"postgres"})
+
+
+def _is_int_constant(node: Any) -> bool:
+    """An integer literal, possibly negative: `ROUND(x, 2)` and `ROUND(x, -3)`."""
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return isinstance(node, exp.Literal) and not node.is_string and node.this.isdigit()
+
+
+def _keeps_value(to: "exp.DataType", dialect: "str | None") -> bool:
+    """Whether a cast to `to` keeps a number's value, up to rounding past its sixth significant digit."""
+    params = to.expressions
+    if to.this in _DOUBLE_CAST_TYPES:
+        return True
+    if to.this == exp.DataType.Type.FLOAT:
+        return dialect == "snowflake" or (dialect == "tsql" and not params)
+    if to.this not in _DECIMAL_CAST_TYPES:
+        return False
+    if not params:
+        return dialect in _BARE_DECIMAL_UNCONSTRAINED or to.this == exp.DataType.Type.BIGDECIMAL
+    scale = params[1].this if len(params) > 1 else None
+    return isinstance(scale, exp.Literal) and scale.this.isdigit() and int(scale.this) >= 1
+
+
+def _presentation_operand(node: "exp.Expression",
+                          dialect: "str | None") -> "exp.Expression | None":
+    """The number `node` presents, when `node` only rounds it, casts it to a type that keeps its
+    value (`_keeps_value`), or parenthesises it — None for anything else.
+
+    Fail-closed by allowlist: ROUND with at most a constant number of places and no mode (T-SQL's
+    third argument truncates, Snowflake's picks a rounding rule), and a plain CAST with no format or
+    safe flag. TRY_CAST is not one: it answers NULL where the cast fails. Arithmetic, another
+    function, or a ROUND whose places come from a column is a different number, and stays unmatched.
+    """
+    if isinstance(node, exp.Paren):
+        return node.this
+    if isinstance(node, exp.Round):
+        extra = {k for k, v in node.args.items() if v} - {"this", "decimals", "casts_non_integer_decimals"}
+        places = node.args.get("decimals")
+        return node.this if not extra and (places is None or _is_int_constant(places)) else None
+    if type(node) is exp.Cast:
+        extra = {k for k, v in node.args.items() if v} - {"this", "to"}
+        to = node.args.get("to")
+        return node.this if not extra and isinstance(to, exp.DataType) \
+            and _keeps_value(to, dialect) else None
+    return None
+
+
+def _lookup(reduced: "exp.Expression", index: dict, dialect: "str | None",
+            peel: bool = True) -> list:
+    """The candidates declaring `reduced`, looking through rounding and numeric casts, as
+    (candidate, depth) pairs: depth 0 written as is, 1 under one wrapper, and so on.
 
     Rounding is presentation: `ROUND(<metric>, 1)` is still the metric, and a live run showed a
-    rounded rate reported as "not the agreed definition" beside the signed-off one it was.
+    rounded rate reported as "not the agreed definition" beside the signed-off one it was. So is a
+    cast to a decimal: Postgres has no ROUND(double precision, int), so a rate is written
+    `ROUND(<metric>::numeric, 3)`, and a receipt that lost the sign-off there lost it on the most
+    ordinary way of showing a rate. Every level is returned, outermost first: the caller keeps the
+    shallowest level that has an ELIGIBLE candidate, so a binding that fails its conditions or
+    tables never hides one inside it (`_presentation_operand` says which wrappers qualify).
+
+    `peel=False` looks through parentheses only. A number rounded or cast per group and then
+    aggregated is not the metric aggregated: rounding each team's total moves the sum of them.
     """
-    cands = index.get(reduced)
-    if not cands and isinstance(reduced, exp.Round):
-        cands = index.get(reduced.this)
-    return cands or []
+    out: list = []
+    node: "exp.Expression | None" = reduced
+    depth = 0
+    while node is not None:
+        out.extend((cand, depth) for cand in index.get(node) or ())
+        if peel:
+            node = _presentation_operand(node, dialect)
+            depth += 1
+        else:
+            node = node.this if isinstance(node, exp.Paren) else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -10179,6 +10459,7 @@ class _Trace(NamedTuple):
     links: Mapping = _EMPTY     # `_join_links`: id(join) -> the declared link it used
     far: Mapping = _EMPTY       # `_join_links`: table pair -> the tables a link tells apart
     declared: frozenset = frozenset()  # `_join_links`: every pair of tables the model relates
+    exact: frozenset = frozenset()  # `_exact_key_joins`: id(join) whose ON is a declared key, whole
 
     def arm(self, sel: "exp.Select") -> _ArmRestrictions:
         return _arm_restrictions(sel, self.dialect, self.tidx, self.visible, self.rmemo,
@@ -10269,7 +10550,10 @@ def _computing(sel: "exp.Select", expr: "exp.Expression", stepped: list, layers:
     column behind it, so the expression compared is the one actually computed; recognise the
     second-order shape; stop where neither holds."""
     if stepped:
-        agg = expr.this if isinstance(expr, exp.Round) else expr
+        # Presentation around the outer aggregate, by the rule `_lookup` uses for a plain metric.
+        agg = expr
+        while not isinstance(agg, exp.AggFunc) and agg is not None:
+            agg = _presentation_operand(agg, tr.dialect)
         col = agg.this if isinstance(agg, exp.AggFunc) else None
         while isinstance(col, (exp.Cast, exp.TryCast)):    # `AVG(g.n::numeric)`
             col = col.this
@@ -10372,6 +10656,10 @@ class _JoinMatch(NamedTuple):
     nodes: tuple = ()
     join_id: int = 0                # id() of the exp.Join it is the line of
     outer: bool = False             # an outer join the number reads the optional side of
+    optional: Optional[str] = None  # a LEFT join to a table: that table, the null-extended side
+    optional_ref: Optional[str] = None  # ... and its path reference, for conditions read off it
+    exact: bool = False             # its ON is a declared key and nothing else (`_exact_key_joins`)
+    filtered: bool = False          # its SELECT's WHERE or HAVING reads the optional side
 
 
 class _Linked(NamedTuple):
@@ -10541,7 +10829,23 @@ def _inner_joins(s: "exp.Select", arm: _ArmRestrictions, wide: frozenset, tr: _T
             continue
         line = _join_line(s, join, here, party_named, keys, counted, natural, arm, tr)
         if line is not None:
-            line = line._replace(join_id=id(join), outer=bool(optional & counted))
+            # The optional side by its table, only where it IS a table: a metric's declared join
+            # kind (`_declared_join_fits`) is about its tables, not a step built from one.
+            far = grounded.get(here) if side == "LEFT" and step is None else None
+            filters = [c for pred in [_where_predicate(s)] + [s.args[k].this for k in
+                                                              ("having", "qualify") if s.args.get(k)]
+                       for c in _and_conjuncts(pred)]
+            # Grouping on the optional side splits each figure by it, and DISTINCT ON keeps one
+            # partner row a ticket: each reads the optional side the way a WHERE on it does.
+            filters += [s.args["group"]] if s.args.get("group") else []
+            distinct = s.args.get("distinct")
+            filters += [distinct] if distinct is not None and distinct.args.get("on") else []
+            line = line._replace(join_id=id(join), outer=bool(optional & counted),
+                                 optional=far[-1][1] if far else None,
+                                 optional_ref=far[0][0] if far else None,
+                                 exact=id(join) in tr.exact,
+                                 filtered=any(optional & _condition_refs(c, arm)
+                                              or _has(c, exp.Select) for c in filters))
         inner.append((line, tables))
 
 
@@ -11174,8 +11478,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                          trace: "_Trace | None" = None,
                          join_status: "dict | None" = None,
                          second_order: tuple = (),
+                         peel: bool = True,
                          ) -> _ColumnMatch:
-    """One output column against every declared metric.
+    """One output column against every declared metric. `peel=False` for a per-group number an
+    outer aggregate is built from: presentation is looked through only at the final aggregate.
 
     The number is first followed to the SELECT that computes it (`_flow`), through every step on
     the way; what cannot be followed is `undetermined` with its reason. Then the branch ORDER is the
@@ -11223,7 +11529,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             inner = _match_output_column(
                 OutputColumn(oc.key, part.copy(), oc.scope, flow.sel), unread, by_binding,
                 visible, dialect, memo, by_binding_grouped, binding_shapes, trace=tr,
-                join_status=join_status, second_order=second_order)
+                join_status=join_status, second_order=second_order, peel=peel)
             if inner.status != MATCHED:
                 return inner._replace(aggregating=True)
             names.append(inner.match.metric.name)
@@ -11249,9 +11555,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
     for grouped, form, index in forms:
         key, own = _peeled(form.copy())
         own_found[grouped] = own
-        for cand in _lookup(key, index):
+        for cand, depth in _lookup(key, index, dialect, peel):
             if all(cand is not f[0] for f in found):
-                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped))
+                found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped,
+                              depth))
     arm = tr.arm(sel)
     # What the number READS is its value with its own FILTER or CASE condition taken off: in
     # `SUM(a.x) FILTER (WHERE b.s = 'p')` the sum reads `a`, and `b` only decides which rows.
@@ -11293,16 +11600,23 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             # The value IS written as a binding, and only how its rows were joined kept it from
             # being compared. Which one, so a reader can say the figure could not be confirmed as
             # that measure rather than leave it nameless; never a match.
-            near = {(c.area, c.metric.name): c for c, _conds, _g in found
+            near = {(c.area, c.metric.name): c for c, _conds, _g, _d in found
                     if {_tkey(_bare(t)) for t in (c.metric.source_tables or [])} <= read_tables}
-            return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True,
-                                unconfirmed=next(iter(near.values())) if len(near) == 1 else None)
+            single = next(iter(near.values())) if len(near) == 1 else None
+            # Unless that one metric declares this very outer join (#42): then its null-extended
+            # rows are what the metric counts, and the value is compared as any other. Never past a
+            # FULL join or a window.
+            if (single is None or path.full or (_has(expr, exp.Window) and path.rows)
+                    or not _outer_joins_declared(single, path, join_status or {})):
+                return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True,
+                                    unconfirmed=single)
+            found = [f for f in found if f[0] is single]
         rows_by_form = {grouped: _rows(grouped) for grouped in own_found}
         if any(rows is None for rows in rows_by_form.values()):
             return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True)
         fitting: list = []
         unfit: list = []
-        for cand, conds, grouped in found:
+        for cand, conds, grouped, depth in found:
             sources = {_tkey(_bare(s)) for s in (cand.metric.source_tables or [])}
             if sources - read_tables:
                 # The metric is defined over a table this number never read: not its match,
@@ -11316,7 +11630,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if absent:
                 unfit.append((cand, absent, rows))
             else:
-                fitting.append((cand, frozenset(conds), rows, sources))
+                fitting.append((cand, frozenset(conds), rows, sources, depth))
+        # The outermost wrapper level with an eligible binding: `ROUND(<x>)` declared as its own
+        # metric is that metric, and only when it does not fit is `<x>` inside it considered.
+        fitting = [f for f in fitting if f[4] == min((g[4] for g in fitting), default=0)]
         if fitting:
             def _beats(g: tuple, f: tuple) -> bool:
                 # More conditions, or (with as many) a declared table set strictly containing a
@@ -11331,7 +11648,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             if chosen is None:
                 return _ColumnMatch(UNDETERMINED, None, reason=_WHY_SEVERAL,
                                     aggregating=aggregating)
-            cand, conds, rows, sources = chosen
+            cand, conds, rows, sources, _depth = chosen
             extras: list = []
             linked: dict = {}
             seen: set = set()
@@ -11358,6 +11675,12 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                 if len(linked[(table, label)]) == 1:
                     extras.append(_LinkSlot(table, label))
             joins: list = []
+            declared_outer: set = set()
+            optional_refs: set = set()
+            # Every restriction on the figure's rows that is not the metric's own: its FILTER and
+            # an outer query's WHERE as well as the path's, so a far-side read in any is seen.
+            beyond = [r for r in rows
+                      if not (r.key in conds and _compatible(r, sources, read, path.amap))]
             if aggregating:
                 # Every inner join drops the rows with no partner; one between two of the metric's
                 # own tables is part of what the metric counts. A self-join is not.
@@ -11365,11 +11688,28 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                     if jm is None:
                         return _ColumnMatch(UNDETERMINED, None, reason=_WHY_JOIN_UNNAMED,
                                             aggregating=aggregating)
+                    fits = _declared_join_fits(cand, jm, tables, join_status or {}, beyond)
+                    if fits is False:
+                        # The metric says how these two tables join, and the statement joined them
+                        # another way: written as the metric, not confirmed as it.
+                        return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED,
+                                            aggregating=True, unconfirmed=cand)
+                    if fits and jm.outer:
+                        # The declared LEFT join: its null-extended rows are the metric's own.
+                        declared_outer.add(jm.join_id)
+                        optional_refs.add(jm.optional_ref)
+                        continue
                     # A join between two of the metric's own tables is part of what it counts —
                     # never an outer join whose optional side the number is read from.
                     if jm.outer or not (tables and len(tables) > 1 and tables <= sources):
                         joins.append(jm)
-                listed = {jm.join_id for jm in joins}
+                if optional_refs and _shaped_by(sel, optional_refs, tr):
+                    # Grouped, or groups picked, by the optional side where the figure is counted
+                    # (over a step, say): each figure is then the metric over the rows that found
+                    # such a partner, which no restriction line says.
+                    return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED,
+                                        aggregating=True, unconfirmed=cand)
+                listed = {jm.join_id for jm in joins} | declared_outer
                 if any(id(j) not in listed for j in _optional_side_joins(sel, wide)):
                     return _ColumnMatch(UNDETERMINED, None, reason=_WHY_JOIN_UNNAMED,
                                         aggregating=aggregating)
@@ -11545,6 +11885,122 @@ def _is_number(flow: _Flow, tr: _Trace) -> bool:
     return False
 
 
+def _declared_join_fits(cand: "MetricCandidate", jm: _JoinMatch, tables: "frozenset | None",
+                        join_status: dict, rows: "list | tuple" = ()) -> "bool | None":
+    """Whether a join on the counted rows' path is the one the metric declares between two of its
+    tables (`Metric.joins`, #42): None when it declares nothing about this join; True when it is
+    the declared kind (a LEFT join with the declared table on its optional side, on a key the
+    joins section found declared, or an inner join on exactly a declared key where nothing is
+    declared `left`); False when it joins them another way. An outer join that drops its null-extended rows anyway (a later inner
+    join needs a partner) is not `outer` here, so it reads as the inner join it is.
+
+    A declared LEFT join fits only as the bare join: its ON exactly the relationship's key, and no
+    WHERE or HAVING condition anywhere on the path (`rows`: every restriction on the figure's rows
+    but the metric's own, its FILTER and an outer query's WHERE included) reading its
+    optional side. Anything more changes the figure in a way the receipt's restriction lines do not
+    tell apart: an extra ON key or an ON condition keeps rows a WHERE would drop, and a WHERE on the
+    optional side drops the tickets it null-extended (an inner join in effect). A condition holding
+    a subquery (EXISTS, IN, a scalar one) is never looked inside, so it is not credited whichever
+    side it reads: a correlated one can read the optional side unseen. Fails closed."""
+    sources = {_tkey(_bare(t)) for t in (cand.metric.source_tables or [])}
+    kinds = {_tkey(_bare(j.table)): j.kind for j in getattr(cand.metric, "joins", None) or ()}
+    if not (tables and len(tables) == 2 and tables <= sources):
+        # Any other join reaching the table the metric declares `left` (a self-join, a USING or
+        # NATURAL join whose sides are not the declared pair) can drop or keep its null-extended
+        # rows in a way no line says: not the declared join, so never credited as it.
+        reaches = set(tables or ()) | ({jm.optional} if jm.optional else set())
+        return False if any(kinds.get(t) == "left" for t in reaches) else None
+    declared = {t: kinds[t] for t in tables if t in kinds}
+    if not declared:
+        return None
+    if jm.outer:
+        return (len(declared) == 1 and declared.get(jm.optional) == "left"
+                and join_status.get(jm.join_id, (None, None))[0] == DECLARED
+                and jm.exact and not jm.filtered and jm.optional_ref is not None
+                and not any(jm.optional_ref in r.refs or _has(r.node, exp.Select) for r in rows))
+    # A declared inner join fits on the same terms as the LEFT one's key: ON exactly a declared
+    # relationship's key. Without it `kind: inner` would credit a join on another relationship.
+    return ("left" not in declared.values()
+            and join_status.get(jm.join_id, (None, None))[0] == DECLARED and jm.exact)
+
+
+def _grouping_items(node: "exp.Expression") -> list:
+    """What a GROUP BY or DISTINCT ON groups on, item by item: ROLLUP, CUBE, GROUPING SETS and a
+    set's brackets opened up, so an integer standing alone in any of them is an ordinal, while one
+    inside an expression (`COALESCE(x, 0)`) stays the constant it is."""
+    out: list = []
+    stack: list = list(reversed(list(node.iter_expressions())))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple, exp.Paren)):
+            stack.extend(reversed(list(cur.iter_expressions())))
+        else:
+            out.append(cur)
+    return out
+
+
+def _shaped_by(sel: "exp.Select", refs: set, tr: _Trace) -> bool:
+    """Whether `sel`'s GROUP BY, DISTINCT ON, HAVING or QUALIFY reads any of `refs` (path
+    references), followed through the steps it reads. An ordinal (a grouping item that is itself an
+    integer) or a select-list alias stands for the projection it names. Fails closed: a column that
+    cannot be followed to a table, a subquery, `GROUP BY ALL`, an ordinal outside the select list,
+    and a name that is an alias an input column may also bear (or two aliases' one spelling) each
+    count as reading them. Engines bind that last one differently (SQLite and MySQL can read the
+    input column where Postgres reads the alias), so neither binding is taken."""
+    projections = sel.expressions
+    aliases: dict = {}
+    for p in projections:
+        if isinstance(p, exp.Alias):
+            aliases.setdefault(_tkey(p.alias), []).append(p.this)
+    sources = _own_sources(sel)
+    distinct = sel.args.get("distinct")
+    lists = [sel.args.get("group")] + [distinct.args.get("on") if distinct is not None else None]
+    lists = [n for n in lists if n is not None]
+    others = [n for n in (sel.args.get("having"), sel.args.get("qualify")) if n is not None]
+    exprs: list = list(others)
+    for node in lists + others:
+        if node.args.get("all") or _has(node, exp.Select):
+            return True
+    for node in lists:
+        for item in _grouping_items(node):
+            if isinstance(item, exp.Literal) and item.is_int:
+                k = int(item.this)
+                if not 1 <= k <= len(projections):
+                    return True
+                exprs.append(projections[k - 1].unalias())
+            else:
+                exprs.append(item)
+    columns: list = []
+    for node in exprs:
+        if _has(node, exp.Select):
+            return True                     # a projection an ordinal names can hold one
+        for col in _own_nodes(node, exp.Column):
+            named = aliases.get(_tkey(col.name)) if not col.table else None
+            if named is None:
+                columns.append(col)
+                continue
+            if len(named) > 1 or _has(named[0], exp.Select) or any(
+                    _supplies(src, col.name, tr.smemo, tr.tidx or {}) is not False
+                    for src in sources):
+                return True
+            columns += _own_nodes(named[0], exp.Column)
+    for col in columns:
+        found = _ground(col, sel, tr.smemo, set())
+        if found is None or _pref(found[0], found[1]) in refs:
+            return True
+    return False
+
+
+def _outer_joins_declared(cand: "MetricCandidate", path: _Path, join_status: dict) -> bool:
+    """Whether every outer join whose null-extended rows the number reads is one `cand` declares
+    (`_declared_join_fits`), so those rows are the metric's own. Any join the path could not name
+    and there is nothing to compare: False."""
+    outer = [(jm, tables) for jm, tables in path.inner if jm is None or jm.outer]
+    return bool(outer) and all(jm is not None
+                               and _declared_join_fits(cand, jm, tables, join_status, path.rows)
+                               for jm, tables in outer)
+
+
 def _undeclared_joins(joins: list, tr: _Trace, join_status: dict,
                       labels: "Mapping" = _EMPTY) -> tuple:
     """The joins on the counted rows' path the model does not declare, named by their tables
@@ -11576,10 +12032,12 @@ def _match_built_on(oc: OutputColumn, flow: _Flow, unread: bool, by_binding: dic
     inner_expr = proj.this if isinstance(proj, exp.Alias) else proj
     if inner_expr is None:
         return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNATTRIBUTED, aggregating=True)
+    # Not looked through rounding or a cast: `CAST(SUM(amount) AS DECIMAL(12, 1))` per team, then
+    # summed, is not the total, since each team's share rounds on its own.
     inner = _match_output_column(
         OutputColumn(oc.key, inner_expr, oc.scope, step.body), unread, by_binding, visible,
         dialect, memo, by_binding_grouped, binding_shapes, trace=tr, join_status=join_status,
-        second_order=second_order)
+        second_order=second_order, peel=False)
     if inner.status != MATCHED:
         status = UNDETERMINED if inner.status == UNDETERMINED else UNMATCHED
         return _ColumnMatch(status, None, reason=inner.reason, aggregating=True)
@@ -11636,6 +12094,70 @@ def _withholds(node: "exp.Expression", sensitive: "set[str] | frozenset[str]",
         _may_be_renamed(col) for col in _find_all(node, exp.Column))
 
 
+def _withhold_values(shown: "exp.Expression") -> None:
+    """Replace, in place, every LEAF of `shown` that is not a name — not an identifier, and not inside
+    a column reference, a table reference or a data type — with `<withheld>`. Not a list of literal
+    kinds: a list misses the next string syntax a dialect adds (`U&'…'`), and a leaf that is not a
+    value loses nothing. The root itself is never replaced, so the caller keeps its handle on it."""
+    for leaf in [n for n in shown.walk() if not list(n.iter_expressions())]:
+        if isinstance(leaf, (exp.Identifier, exp.Star)) or leaf.find_ancestor(
+                exp.Column, exp.Table, exp.DataType, exp.TableAlias) is not None:
+            continue
+        if leaf is not shown:
+            leaf.replace(exp.Var(this=_WITHHELD))
+
+
+def _withheld(node: "exp.Expression", sensitive: "set[str] | frozenset[str]",
+              statement_sensitive: bool) -> "exp.Expression":
+    """`node`, or a copy of it with its values withheld when `_withholds` says so: the rule the
+    columns section's conditions follow, for every other section that writes the caller's condition
+    or expression out (a join's ON, an aggregate). Asked of the original node, which `_withholds`
+    needs to see the SELECT a column sits in. The caller serializes it, so the `.sql()` stays at the
+    label sites `tests/test_ace093_byte_identity.py` exempts."""
+    if not _withholds(node, sensitive, statement_sensitive):
+        return node
+    shown = node.copy()
+    _withhold_values(shown)
+    return shown
+
+
+def _names_in_unparsed(text: str, sensitive: "set[str] | frozenset[str]") -> bool:
+    """Whether model text that will not parse may name a sensitive column. With no tree, the name is
+    looked for as written, case-insensitively the way `_tkey` folds it: bare, or inside any quoting a
+    dialect uses (`"…"`, `` `…` ``, `[…]`, each with its closing character doubled as the escape).
+    Not by splitting into words — a name that needs quoting (`email address`) or is not ASCII is not
+    one word. A name counts only where it is not part of a longer identifier, and a hit inside a
+    string literal still counts: a false withhold costs a reader the text, a miss leaks a value."""
+    low = text.lower()
+    for name in filter(None, map(_tkey, sensitive)):
+        for written in {name, name.replace('"', '""'), name.replace("`", "``"),
+                        name.replace("]", "]]")}:
+            left = r"(?<![\w$])" if re.match(r"[\w$]", written[:1]) else ""
+            right = r"(?![\w$])" if re.match(r"[\w$]", written[-1:]) else ""
+            if re.search(left + re.escape(written) + right, low):
+                return True
+    return False
+
+
+def _withheld_text(text: str, sensitive: "set[str] | frozenset[str]",
+                   dialect: "str | None" = None) -> str:
+    """Model-written SQL text (a metric's binding, a relationship's `on:`, a declared filter) as the
+    author wrote it, unless it names a sensitive column: then its values are withheld the way a
+    statement's are. The author's spelling is kept whenever nothing is withheld, because that text
+    is how a reader recognises the declaration. Text that will not parse and has a sensitive
+    column's name in it, quoted or bare (`_names_in_unparsed`), is withheld whole: there is no tree
+    to tell its values apart."""
+    if not sensitive or not text:
+        return text
+    node = _parse_declared_predicate(text, dialect)
+    if node is None:
+        return _WITHHELD if _names_in_unparsed(text, sensitive) else text
+    if not _withholds(node, sensitive, False):
+        return text
+    # Rendered the way a condition in the columns section is, unclipped: each caller bounds it.
+    return _restriction_text(node, sensitive, dialect, clip=False)
+
+
 def _is_row_reference(col: "exp.Column") -> bool:
     """Whether an unqualified column names one of its SELECT's sources rather than a column."""
     sel = _enclosing_select(col)
@@ -11667,9 +12189,7 @@ def _restriction_text(node: "exp.Expression", sensitive: "set[str] | frozenset[s
     (so `E'…'`, `B'101'` or `~*` read back as written), bounded like every caller-written expression
     in the receipt (`_echo_expr`), and with its values withheld when `_withholds` says so.
 
-    Withholding replaces every LEAF that is not a name — not an identifier, and not inside a column
-    reference, a table reference or a data type — rather than a list of literal kinds: a list misses
-    the next string syntax a dialect adds (`U&'…'`), and a leaf that is not a value loses nothing.
+    Withholding replaces every LEAF that is not a name (`_withhold_values`).
 
     Serialized as a FRAGMENT for a label, the same argument `_join_condition` makes and
     `tests/test_ace093_byte_identity.py` records: bound to a receipt field and never assigned
@@ -11706,12 +12226,7 @@ def _restriction_text(node: "exp.Expression", sensitive: "set[str] | frozenset[s
     shown = exp.Paren(this=copied) if isinstance(node, (exp.Or, exp.Xor)) else copied
     # Asked of the ORIGINAL node: whether a column may be renamed depends on the SELECT it sits in.
     if _withholds(node, sensitive, statement_sensitive):
-        for leaf in [n for n in shown.walk() if not list(n.iter_expressions())]:
-            if isinstance(leaf, (exp.Identifier, exp.Star)) or leaf.find_ancestor(
-                    exp.Column, exp.Table, exp.DataType, exp.TableAlias) is not None:
-                continue
-            if leaf is not shown:
-                leaf.replace(exp.Var(this=_WITHHELD))
+        _withhold_values(shown)
     for neg in reversed(list(_find_all(shown, exp.Not))):
         readable = _readable_negation(neg, booleans)
         if isinstance(readable, _NEGATED_IN_PLACE):

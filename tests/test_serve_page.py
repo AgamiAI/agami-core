@@ -40,6 +40,11 @@ def served(tmp_path):
     proc.wait()
 
 
+def _base(url: str) -> str:
+    """The folder the page is served from, `http://127.0.0.1:<port>/<token>`, from its printed URL."""
+    return url.rsplit("/", 1)[0].replace("localhost", "127.0.0.1", 1)
+
+
 def _get(url: str) -> tuple[int, bytes]:
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
@@ -51,10 +56,9 @@ def _get(url: str) -> tuple[int, bytes]:
 def test_serves_the_file_on_loopback_only(served):
     _, url = served
     assert url.startswith("http://localhost:") and url.endswith("/report.html")
-    port = url.split(":")[2].split("/")[0]
-    status, body = _get(f"http://127.0.0.1:{port}/report.html")
+    status, body = _get(f"{_base(url)}/report.html")
     assert (status, body) == (200, b"<p>hello</p>")
-    assert _get(f"http://127.0.0.1:{port}/app.js")[0] == 200  # a file beside the page
+    assert _get(f"{_base(url)}/app.js")[0] == 200  # a file beside the page
 
 
 def test_binds_only_the_loopback_interface(served):
@@ -73,17 +77,13 @@ def test_binds_only_the_loopback_interface(served):
 
 def test_refuses_paths_outside_its_folder(served):
     _, url = served
-    port = url.split(":")[2].split("/")[0]
     for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/missing.html"):
-        assert _get(f"http://127.0.0.1:{port}{path}")[0] == 404, path
+        assert _get(f"{_base(url)}{path}")[0] == 404, path
 
 
 def test_refuses_a_foreign_host_header(served):
     _, url = served
-    port = url.split(":")[2].split("/")[0]
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/report.html", headers={"Host": "evil.example"}
-    )
+    req = urllib.request.Request(f"{_base(url)}/report.html", headers={"Host": "evil.example"})
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(req, timeout=5)
     assert e.value.code == 404
@@ -129,8 +129,7 @@ def test_in_process_serves_then_returns(tmp_path, capsys):
             url = json.loads(out.splitlines()[0])["url"]
             break
         threading.Event().wait(0.05)
-    port = url.split(":")[2].split("/")[0]
-    base = f"http://127.0.0.1:{port}"
+    base = _base(url)
     assert _get(url.replace("localhost", "127.0.0.1"))[0] == 200
     assert _get(f"{base}/sub")[0] == 404  # a folder is not a file
     assert _get(f"{base}/")[0] == 404
@@ -151,8 +150,7 @@ def test_only_the_page_and_web_assets_are_served(tmp_path):
         (root / name).write_text("x", encoding="utf-8")
     proc, url = _start(root / "report.data")
     try:
-        port = url.split(":")[2].split("/")[0]
-        base = f"http://127.0.0.1:{port}"
+        base = _base(url)
         assert _get(f"{base}/report.data")[0] == 200  # the page, whatever its suffix
         assert _get(f"{base}/a.css")[0] == 200
         for refused in ("notes.txt", "key.pem", "x.db"):  # not an allowlisted extension
@@ -173,8 +171,7 @@ def test_a_symlink_out_of_the_folder_is_refused(tmp_path):
     (root / "link.json").symlink_to(tmp_path / "outside.json")
     proc, url = _start(root / "p.html")
     try:
-        port = url.split(":")[2].split("/")[0]
-        assert _get(f"http://127.0.0.1:{port}/link.json")[0] == 404
+        assert _get(f"{_base(url)}/link.json")[0] == 404
     finally:
         proc.kill()
         proc.wait()

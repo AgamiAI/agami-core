@@ -266,7 +266,12 @@ def test_the_budget_has_exactly_one_configuration_surface():
     # database's redacted first line for the local command line, cleared at entry, never read to
     # compute a bound. `_cli_detail_wanted` beside it only says whether to compute that line: set once
     # by `main` from where it runs (the forked child sets its own), and never read to compute a bound.
+    #
+    # `_guard_store_failed` (launch review I2) is the eleventh, an OUTPUT carrier like `_guard_model`:
+    # whether the model store failed during this call's model read, cleared by `_model_safety` just
+    # before that read and read straight after it to choose the refusal. Never read to compute a bound.
     context_vars -= {
+        "_guard_store_failed",
         "_cli_detail_wanted",
         "_last_error_cli_detail",
         "_last_error_detail",

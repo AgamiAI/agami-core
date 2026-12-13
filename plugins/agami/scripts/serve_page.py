@@ -4,10 +4,12 @@
     serve_page.py <file.html> [--minutes 30]
     serve_page.py <file.html> --decisions <out.json> [--minutes 30]
 
-Without `--decisions` it prints one JSON line, {"url": "http://localhost:<port>/<name>"}, then answers
-requests until the time is up and exits 0. This is the view-only "full view" behind a question card:
-a page is never opened as file://, because the Code tab's built-in browser shows a local file outside
-the project folder as a frozen snapshot. Every POST is refused.
+Without `--decisions` it prints one JSON line, {"url": "http://localhost:<port>/<token>/<name>"}, then
+answers requests until the time is up and exits 0. This is the view-only "full view" behind a question
+card: a page is never opened as file://, because the Code tab's built-in browser shows a local file
+outside the project folder as a frozen snapshot. The page and the files beside it are served only
+under the random token, as a saving page is, so another user on the machine who finds the port can't
+read them by guessing the page's name. Every POST is refused.
 
 With `--decisions` it serves a page that saves its own decisions (rendered `--save-to-helper`), the
 way the password page saves a password. It prints
@@ -116,7 +118,7 @@ class _Server(http.server.ThreadingHTTPServer):
         self.page = page
         self.hosts = {f"localhost:{self.port}", f"{HOST}:{self.port}"}
         self.origins = {f"http://{h}" for h in self.hosts}
-        # Saving mode: the page lives under a random token, and one post of decisions is taken.
+        # Every page lives under a random token; in saving mode one post of decisions is taken.
         self.decisions = decisions
         self.base = f"/{secrets.token_urlsafe(32)}/"
         self.taken = False  # set under `lock` by the one post that is accepted
@@ -156,7 +158,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     timeout = _REQUEST_TIMEOUT
 
     def log_message(self, *args: Any) -> None:
-        pass  # in saving mode the request line carries the token; nothing about a request is logged
+        pass  # the request line carries the token; nothing about a request is logged
 
     def _send(self, code: int, body: bytes = b"", ctype: str = "text/plain") -> None:
         self.send_response(code)
@@ -169,6 +171,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # Not no-referrer: under that policy a browser sends `Origin: null` with the page's post,
             # which the Origin check refuses. Same-origin sends the token to no other site.
             self.send_header("Referrer-Policy", "same-origin")
+        else:
+            # A view-only page posts nothing, so no Origin is needed, and a link it holds must not
+            # carry the token to another site.
+            self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -186,7 +192,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.server.decisions is not None:
             live = not (self.server.taken or self.server.closed)
             return self.server.page if live and self._at(self.server.base) else None
-        name = unquote(urlsplit(self.path).path.lstrip("/"))
+        # View-only too, everything lives under the token: the page is `<token>/<name>`, and a file
+        # beside it is reached by the page's own relative links under the same prefix.
+        path = urlsplit(self.path).path
+        base = self.server.base
+        head = path[: len(base)].encode("utf-8", "surrogateescape")
+        if not secrets.compare_digest(head, base.encode()):
+            return None
+        name = unquote(path[len(base) :])
         # One path segment only: no separators, no "..", so nothing outside the folder is nameable.
         # ":" would be a drive-relative name on Windows; a leading "." is a dotfile or "..".
         if not name or name.startswith(".") or any(c in name for c in "/\\:\0"):
@@ -370,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         if decisions is not None:
             _wait_for_decisions(server, seconds)
         else:
-            _emit({"url": f"http://localhost:{server.port}/{quote(page.name)}"})
+            _emit({"url": f"http://localhost:{server.port}{server.base}{quote(page.name)}"})
             worker.join(seconds)
     except KeyboardInterrupt:
         pass

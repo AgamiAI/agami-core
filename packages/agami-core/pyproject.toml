@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agami-core"
-version = "0.9.25"
+version = "0.9.34"
 description = "agami-core — governed semantic model, the shared MCP TOOLS harness, and the unified local query executor."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,8 +41,9 @@ model = [
 # The HTTP MCP transport (mcp_http): the official MCP SDK + an ASGI server. Kept out of the base
 # install so the local executor/skill stay stdlib-lean — only a hosted deployment installs it.
 server = [
-  "mcp>=1.7,<2",        # floored: 1.7 is the first release with mcp.types.ToolAnnotations (tools/list
-                        #   advertises it); capped: 2.0 dropped Server.list_tools, which build_server() registers on
+  "mcp>=1.10,<2",       # floored: 1.10 is the first release whose call_tool takes validate_input (and
+                        #   that depends on jsonschema), which build_server() turns off to run the same check
+                        #   itself; capped: 2.0 dropped Server.list_tools, which build_server() registers on
   "anyio>=4",           # async_offload.run_blocking offloads blocking work off the loop (ACE-048)
   "uvicorn>=0.30",
   "psycopg2-binary>=2.9",
@@ -58,7 +59,7 @@ server = [
 package-dir = { "" = "src" }
 # Flat top-level modules (not under a parent package) — listed explicitly so the import
 # names stay flat regardless of disk layout.
-py-modules = ["agami_paths", "async_offload", "execute_sql", "guardrail", "sql_guard", "sql_dialect_rules", "mcp_harness", "mcp_http", "tools", "ports", "contracts", "oss_adapters", "store", "model_store", "model_deploy", "deploy_preflight", "oauth_server", "oidc", "passwords", "user_store", "admin", "ui", "onboarding", "credential_store"]
+py-modules = ["agami_paths", "async_offload", "execute_sql", "guardrail", "sql_guard", "sql_dialect_rules", "mcp_harness", "mcp_http", "tools", "ports", "contracts", "oss_adapters", "store", "model_store", "model_deploy", "deploy_preflight", "oauth_server", "oidc", "passwords", "user_store", "admin", "ui", "onboarding", "credential_store", "security_headers"]
 # `static` (brand assets served at /static) and `migrations` (the core schema) are DATA, not import
 # targets — but both must land NEXT TO the flat modules in site-packages, because mcp_http and store
 # resolve them as `Path(__file__).parent / …`. Shipping them as packages with their files as

@@ -74,6 +74,7 @@ _agami_lib.ensure_importable()
 
 # The report renderer is a sibling script and stdlib-only, so it is imported plainly: it has none
 # of the dependencies the guard below exists for.
+import _scratch_out
 import render_golden_run
 
 try:
@@ -1049,7 +1050,8 @@ def _write_artifact(joined: dict[str, Any], stamp: str) -> Path:
     already on disk in the dataset file the run just read, so it adds no exposure.
     """
     path = _run_dir(joined["profile"]) / f"{stamp}.json"
-    path.write_text(json.dumps(joined, indent=2), encoding="utf-8")
+    # Owner-only (0600), like the report beside it: another user on the machine can't read it.
+    _scratch_out.save(path, json.dumps(joined, indent=2))
     return path
 
 
@@ -1064,13 +1066,13 @@ def _write_report(joined: dict[str, Any], stamp: str) -> Path:
     rather than letting it end the run.
     """
     path = _run_dir(joined["profile"]) / f"{stamp}.html"
-    path.write_text(
+    _scratch_out.save(
+        path,
         render_golden_run.render(
             title=f"Golden run · {joined['dataset']} · {joined['profile']}",
             profile=joined["profile"],
             run=joined,
         ),
-        encoding="utf-8",
     )
     return path
 

@@ -27,8 +27,10 @@ PKG_SRC = Path(__file__).resolve().parent.parent / "packages" / "agami-core" / "
 if str(PKG_SRC) not in sys.path:
     sys.path.insert(0, str(PKG_SRC))
 
+import httpx  # noqa: E402
 import jwt  # noqa: E402
 import mcp_http  # noqa: E402
+import oauth_server  # noqa: E402
 import oidc  # noqa: E402
 import user_store  # noqa: E402
 from cryptography.hazmat.primitives import serialization  # noqa: E402
@@ -78,6 +80,18 @@ def _id_token(**overrides) -> str:
         **overrides,
     }
     return jwt.encode(claims, _PRIV_PEM, algorithm="RS256", headers={"kid": "test"})
+
+
+def _assert_refused_to_client(cb) -> None:
+    """A refused connector sign-in goes back to the client that started it, as RFC 6749 returns an
+    authorization error: `access_denied` and the client's own state, never a code and never a bare
+    error page the browser cannot leave."""
+    assert cb.status_code == 302
+    location = cb.headers["location"]
+    assert location.startswith(REDIRECT + "?")
+    q = parse_qs(urlparse(location).query)
+    assert q["error"] == ["access_denied"] and "code" not in q
+    assert q["state"] == ["client-xyz"]
 
 
 class _FakeJWKClient:
@@ -235,7 +249,7 @@ def test_callback_rejects_unknown_email_onboarded_only(env, monkeypatch):
         params={"code": "idp-code", "state": state},
         follow_redirects=False,
     )
-    assert cb.status_code == 403  # not onboarded → rejected, never auto-created
+    _assert_refused_to_client(cb)
 
 
 def test_callback_rejects_tampered_state_or_missing_cookie(env, monkeypatch):
@@ -252,6 +266,87 @@ def test_callback_rejects_tampered_state_or_missing_cookie(env, monkeypatch):
         follow_redirects=False,
     )
     assert cb.status_code == 400
+
+
+# The signed state carries the redirect for up to ten minutes, so the callback re-checks it rather than
+# trusting what /oauth/oidc/start accepted: a state minted before an upgrade, or before an operator
+# removed an extra redirect, must not still deliver a code.
+
+PARTNER = "https://partner.example"
+PARTNER_CB = PARTNER + "/cb"
+
+
+def _codes(db_url: str) -> list:
+    s = Store.connect(db_url)
+    try:
+        return s.query("SELECT code FROM oauth_state")
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("extra_removed", [False, True])
+def test_callback_rechecks_the_redirect_the_state_carries(env, monkeypatch, extra_removed):
+    monkeypatch.setenv("AGAMI_OAUTH_REDIRECT_URIS", PARTNER)
+    c = _client()
+    client_id = c.post("/oauth/register", json={"redirect_uris": [PARTNER_CB]}).json()["client_id"]
+    r = c.get(
+        "/oauth/oidc/start",
+        params={
+            "provider": "google",
+            "client_id": client_id,
+            "redirect_uri": PARTNER_CB,
+            "code_challenge": CHALLENGE,
+            "state": "client-xyz",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    monkeypatch.setattr(
+        oidc, "exchange_code", lambda p, *, code, redirect_uri: _id_token(nonce=q["nonce"][0])
+    )
+    if extra_removed:
+        monkeypatch.delenv("AGAMI_OAUTH_REDIRECT_URIS")
+    cb = c.get(
+        "/oauth/oidc/callback",
+        params={"code": "idp-code", "state": q["state"][0]},
+        follow_redirects=False,
+    )
+    if extra_removed:
+        assert cb.status_code == 400 and cb.json()["error"] == "invalid_request"
+        assert "location" not in cb.headers  # the refusal is never sent to the disallowed URI
+        assert _codes(env) == []
+    else:
+        assert cb.status_code == 302 and cb.headers["location"].startswith(PARTNER_CB + "?")
+        assert len(_codes(env)) == 1
+
+
+def test_callback_refuses_a_state_minted_with_a_redirect_the_allow_list_never_had(env, monkeypatch):
+    # A state signed by the server before the allow-list existed: nothing at start vetted it then.
+    from oauth_server import _CSRF_COOKIE, _mint_oidc_state
+
+    state = _mint_oidc_state(
+        {
+            "provider": "google",
+            "client_id": CLIENT_ID,
+            "redirect_uri": "https://attacker.example/cb",
+            "code_challenge": CHALLENGE,
+            "client_state": "client-xyz",
+            "nonce": "the-nonce",
+        },
+        "the-csrf",
+    )
+    c = _client()
+    c.cookies.set(_CSRF_COOKIE, "the-csrf")
+    monkeypatch.setattr(oidc, "exchange_code", lambda p, *, code, redirect_uri: _id_token())
+    cb = c.get(
+        "/oauth/oidc/callback",
+        params={"code": "idp-code", "state": state},
+        follow_redirects=False,
+    )
+    assert cb.status_code == 400 and cb.json()["error"] == "invalid_request"
+    assert "location" not in cb.headers
+    assert _codes(env) == []
 
 
 # --- admin social login (OIDC → admin SESSION, provider-pinned) --------------
@@ -406,8 +501,8 @@ def test_provider_option_hidden_when_unconfigured(monkeypatch, tmp_path):
 def test_microsoft_requires_a_pinned_tenant(monkeypatch):
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_ID", "ms-client")
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_SECRET", "ms-secret")
-    # `consumers` (personal accounts only) is accepted; the any-tenant authorities are not.
-    for bad in ("", "common", "organizations"):
+    # `consumers` and `common` are accepted (their own tests below); unset and `organizations` are not.
+    for bad in ("", "organizations"):
         monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", bad)
         with pytest.raises(ValueError):
             oidc.provider("microsoft")
@@ -564,7 +659,8 @@ def test_misconfigured_microsoft_tenant_is_a_clean_400_not_500(env, monkeypatch)
     # (a stale/bookmarked ?provider=microsoft link must not 500).
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_ID", "ms-client")
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_SECRET", "ms-secret")
-    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", "common")  # unpinned → provider() raises
+    # `organizations` is refused, so provider() raises.
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", "organizations")
     c = _client()
     r = c.get(
         "/oauth/oidc/start",
@@ -626,12 +722,11 @@ def _personal_token(**overrides) -> str:
     return jwt.encode(claims, _PRIV_PEM, algorithm="RS256", headers={"kid": "test"})
 
 
-def test_unpinned_tenants_hide_microsoft(monkeypatch):
+def test_organizations_tenant_hides_microsoft(monkeypatch):
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_ID", "ms-client")
     monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_SECRET", "ms-secret")
-    for tenant in ("common", "organizations"):
-        monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", tenant)
-        assert "microsoft" not in oidc.available_providers()
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", "organizations")
+    assert "microsoft" not in oidc.available_providers()
 
 
 def test_consumers_tenant_is_accepted_and_unpinned(consumers):
@@ -704,7 +799,7 @@ def test_consumers_callback_refuses_a_work_account_and_creates_no_user(consumers
         params={"code": "idp-code", "state": state},
         follow_redirects=False,
     )
-    assert cb.status_code == 403
+    _assert_refused_to_client(cb)
     s = Store.from_env()
     assert user_store.get_user_by_email(s, "stranger@example.com") is None
     s.close()
@@ -747,3 +842,401 @@ def test_admin_callback_refuses_once_the_provider_is_unpinned(env, monkeypatch):
     cb = c.get("/oauth/oidc/callback", params={"code": "x", "state": state}, follow_redirects=False)
     assert cb.status_code == 403
     assert "agami_admin_session" not in cb.cookies
+
+
+# --- Microsoft on `common`: personal accounts + work accounts from any tenant -----------------
+
+MS_OTHER_TENANT = "22222222-2222-2222-2222-222222222222"  # a second fake work/school tenant
+# `common`'s discovery document names a templated issuer; each token carries its own tenant's.
+COMMON_META = {
+    "authorization_endpoint": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    "token_endpoint": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    "jwks_uri": "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+    "issuer": "https://login.microsoftonline.com/{tenantid}/v2.0",
+}
+
+
+def _issuer(tid: str) -> str:
+    return f"https://login.microsoftonline.com/{tid}/v2.0"
+
+
+def _work_token(tid: str | None = MS_WORK_TENANT, **overrides) -> str:
+    return _personal_token(**{"tid": tid, "iss": _issuer(tid), "sub": "ms-work-sub", **overrides})
+
+
+@pytest.fixture
+def common(env, monkeypatch):
+    """Microsoft configured for any account, with its discovery served in-test."""
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_CLIENT_SECRET", "ms-secret")
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", "common")
+    monkeypatch.delenv("AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS", raising=False)
+    monkeypatch.setattr(oidc, "_discover", lambda p: COMMON_META)
+    return env
+
+
+def test_common_tenant_is_offered_unpinned_and_proving(common):
+    assert "microsoft" in oidc.available_providers()
+    p = oidc.provider("microsoft")
+    assert p.pinned is False and p.any_tenant is True and p.allowed_tenants is None
+    # Every address it admits is proven, so a caller may bind a stranger to it.
+    assert p.require_email_verified is True
+    assert "/common/v2.0/" in p.discovery_url
+
+
+def test_common_admits_a_personal_account(common):
+    identity = oidc.verify_id_token(
+        oidc.provider("microsoft"), _personal_token(), nonce="the-nonce"
+    )
+    assert identity.subject == "ms-personal-sub"
+
+
+@pytest.mark.parametrize("edov", [True, "true", "1"])
+def test_common_admits_a_work_account_whose_domain_its_tenant_verified(common, edov):
+    identity = oidc.verify_id_token(
+        oidc.provider("microsoft"), _work_token(xms_edov=edov), nonce="the-nonce"
+    )
+    assert identity.email == "you@example.com" and identity.subject == "ms-work-sub"
+
+
+@pytest.mark.parametrize(
+    "token, why",
+    [
+        (lambda: _work_token(), "domain is not verified"),  # no xms_edov at all
+        (lambda: _work_token(xms_edov=False), "domain is not verified"),
+        (lambda: _work_token(xms_edov="0"), "domain is not verified"),
+        (lambda: _work_token(xms_edov=1), "domain is not verified"),  # equals True, is not True
+        # A claimed email_verified does not stand in for the tenant's verification.
+        (lambda: _work_token(email_verified=True), "domain is not verified"),
+        # The issuer must be the token's own tenant: same keys sign for every tenant.
+        (lambda: _work_token(xms_edov=True, iss=_issuer(MS_OTHER_TENANT)), "issuer does not match"),
+        (lambda: _personal_token(iss=_issuer(MS_WORK_TENANT)), "issuer does not match"),
+        (lambda: _work_token(xms_edov=True, tid=None), "no usable tenant id"),
+        (
+            lambda: _personal_token(tid="not-a-tenant", iss=_issuer("not-a-tenant")),
+            "no usable tenant",
+        ),
+        (lambda: _work_token(xms_edov=True, email=None), "no email"),
+    ],
+)
+def test_common_refuses(common, token, why):
+    with pytest.raises(ValueError, match=why):
+        oidc.verify_id_token(oidc.provider("microsoft"), token(), nonce="the-nonce")
+
+
+def test_common_still_checks_signature_audience_and_nonce(common):
+    p = oidc.provider("microsoft")
+    with pytest.raises(jwt.InvalidAudienceError):
+        oidc.verify_id_token(p, _work_token(xms_edov=True, aud="someone-else"), nonce="the-nonce")
+    with pytest.raises(jwt.MissingRequiredClaimError):
+        oidc.verify_id_token(p, _work_token(xms_edov=True, iss=None), nonce="the-nonce")
+    with pytest.raises(ValueError, match="nonce"):
+        oidc.verify_id_token(p, _work_token(xms_edov=True), nonce="another-nonce")
+
+
+def test_allow_list_only_narrows_which_tenants_may_sign_in(common, monkeypatch):
+    monkeypatch.setenv(
+        "AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS", f" {MS_WORK_TENANT.upper()} , {MS_OTHER_TENANT},"
+    )
+    p = oidc.provider("microsoft")
+    assert p.allowed_tenants == frozenset({MS_WORK_TENANT, MS_OTHER_TENANT})
+    # The list narrows; it is not trust. Every admitted address is still proven.
+    assert p.require_email_verified is True and p.pinned is False
+    assert oidc.verify_id_token(p, _work_token(xms_edov=True), nonce="the-nonce")
+    assert oidc.verify_id_token(p, _work_token(MS_OTHER_TENANT, xms_edov=True), nonce="the-nonce")
+    # A listed tenant still needs xms_edov: otherwise either listed tenant's administrator could put
+    # the other's addresses on an account.
+    with pytest.raises(ValueError, match="domain is not verified"):
+        oidc.verify_id_token(p, _work_token(), nonce="the-nonce")
+    # A listed tenant's id with another tenant's issuer is refused, whatever the list says.
+    with pytest.raises(ValueError, match="issuer does not match"):
+        oidc.verify_id_token(
+            p, _work_token(xms_edov=True, iss=_issuer(MS_OTHER_TENANT)), nonce="the-nonce"
+        )
+    # Anyone else is refused, a verified domain included, and personal accounts unless listed.
+    with pytest.raises(ValueError, match="not in AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS"):
+        oidc.verify_id_token(
+            p, _work_token("33333333-3333-3333-3333-333333333333", xms_edov=True), nonce="the-nonce"
+        )
+    with pytest.raises(ValueError, match="not in AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS"):
+        oidc.verify_id_token(p, _personal_token(), nonce="the-nonce")
+
+
+def test_allow_list_admits_personal_accounts_when_consumers_is_listed(common, monkeypatch):
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS", f"Consumers,{MS_WORK_TENANT}")
+    p = oidc.provider("microsoft")
+    assert MS_PERSONAL_TENANT in p.allowed_tenants
+    identity = oidc.verify_id_token(p, _personal_token(), nonce="the-nonce")
+    assert identity.subject == "ms-personal-sub"
+
+
+@pytest.mark.parametrize(
+    "tenant, allowed",
+    [
+        ("common", "acme.onmicrosoft.com"),  # a domain, not a tenant id
+        ("common", "common"),
+        ("common", " , "),  # names nothing
+        (MS_TENANT, MS_WORK_TENANT),  # only meaningful with `common`
+        ("consumers", MS_WORK_TENANT),
+    ],
+)
+def test_a_bad_allow_list_hides_microsoft(common, monkeypatch, caplog, tenant, allowed):
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_TENANT", tenant)
+    monkeypatch.setenv("AGAMI_OIDC_MICROSOFT_ALLOWED_TENANTS", allowed)
+    with pytest.raises(ValueError):
+        oidc.provider("microsoft")
+    assert "microsoft" not in oidc.available_providers()
+    assert "sign-in provider microsoft is misconfigured and hidden" in caplog.text
+
+
+def test_microsoft_asks_which_account_and_google_does_not(common):
+    def prompt(key):
+        url = oidc.authorize_url(oidc.provider(key), state="s", nonce="n", redirect_uri=REDIRECT)
+        return parse_qs(urlparse(url).query).get("prompt")
+
+    assert prompt("microsoft") == ["select_account"]
+    assert prompt("google") is None
+
+
+def test_admin_microsoft_login_is_refused_on_common(common, monkeypatch):
+    _seed_admin(common, monkeypatch, provider="microsoft")
+    c = _client()
+    r = c.get("/admin/oidc/start", params={"provider": "microsoft"}, follow_redirects=False)
+    assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+
+
+def _connector_callback(c: TestClient, monkeypatch, make_token) -> "object":
+    r = c.get(
+        "/oauth/oidc/start",
+        params={
+            "provider": "microsoft",
+            "client_id": CLIENT_ID,
+            "redirect_uri": REDIRECT,
+            "code_challenge": CHALLENGE,
+            "state": "client-xyz",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    state, nonce = q["state"][0], q["nonce"][0]
+    monkeypatch.setattr(oidc, "exchange_code", lambda p, *, code, redirect_uri: make_token(nonce))
+    return c.get(
+        "/oauth/oidc/callback", params={"code": "idp-code", "state": state}, follow_redirects=False
+    )
+
+
+def test_common_callback_refuses_an_unproven_work_account_logs_why_and_creates_no_user(
+    common, monkeypatch, caplog
+):
+    monkeypatch.setenv("AGAMI_PUBLIC_SIGNUP", "true")
+    cb = _connector_callback(
+        _client(),
+        monkeypatch,
+        lambda nonce: _work_token(nonce=nonce, email="stranger@example.com"),
+    )
+    _assert_refused_to_client(cb)
+    s = Store.from_env()
+    assert user_store.get_user_by_email(s, "stranger@example.com") is None
+    s.close()
+    logged = [r.getMessage() for r in caplog.records if "oidc sign-in refused" in r.getMessage()]
+    assert logged == [
+        "oidc sign-in refused (microsoft): work account's email domain is not verified by its "
+        "tenant (xms_edov)"
+    ]
+    assert "stranger@example.com" not in logged[0]  # the reason names a check, never a claim
+
+
+def test_common_callback_signs_up_a_proven_work_account(common, monkeypatch):
+    monkeypatch.setenv("AGAMI_PUBLIC_SIGNUP", "true")
+    cb = _connector_callback(
+        _client(),
+        monkeypatch,
+        lambda nonce: _work_token(nonce=nonce, email="newbie@example.com", xms_edov=True),
+    )
+    assert cb.status_code == 302 and "code=" in cb.headers["location"]
+    s = Store.from_env()
+    row = user_store.get_user_by_email(s, "newbie@example.com")
+    s.close()
+    assert row["oidc_provider"] == "microsoft" and row["oidc_subject"] == "ms-work-sub"
+
+
+def test_callback_logs_only_the_class_of_an_exchange_failure(common, monkeypatch, caplog):
+    def boom(nonce):
+        raise httpx.HTTPStatusError(
+            "400 for https://login.example.com/token?secret=leak", request=None, response=None
+        )
+
+    cb = _connector_callback(_client(), monkeypatch, boom)
+    # An unreachable provider is not a refusal of the person: the client is told it was unavailable.
+    assert cb.status_code == 302
+    q = parse_qs(urlparse(cb.headers["location"]).query)
+    assert q["error"] == ["temporarily_unavailable"] and q["state"] == ["client-xyz"]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "oidc sign-in refused (microsoft): HTTPStatusError" in text and "leak" not in text
+
+
+def test_callback_logs_only_the_class_of_a_signing_key_lookup_failure(common, monkeypatch, caplog):
+    # PyJWT's message here quotes the token's `kid`, which the sender chose.
+    class _NoKey:
+        def __init__(self, uri):
+            pass
+
+        def get_signing_key_from_jwt(self, token):
+            raise jwt.PyJWKClientError('Unable to find a signing key that matches: "attacker-text"')
+
+    monkeypatch.setattr(jwt, "PyJWKClient", _NoKey)
+    oidc._jwks_clients.clear()
+    cb = _connector_callback(_client(), monkeypatch, lambda nonce: _work_token(nonce=nonce))
+    _assert_refused_to_client(cb)
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "oidc sign-in refused (microsoft): PyJWKClientError" in text
+    assert "attacker-text" not in text
+
+
+def test_a_sign_in_declined_at_the_provider_goes_back_to_the_client(env):
+    # Clicking "Deny" at the provider, or being turned away there, returns with an error and no code.
+    c = _client()
+    state, _ = _start_and_capture(c)
+    cb = c.get(
+        "/oauth/oidc/callback",
+        params={"error": "access_denied", "state": state},
+        follow_redirects=False,
+    )
+    _assert_refused_to_client(cb)
+
+
+def test_a_refusal_is_never_sent_to_a_redirect_the_allow_list_dropped(env, monkeypatch):
+    # The refusal redirect is only for a redirect still allowed in this request; otherwise the bare
+    # error body, as before.
+    c = _client()
+    state, nonce = _start_and_capture(c)
+    monkeypatch.setattr(oauth_server, "_client_redirect_allowed", lambda *a, **k: False)
+    cb = c.get(
+        "/oauth/oidc/callback", params={"error": "access_denied", "state": state}, follow_redirects=False
+    )
+    assert cb.status_code == 400 and "location" not in cb.headers
+
+
+@pytest.mark.parametrize("provider_error", ["temporarily_unavailable", "server_error"])
+def test_a_provider_outage_on_the_callback_is_not_a_refusal(env, provider_error):
+    c = _client()
+    state, _ = _start_and_capture(c)
+    cb = c.get(
+        "/oauth/oidc/callback",
+        params={"error": provider_error, "state": state},
+        follow_redirects=False,
+    )
+    assert cb.status_code == 302
+    q = parse_qs(urlparse(cb.headers["location"]).query)
+    assert q["error"] == ["temporarily_unavailable"] and q["state"] == ["client-xyz"]
+
+
+def test_a_redirect_with_its_own_query_keeps_it_and_gets_ours_as_separate_parameters():
+    # The allow-list admits a redirect with a query string; ours must arrive as their own parameters.
+    q_redirect = REDIRECT + "?tenant=demo"
+    refused = oauth_server._refuse_to_client(
+        {"redirect_uri": q_redirect, "client_state": "s1"}, "this account is not authorized"
+    )
+    q = parse_qs(urlparse(refused.headers["location"]).query)
+    assert q["tenant"] == ["demo"] and q["error"] == ["access_denied"] and q["state"] == ["s1"]
+    assert oauth_server._with_query(REDIRECT, "code=c") == REDIRECT + "?code=c"
+    assert oauth_server._with_query(q_redirect, "code=c") == q_redirect + "&code=c"
+
+
+# --- a refreshed id token: no nonce, bound to the account's subject -------------
+#
+# An id token from a refresh-token grant carries no sign-in nonce. `verify_refreshed_id_token` makes
+# every other check `verify_id_token` makes and requires the subject the account is bound to instead.
+
+
+def _refreshed(**overrides) -> str:
+    """A Google id token as a refresh grant returns it: no nonce."""
+    claims = {"iss": ISSUER, "aud": CLIENT_ID, "exp": 9_999_999_999, "sub": "google-sub-123"}
+    claims |= {"email": "you@example.com", "email_verified": True, **overrides}
+    claims = {k: v for k, v in claims.items() if v is not None}  # None drops a claim
+    return jwt.encode(claims, _PRIV_PEM, algorithm="RS256", headers={"kid": "test"})
+
+
+def test_refreshed_id_token_verifies_without_a_nonce(env):
+    identity = oidc.verify_refreshed_id_token(
+        oidc.provider("google"), _refreshed(), subject="google-sub-123"
+    )
+    assert identity == Identity(email="you@example.com", subject="google-sub-123")
+
+
+def test_refreshed_id_token_ignores_a_nonce_it_happens_to_carry(env):
+    # The original nonce is not known at refresh time, so one present is neither required nor read.
+    p = oidc.provider("google")
+    assert oidc.verify_refreshed_id_token(p, _refreshed(nonce="x"), subject="google-sub-123")
+
+
+@pytest.mark.parametrize("subject", ["someone-else", "GOOGLE-SUB-123", "google-sub-123 ", "", "  "])
+def test_refreshed_id_token_for_another_subject_is_refused(env, subject):
+    with pytest.raises(ValueError, match="different account|no bound subject"):
+        oidc.verify_refreshed_id_token(oidc.provider("google"), _refreshed(), subject=subject)
+
+
+@pytest.mark.parametrize(
+    "bad, error",
+    [
+        ({"aud": "someone-else"}, jwt.InvalidAudienceError),
+        ({"iss": "https://evil.example.com"}, jwt.InvalidIssuerError),
+        ({"exp": 1}, jwt.ExpiredSignatureError),
+        ({"exp": None}, jwt.MissingRequiredClaimError),
+        ({"sub": None}, jwt.MissingRequiredClaimError),
+        ({"email_verified": False}, ValueError),
+        ({"email": None}, ValueError),
+    ],
+)
+def test_refreshed_id_token_keeps_the_sign_in_checks(env, bad, error):
+    with pytest.raises(error):
+        oidc.verify_refreshed_id_token(
+            oidc.provider("google"), _refreshed(**bad), subject="google-sub-123"
+        )
+
+
+def test_refreshed_id_token_signed_by_another_key_is_refused(env):
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    claims = {"iss": ISSUER, "aud": CLIENT_ID, "exp": 9_999_999_999, "sub": "google-sub-123"}
+    forged = jwt.encode(
+        {**claims, "email": "you@example.com", "email_verified": True}, other, "RS256"
+    )
+    with pytest.raises(jwt.InvalidSignatureError):
+        oidc.verify_refreshed_id_token(oidc.provider("google"), forged, subject="google-sub-123")
+
+
+def test_sign_in_still_requires_the_nonce(env):
+    # The refresh path must not have loosened sign-in: a nonce-less token is refused there.
+    with pytest.raises(jwt.MissingRequiredClaimError):
+        oidc.verify_id_token(oidc.provider("google"), _refreshed(), nonce="the-nonce")
+
+
+def test_refreshed_id_token_on_common_keeps_the_tenant_checks(common):
+    p = oidc.provider("microsoft")
+    good = _work_token(xms_edov=True, nonce=None)
+    assert oidc.verify_refreshed_id_token(p, good, subject="ms-work-sub").subject == "ms-work-sub"
+    assert oidc.verify_refreshed_id_token(p, _personal_token(nonce=None), subject="ms-personal-sub")
+    with pytest.raises(ValueError, match="domain is not verified"):
+        oidc.verify_refreshed_id_token(p, _work_token(nonce=None), subject="ms-work-sub")
+    with pytest.raises(ValueError, match="issuer does not match"):
+        oidc.verify_refreshed_id_token(
+            p,
+            _work_token(xms_edov=True, nonce=None, iss=_issuer(MS_OTHER_TENANT)),
+            subject="ms-work-sub",
+        )
+    with pytest.raises(ValueError, match="different account"):
+        oidc.verify_refreshed_id_token(p, good, subject="ms-personal-sub")
+
+
+def test_refreshed_id_token_on_consumers_refuses_a_work_tenant(consumers):
+    p = oidc.provider("microsoft")
+    assert oidc.verify_refreshed_id_token(p, _personal_token(nonce=None), subject="ms-personal-sub")
+    with pytest.raises(ValueError, match="not a personal Microsoft account"):
+        oidc.verify_refreshed_id_token(
+            p, _personal_token(nonce=None, tid=MS_WORK_TENANT), subject="ms-personal-sub"
+        )
