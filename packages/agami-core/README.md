@@ -38,6 +38,27 @@ pip install 'agami-core[server]'  # + the networked HTTP MCP server (see below)
 
 From a checkout, swap in the editable path — `pip install -e 'packages/agami-core[model]'`.
 
+Each database driver is an extra named for its database type: `postgres`, `redshift`, `mysql`,
+`snowflake`, `bigquery`, `duckdb`, `sqlserver`, `oracle`, `databricks`, `trino` (SQLite needs none,
+and `sqlite` is an empty extra so a launcher can name it like the others):
+
+```bash
+pip install 'agami-core[model,postgres]'
+```
+
+## Run the stdio MCP server with uvx
+
+The `agami-core` command starts the local stdio MCP server. With uvx there is nothing to install
+first, but the environment uvx builds holds only what the command names, so name your database's
+driver extra in the same `--with`:
+
+```bash
+uvx --with 'agami-core[model,postgres]' agami-core
+```
+
+That is the command the MCP registry listing runs, with the database type you pick. A driver can't
+be added to that environment later with `pip install`; change the `--with` instead.
+
 ## Importing the library
 
 The top-level names — `semantic_model`, `mcp_harness`, `execute_sql`, `agami_paths` — are a

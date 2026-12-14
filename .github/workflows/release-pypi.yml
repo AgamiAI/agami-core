@@ -65,3 +65,38 @@ jobs:
       - name: Publish to PyPI
         if: github.event_name == 'release'
         uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+
+  # The MCPB bundle that lists agami-core as a local stdio server (Smithery, Claude Desktop). It pins
+  # agami-core to this release on PyPI, so it is built and attached only after that publish succeeds,
+  # and never on a dispatch (a TestPyPI run has no release to attach to). Publishing the attached file
+  # to Smithery is a separate, deliberate step: `smithery mcp publish <file> -n <namespace>/<server>`.
+  mcpb-bundle:
+    name: build + attach the MCPB bundle
+    needs: publish
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # `gh release upload` adds the bundle to this release's assets
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      # The build refuses a manifest whose version differs from pyproject, and the official MCPB
+      # tooling then checks the manifest against the spec and the entry point against the tree.
+      - name: Build and validate the bundle
+        run: |
+          python dev/build_mcpb.py --out-dir dist-mcpb --stage mcpb-stage
+          npx --yes @anthropic-ai/mcpb@2.1.2 validate mcpb-stage/manifest.json
+          npx --yes @anthropic-ai/mcpb@2.1.2 info dist-mcpb/*.mcpb
+
+      - name: Attach the bundle to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist-mcpb/*.mcpb --clobber

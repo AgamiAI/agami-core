@@ -154,7 +154,7 @@ def serve() -> int:
 
 def main() -> int:
     """Console-script entry (`agami-core`), so a registry client can launch the server with
-    `uvx --from "agami-core[model]" agami-core` instead of locating an interpreter first."""
+    `uvx --with "agami-core[model,postgres]" agami-core` instead of locating an interpreter first."""
     try:
         return serve()
     except KeyboardInterrupt:

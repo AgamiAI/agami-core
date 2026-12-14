@@ -364,3 +364,24 @@ def test_mcp_receipt_equals_shared_assembler(monkeypatch, tmp_path):
 
 # save_correction is no longer an MCP tool (it's a skill operation, off both transports), so its
 # MCP-tool tests were removed. The curate engine it used is still covered by tests/test_semantic_model_curate.py.
+
+
+def test_the_console_script_entry_returns_0_when_stdin_closes(monkeypatch, tmp_path):
+    """`agami-core` (the console script) runs `main()` in-process; an empty stdin is a clean exit."""
+    import io
+
+    import mcp_harness
+
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert mcp_harness.main() == 0
+
+
+def test_the_console_script_entry_treats_ctrl_c_as_a_clean_exit(monkeypatch):
+    import mcp_harness
+
+    def interrupted() -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mcp_harness, "serve", interrupted)
+    assert mcp_harness.main() == 0

@@ -1,35 +1,49 @@
-"""The MCP registry manifests launch a command the package actually installs.
+"""The MCP registry manifests launch a command the package actually installs, with a driver.
 
-server.json and smithery.yaml start the stdio server as `agami-core` (via uvx). If the console
-script, the module function it points at, the registry name or the manifest versions drift apart,
-every registry listing breaks at install time, after the listing is already public.
+server.json (the official MCP registry) starts the stdio server as `agami-core` through uvx, and
+mcpb/manifest.json (the MCPB bundle Smithery and Claude Desktop install) starts it through
+`uv run`. If the console script, the registry name, the versions or the driver extras drift apart,
+every listing breaks at install time, after the listing is already public.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
+import zipfile
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = REPO_ROOT / "packages" / "agami-core"
 PYPROJECT = PACKAGE / "pyproject.toml"
+MANIFEST = REPO_ROOT / "mcpb" / "manifest.json"
+
+sys.path.insert(0, str(REPO_ROOT / "dev"))
+import build_mcpb  # noqa: E402
 
 # The official registry name. It is permanent once published, and it decides how the publisher
-# proves ownership: `ai.agami/...` needs a DNS TXT record on agami.ai, `io.github.agamiai/...`
-# needs only a GitHub sign-in as an AgamiAI org member. Changing it is this line, plus the two
-# places the registry itself reads it from (server.json `name` and the PyPI README's `mcp-name`
-# marker), which the tests below hold to it.
+# proves ownership: `ai.agami/...` needs a DNS TXT record on agami.ai. Changing it is this line,
+# plus the two places the registry itself reads it from (server.json `name` and the PyPI README's
+# `mcp-name` marker), which the tests below hold to it.
 REGISTRY_NAME = "ai.agami/agami-core"
 
-# A launch command pins the release the manifest names, with the extra the server needs to load a
-# semantic model. `--with`, not `--from`: a registry client appends `<identifier>==<version>` after
-# the runtime arguments, and `uvx --from X agami-core==1.2.3` reads that as an executable name.
-LAUNCH_FROM = "agami-core[model]=={version}"
+# The uvx argument: the model extra plus the user's database driver, and NO version. A registry
+# client appends `<identifier>==<version>` after the runtime arguments, which pins the release; a
+# version here would be one more line a release PR has to change, and ci.yml would then no longer
+# read that PR as release-only. `--with`, not `--from`: `uvx --from X agami-core==1.2.3` reads the
+# appended spec as an executable name.
+LAUNCH_WITH = "agami-core[model,{database}]"
 
 
 def _server_json() -> dict:
     return json.loads((REPO_ROOT / "server.json").read_text())
+
+
+def _manifest() -> dict:
+    return json.loads(MANIFEST.read_text())
 
 
 def _pyproject_field(table: str, key: str) -> str:
@@ -43,9 +57,8 @@ def _pyproject_field(table: str, key: str) -> str:
     return value.group(1)
 
 
-def _version(text: str) -> tuple[int, int, int]:
-    major, minor, patch = (int(part) for part in text.split("."))
-    return major, minor, patch
+def _driver_extras() -> list[str]:
+    return build_mcpb.driver_extras(PYPROJECT.read_text())
 
 
 def test_console_script_points_at_the_stdio_server():
@@ -70,34 +83,108 @@ def test_pypi_readme_claims_the_registry_name():
     )
 
 
-def test_server_json_pins_this_release_or_the_next():
-    # The command first reaches PyPI in the release after it merges, so between that merge and the
-    # release PR the manifest is one patch ahead of pyproject. Any further drift means a release
-    # went out without its manifest: bump server.json and smithery.yaml with the version strings.
-    manifest = _server_json()
-    package = manifest["packages"][0]
-    current = _version(_pyproject_field("project", "version"))
-    pinned = _version(manifest["version"])
-    assert pinned in (current, (current[0], current[1], current[2] + 1)), (
-        f"server.json pins {manifest['version']} but pyproject is at {'.'.join(map(str, current))}"
-    )
+def test_every_manifest_is_at_the_package_version():
+    # Exactly, not "this release or the next": the release PR bumps these with the other version
+    # strings, and ci.yml's "release versions agree" step fails a release that skipped one.
+    version = _pyproject_field("project", "version")
+    server = _server_json()
+    assert server["version"] == version
+    assert [p["version"] for p in server["packages"]] == [version]
+    assert _manifest()["version"] == version
+
+
+def test_server_json_installs_the_package_with_a_driver_the_user_picks():
+    package = _server_json()["packages"][0]
     assert package["identifier"] == _pyproject_field("project", "name")
-    assert package["version"] == manifest["version"]
-    with_arg = [a["value"] for a in package["runtimeArguments"] if a["name"] == "--with"]
-    assert with_arg == [LAUNCH_FROM.format(version=manifest["version"])]
-    assert not [a for a in package["runtimeArguments"] if a["name"] == "--from"]
-    # The registry caps the description at 100 characters and rejects the publish otherwise.
-    assert len(manifest["description"]) <= 100
-
-
-def test_smithery_launches_the_same_pinned_command():
-    version = _server_json()["version"]
-    text = (REPO_ROOT / "smithery.yaml").read_text()
-    assert "command: 'uvx'" in text
-    assert (
-        f"args: ['--with', '{LAUNCH_FROM.format(version=version)}', 'agami-core=={version}']"
-        in text
+    assert package["runtimeHint"] == "uvx"
+    (arg,) = package["runtimeArguments"]
+    assert (arg["type"], arg["name"], arg["value"]) == ("named", "--with", LAUNCH_WITH)
+    database = arg["variables"]["database"]
+    assert database["choices"] == _driver_extras()
+    assert database["default"] in database["choices"]
+    assert not re.search(r"\d+\.\d+\.\d+", json.dumps(package["runtimeArguments"])), (
+        "a pinned version in an argument makes the release PR change a non-version line"
     )
+
+
+def test_server_json_description_fits_the_registry_cap():
+    # The registry caps the description at 100 characters and rejects the publish otherwise.
+    assert len(_server_json()["description"]) <= 100
+
+
+def test_every_driver_the_executor_names_is_an_extra():
+    # A driver_missing message names the extra to launch with, so it has to exist.
+    source = (PACKAGE / "src" / "execute_sql.py").read_text()
+    named = set(re.findall(r'_driver_missing\("[^"]+", "[^"]+", "([a-z]+)"\)', source))
+    assert named, "found no _driver_missing call: this test is reading the wrong file"
+    assert named <= set(_driver_extras()), named - set(_driver_extras())
+
+
+def test_the_bundle_runs_the_entry_point_with_the_chosen_driver():
+    manifest = _manifest()
+    server = manifest["server"]
+    assert server["type"] == "uv"
+    assert (REPO_ROOT / "mcpb" / server["entry_point"]).is_file()
+    args = server["mcp_config"]["args"]
+    assert args[:3] == ["run", "--directory", "${__dirname}"]
+    assert args[args.index("--extra") + 1] == "${user_config.database}"
+    assert args[-1] == server["entry_point"]
+    database = manifest["user_config"]["database"]
+    assert database["default"] in _driver_extras()
+    # MCPB has no choice list, so the description is the list; it must name every extra.
+    listed = re.search(r"One of: ([a-z, ]+)\.", database["description"]).group(1).split(", ")
+    assert listed == _driver_extras()
+
+
+def test_the_bundle_pins_this_release_and_every_driver_extra():
+    files = build_mcpb.bundle_files()
+    assert sorted(files) == ["icon.png", "manifest.json", "pyproject.toml", "src/server.py"]
+    version = _pyproject_field("project", "version")
+    pyproject = files["pyproject.toml"].decode()
+    assert f'dependencies = ["agami-core[model]=={version}"]' in pyproject
+    for extra in _driver_extras():
+        assert f'{extra} = ["agami-core[{extra}]=={version}"]' in pyproject
+
+
+def test_the_bundle_build_is_reproducible(tmp_path):
+    first = build_mcpb.write_bundle(build_mcpb.bundle_files(), tmp_path / "a" / "x.mcpb")
+    second = build_mcpb.write_bundle(build_mcpb.bundle_files(), tmp_path / "b" / "x.mcpb")
+    assert first.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(first) as archive:
+        assert archive.namelist() == sorted(archive.namelist())
+        assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
+
+
+def test_the_bundle_build_refuses_a_stale_manifest(tmp_path, monkeypatch):
+    stale = tmp_path / "mcpb"
+    (stale / "src").mkdir(parents=True)
+    (stale / "manifest.json").write_text(json.dumps({**_manifest(), "version": "0.0.1"}))
+    (stale / "src" / "server.py").write_text("")
+    monkeypatch.setattr(build_mcpb, "MCPB_DIR", stale)
+    with pytest.raises(SystemExit, match="bump it with the other version strings"):
+        build_mcpb.bundle_files()
+
+
+def test_the_bundle_cli_writes_the_archive_and_the_stage(tmp_path, capsys):
+    assert build_mcpb.main(["--out-dir", str(tmp_path / "out"), "--stage", str(tmp_path / "st")]) == 0
+    version = _pyproject_field("project", "version")
+    out = tmp_path / "out" / f"agami-core-{version}.mcpb"
+    assert capsys.readouterr().out.strip() == str(out)
+    assert (tmp_path / "st" / "manifest.json").read_bytes() == MANIFEST.read_bytes()
+    with zipfile.ZipFile(out) as archive:
+        assert archive.read("src/server.py") == (tmp_path / "st" / "src" / "server.py").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "text,message",
+    [
+        ("[tool]\nx = 1\n", r"no \[project\] table"),
+        ('[project]\nname = "x"\n', "has no version"),
+    ],
+)
+def test_the_bundle_build_names_a_broken_pyproject(text, message):
+    with pytest.raises(SystemExit, match=message):
+        build_mcpb.package_version(text)
 
 
 def test_glama_lists_maintainers():
