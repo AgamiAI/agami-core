@@ -1451,7 +1451,10 @@ def _distill_for_llm(text: str | None) -> str:
 # `mode="full"`, so a single tool result can't blow the context window.
 _AUTO_FULL_MAX_AREAS = 12  # <= this -> full
 _AUTO_SUMMARY_MAX_AREAS = 50  # <= this -> summary; above -> index
-_SCHEMA_CHAR_BUDGET = 60_000  # decoded len(json.dumps(...)) ceiling (~15K tokens)
+# Measured on the whole reply as sent, domain context included: a client that replaces a tool result
+# over ~50K characters with a short preview loses everything in it, so the reply has to be what fits,
+# not the part of it that was convenient to measure (#747).
+_SCHEMA_CHAR_BUDGET = 45_000
 _SCHEMA_MODE_DOWNGRADE = {"full": "summary", "summary": "index", "index": None}
 _LARGE_TABLE_ROWS = 1_000_000  # tables at/above this surface in `large_tables` in every mode
 
@@ -1910,6 +1913,50 @@ def _compact_other_joins(
             item["join_type"] = join_type
         compact.append(item)
     return kept, compact
+
+
+def _shorten_table_reply(
+    result: dict[str, Any], asked_groups: list[str], fits: "Callable[[dict[str, Any]], bool]"
+) -> None:
+    """Bring a table reply that would not arrive under the budget, least-needed detail first (#747).
+
+    Two things go, each leaving the call that brings it back:
+    1. How to join tables the caller didn't name; their names stay. A hub table (`user`) carries
+       hundreds of these, and a statement reads only tables that were named.
+    2. The column names of groups the caller didn't open, largest group first and only until the
+       reply fits; each keeps its description and a count.
+    Never shortened: columns sent in full, joins between the named tables, metrics, ambiguities and
+    domain rules. Losing one of those changes an answer without anyone seeing it."""
+    if fits(result):
+        return
+    result["truncated"] = True
+    shortened = []
+    joins = result.get("joins_to_other_tables")
+    if joins:
+        names: dict[str, list[str]] = {}
+        for j in joins:
+            far = f"{j['schema']}.{j['table']}" if j.get("schema") else j["table"]
+            if far not in names.setdefault(j["from"], []):
+                names[j["from"]].append(far)
+        result["joins_to_other_tables"] = [{"from": n, "tables": t} for n, t in names.items()]
+        shortened.append("`joins_to_other_tables` lists table names only: to join one, call again "
+                         "with it in `dataset_names` beside the table it joins.")
+    asked = {g.rsplit(".", 1)[-1] for g in asked_groups if isinstance(g, str)}
+    closed = sorted(
+        (g for t in (result.get("tables") or {}).values() if isinstance(t, dict)
+         for name, g in (t.get("column_groups") or {}).items() if name not in asked),
+        key=lambda g: len(json.dumps(g["columns"])), reverse=True)
+    counted = False
+    for g in closed:
+        if fits(result):
+            break
+        g["column_count"] = len(g.pop("columns"))
+        counted = True
+    if counted:
+        shortened.append("A column group with a `column_count` has columns not named here: open it "
+                         "with `column_groups` before using one, and never guess a name.")
+    shortened.append("Naming fewer tables per call returns more detail.")
+    result["next_action"] = "Response was shortened to fit the context budget. " + " ".join(shortened)
 
 
 def _bare_name(name: str) -> str:
@@ -2755,7 +2802,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
     select which metrics come back in full detail. The response echoes the `scope` it resolved.
 
     `mode="auto"` (default) picks verbosity by the IN-SCOPE subject-area count (full <=12, summary
-    <=50, index 51+); a hard ~60K-char budget then downgrades one rung at a time
+    <=50, index 51+); a hard 45K-char budget on the whole reply then downgrades one rung at a time
     (full→summary→index) even for an explicit `mode="full"`, setting `truncated=true`.
     `metric_index` (name->description for every described metric in scope, the rest counted) +
     `large_tables` are always present. Plus datasource.md / USER_MEMORY.md domain context, in the
@@ -2930,8 +2977,69 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
     # identical on every response is a thing to name, not to repeat.
     dialect = {"engine": engine, "rules_from": "list_datasources"} if engine else None
 
+    # What every reply ends with, whatever its tier; measured with it.
+    # The boundary the never-hide guarantee is relative to. A guarantee stated against a scope is
+    # only honest if the reader can see which scope they got.
+    tail: dict[str, Any] = {"scope": {"level": scope.level, "area": scope.area, "tables": list(scope.tables)}}
+    # What execute_sql must be sent back on a hosted deployment (#364).
+    tail["model_version"] = model_version
+
+    # The prose rides INSIDE the JSON, as `domain_context` (#477): it used to follow the object as
+    # text, which a client's JSON parser rejects ("Extra data"), so a reply offloaded to a file
+    # couldn't be read back as one document.
+    # Built before the tiers below, because it is part of the size they have to fit.
+    parts: list[str] = []
+    # Domain context = the human's datasource.md narrative + the model-DERIVED summary
+    # (subject areas, conventions, decoded glossary) assembled fresh from the structured model.
+    # Source (datasource.md / USER_MEMORY.md text) comes from the DB under the DB backend, files
+    # otherwise — so a DB-only deploy reads no files at runtime.
+    from semantic_model import org_draft as _OD
+
+    # Two-level context: the shared COMPANY block from the deployment record + this datasource's own
+    # narrative + derived summary. All the text is read on ONE DB connection (see _context_sources). No
+    # record ⇒ compose_org_context degrades to the single-level output, so a deployment without a record
+    # is unaffected.
+    # Below the overview, the domain context is cut to what the call in hand needs (#419). It used
+    # to be the same ~25K characters on every tier, a third of everything a run of real questions
+    # received, and a question makes several schema calls. What stays on every tier is the
+    # narrative (`datasource.md`): its rules change answers, and a conversation can reach SQL
+    # without ever making the overview call, so it cannot depend on the client having seen it.
+    # What is cut is decided by the arguments alone, never by a guess about what the client
+    # already holds: the subject-area listing, which only the overview needs, and the datasource
+    # glossary entries that name none of the tables in scope. The company glossary stays whole:
+    # its terms are business vocabulary, not table names. The pointer says where the rest is.
+    scoped = _scope_tables(org, scope)
+    domain_context = _OD.compose_org_context(
+        record,
+        [org],
+        company_narrative=company_md,
+        source_narratives=[org_md_raw],
+        # Never the area list: the overview's JSON carries it as `subject_areas`, and a scoped call
+        # doesn't need it. Counts, the narrative and the glossary are duplicated nowhere.
+        with_area_list=False,
+        glossary_tables=scoped,
+    )
+    if domain_context:
+        parts.append(f"## Domain context\n{domain_context}")
+        if scoped is not None:
+            parts.append(
+                "\nThis is the domain context for the tables in scope. Glossary terms for other "
+                "tables and the subject-area list come with `get_datasource_schema` called "
+                "without `area` or `dataset_names`."
+            )
+    user_mem = _distill_for_llm(user_md_raw)
+    if user_mem:
+        parts.append(f"\n## USER_MEMORY.md (cross-database preferences)\n{user_mem}")
+    if parts:
+        tail["domain_context"] = "\n".join(parts).strip()
+
+    def fits(reply: dict[str, Any]) -> bool:
+        sent = json.dumps({**reply, **tail}, separators=REPLY_SEPARATORS, default=str)
+        return len(sent) <= _SCHEMA_CHAR_BUDGET
+
     if scope.level == "table":
-        # Explicit table scope — full detail for the named tables, no budget downgrade. Build the
+        # Explicit table scope — full detail for the named tables, shortened only by
+        # `_shorten_table_reply` once it would not arrive. Build the
         # O(1) name→table index so this resolves each table by lookup, not a per-table rescan
         # (scalability-audit finding P12).
         tindex = L.build_table_index(org)
@@ -3001,6 +3109,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
             result["prompt_examples"] = pointer
         if dialect:
             result["dialect"] = dialect
+        _shorten_table_reply(result, args.get("column_groups") or [], fits)
     else:
         # Sized by the areas IN SCOPE, not by the whole datasource. The ladder and the budget are
         # unchanged (both out of this spec's scope); what changes is the count fed to the selector,
@@ -3024,7 +3133,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 result["prompt_examples"] = pointer
             if dialect:
                 result["dialect"] = dialect
-            if len(json.dumps(result, default=str)) <= _SCHEMA_CHAR_BUDGET:
+            if fits(result):
                 break
             nxt = _SCHEMA_MODE_DOWNGRADE[mode]
             if nxt is None:
@@ -3055,59 +3164,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
         for i, entry in enumerate(unknown_metrics):
             searched = entry.get("did_you_mean", []) if i < _SUGGESTED_MISSES else None
             _note_miss("metric", entry["name"], searched)
-    # The boundary the never-hide guarantee is relative to. A guarantee stated against a scope is
-    # only honest if the reader can see which scope they got.
-    result["scope"] = {"level": scope.level, "area": scope.area, "tables": list(scope.tables)}
-    # What execute_sql must be sent back on a hosted deployment (#364).
-    result["model_version"] = model_version
-
-    # The prose rides INSIDE the JSON, as `domain_context` (#477): it used to follow the object as
-    # text, which a client's JSON parser rejects ("Extra data"), so a reply offloaded to a file
-    # couldn't be read back as one document.
-    parts: list[str] = []
-    # Domain context = the human's datasource.md narrative + the model-DERIVED summary
-    # (subject areas, conventions, decoded glossary) assembled fresh from the structured model.
-    # Source (datasource.md / USER_MEMORY.md text) comes from the DB under the DB backend, files
-    # otherwise — so a DB-only deploy reads no files at runtime.
-    from semantic_model import org_draft as _OD
-
-    # Two-level context: the shared COMPANY block from the deployment record + this datasource's own
-    # narrative + derived summary. All the text is read on ONE DB connection (see _context_sources). No
-    # record ⇒ compose_org_context degrades to the single-level output, so a deployment without a record
-    # is unaffected.
-    # Below the overview, the domain context is cut to what the call in hand needs (#419). It used
-    # to be the same ~25K characters on every tier, a third of everything a run of real questions
-    # received, and a question makes several schema calls. What stays on every tier is the
-    # narrative (`datasource.md`): its rules change answers, and a conversation can reach SQL
-    # without ever making the overview call, so it cannot depend on the client having seen it.
-    # What is cut is decided by the arguments alone, never by a guess about what the client
-    # already holds: the subject-area listing, which only the overview needs, and the datasource
-    # glossary entries that name none of the tables in scope. The company glossary stays whole:
-    # its terms are business vocabulary, not table names. The pointer says where the rest is.
-    scoped = _scope_tables(org, scope)
-    domain_context = _OD.compose_org_context(
-        record,
-        [org],
-        company_narrative=company_md,
-        source_narratives=[org_md_raw],
-        # Only the overview lists the areas, and there only when its JSON does not already carry
-        # them as `subject_areas`. Counts, the narrative and the glossary are duplicated nowhere.
-        with_area_list=scoped is None and "subject_areas" not in result,
-        glossary_tables=scoped,
-    )
-    if domain_context:
-        parts.append(f"## Domain context\n{domain_context}")
-        if scoped is not None:
-            parts.append(
-                "\nThis is the domain context for the tables in scope. Glossary terms for other "
-                "tables and the subject-area list come with `get_datasource_schema` called "
-                "without `area` or `dataset_names`."
-            )
-    user_mem = _distill_for_llm(user_md_raw)
-    if user_mem:
-        parts.append(f"\n## USER_MEMORY.md (cross-database preferences)\n{user_mem}")
-    if parts:
-        result["domain_context"] = "\n".join(parts).strip()
+    result.update(tail)
     return json.dumps(result, separators=REPLY_SEPARATORS, default=str)
 
 
