@@ -12,6 +12,31 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
+  `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
+  directory requires a title and a read or write hint on every tool; ChatGPT's app directory
+  requires all three hints as explicit booleans. The four core tools carry plain titles (for
+  example, "Run read-only SQL") and state `openWorldHint: false`, since each reads only the
+  configured datasource or its semantic model. A tool registered without a title gets its name as
+  a sentence, keeping any capitals in it (`get_SQL_examples` lists as "Get SQL examples"). The
+  title is set on the tool itself (`Tool.title`, where the current spec puts it) and in its
+  annotations, on both servers. A tool that claims nothing now states the spec's defaults
+  (`readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`) instead of stating
+  nothing, which is the caution a client already applied. `register()` and
+  `create_app(extra_tools=...)` take two new opt-in flags, `destructive=False` for a write that
+  only adds and `open_world=False` for a tool confined to the configured datasource, and a
+  `title`. Like `read_only`, each flag must be a bool, and a title must be a string.
+
+  **Breaking for anything reading `tool_annotations` directly.** It used to return `None` for a
+  tool without `read_only`, and a two-key dict (`readOnlyHint`, `destructiveHint`) for one with it.
+  It now always returns all three hints, plus `title` when called with the tool's name. A caller
+  that relied on `None` for a write tool, or on the two-key dict, needs updating. Tools registered
+  through `register()` or `extra_tools` should declare `open_world` and `destructive` where they
+  apply; until they do, they list as destructive and open-world. Per CONTRIBUTING's semver table,
+  the release that ships this is a major bump.
+
 ### Security
 
 - **SQL on a DuckDB datasource can no longer read files or URLs.** DuckDB reads a path, a glob

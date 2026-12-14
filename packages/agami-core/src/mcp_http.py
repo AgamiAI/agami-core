@@ -82,6 +82,7 @@ from tools import (
     thread_id_is_required,
     tool_annotations,
     tool_description,
+    tool_title,
     typed_outcome_overrides,
 )
 
@@ -807,10 +808,9 @@ def build_server(
         instructions = f"{instructions}\n{extra_instructions}"
     server = Server(SERVER_NAME, version=server_version(), instructions=instructions)
 
-    def _annotations(meta: dict) -> mt.ToolAnnotations | None:
+    def _annotations(name: str, meta: dict) -> mt.ToolAnnotations:
         # Spec-shaped dict from the registry (see `tools.tool_annotations`), typed here for the SDK.
-        hints = tool_annotations(meta)
-        return mt.ToolAnnotations(**hints) if hints else None
+        return mt.ToolAnnotations(**tool_annotations(meta, name))
 
     def _described(names: list[str]) -> list:
         return [
@@ -821,7 +821,10 @@ def build_server(
                 name=name,
                 description=tool_description(name, registry[name]["description"]),
                 inputSchema=registry[name]["inputSchema"],
-                annotations=_annotations(registry[name]),
+                # The top-level title is what clients show; the annotation carries it too, for
+                # clients on the older spec that read only `annotations.title`.
+                title=tool_title(name, registry[name]),
+                annotations=_annotations(name, registry[name]),
             )
             for name in names
         ]
@@ -1126,8 +1129,13 @@ def create_app(
         # A non-bool here is a config value that leaked in as a string; `tool_annotations` would
         # already ignore it, but silently withholding the hint the consumer meant to set is a worse
         # failure than refusing at construction.
-        if "read_only" in meta and not isinstance(meta["read_only"], bool):
-            raise ValueError(f"extra tool {tool_name!r} read_only must be a bool")
+        for flag in ("read_only", "destructive", "open_world"):
+            if flag in meta and not isinstance(meta[flag], bool):
+                raise ValueError(f"extra tool {tool_name!r} {flag} must be a bool")
+        # A non-string title would be dropped for the name-as-sentence one, so the tool would list
+        # under a title its author never chose. `None` is the same as leaving the key out.
+        if meta.get("title") is not None and not isinstance(meta["title"], str):
+            raise ValueError(f"extra tool {tool_name!r} title must be a string")
         # Same reason, and a worse failure if ignored: a string "true" would leave a tool the consumer
         # meant to exempt declaring `org_id` and refused for every multi-org caller who omits it.
         if "org_free" in meta and not isinstance(meta["org_free"], bool):
