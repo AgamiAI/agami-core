@@ -12,6 +12,23 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Security
+
+- **SQL on a DuckDB datasource can no longer read files or URLs.** DuckDB reads a path, a glob
+  or a URL named in a statement, and `read_only=True` stops only writes to the database file, so
+  `execute_sql` could return the contents of a file on the machine it runs on, or fetch a URL,
+  when no semantic model was there to refuse the table. Two layers now stop it. The executor
+  opens every DuckDB connection with `enable_external_access` off and `lock_configuration` on, so
+  the only file DuckDB opens is the configured database and a statement cannot turn either
+  setting back with `SET`. The read-only gate refuses DuckDB's file and URL readers on every
+  engine (`read_csv*`, `read_json*`, `read_ndjson*`, `read_parquet`, `parquet_*`, `read_text`,
+  `read_blob`, `read_duckdb`, `glob`, `sniff_csv`, and the extension readers such as `read_xlsx`,
+  `st_read`, `delta_scan`, `iceberg_*` and the SQLite, Postgres and MySQL scanners), and a string,
+  or a quoted path or URL, standing where a table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`,
+  Spark's ``csv.`/path` ``). The same pass refuses Databricks `read_files` and its streaming
+  readers, Oracle `BFILENAME` and the SQLite shell's `readfile` / `writefile`. SQLite's scalar
+  `glob(pattern, text)` is refused with DuckDB's `glob`; write `text GLOB pattern` instead.
+
 ### Fixed
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP

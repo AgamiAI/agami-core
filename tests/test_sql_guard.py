@@ -636,6 +636,115 @@ def test_dialect_side_effect_rejection_names_the_function() -> None:
     assert refusal.remediation == _REMEDIATION["dangerous_function"]
 
 
+# File and URL readers. DuckDB's take a path, a glob or a URL and read it from the machine the
+# executor runs on; the extension readers and the Databricks / Oracle / SQLite entries do the same on
+# their engines. Each passed `check_read_only` before. The executor also opens DuckDB with external
+# access off (`tests/test_duckdb_file_reads.py`); this is the layer that names the call.
+REJECT_FILE_READER_FUNCTIONS = [
+    "SELECT a FROM read_csv('/path/secret.csv')",
+    "SELECT a FROM read_csv_auto('/path/secret.csv')",
+    "SELECT a FROM read_parquet('s3://bucket/data.parquet')",
+    "SELECT a FROM parquet_scan('/data/x.parquet')",
+    "SELECT a FROM parquet_metadata('/data/x.parquet')",
+    "SELECT a FROM parquet_schema('/data/x.parquet')",
+    "SELECT a FROM read_json('https://example.com/x.json')",
+    "SELECT a FROM read_json_auto('https://example.com/x.json')",
+    "SELECT a FROM read_json_objects('/data/x.json')",
+    "SELECT a FROM read_ndjson('/data/x.ndjson')",
+    "SELECT a FROM read_ndjson_auto('/data/x.ndjson')",
+    "SELECT content FROM read_text('/etc/hostname')",
+    "SELECT content FROM read_blob('/etc/hostname')",
+    "SELECT a FROM read_duckdb('/data/other.duckdb')",
+    "SELECT file FROM glob('/home/*')",
+    "SELECT columns FROM sniff_csv('/path/secret.csv')",
+    "SELECT a FROM READ_CSV ('/path/secret.csv')",
+    'SELECT a FROM "read_csv"(\'/path/secret.csv\')',
+    "SELECT a FROM main.read_text('/etc/hostname')",
+    "SELECT a FROM read_xlsx('/data/x.xlsx')",
+    "SELECT a FROM st_read('/data/x.shp')",
+    "SELECT a FROM delta_scan('s3://bucket/t')",
+    "SELECT a FROM iceberg_scan('s3://bucket/t')",
+    "SELECT a FROM sqlite_scan('/data/x.db', 't')",
+    "SELECT a FROM postgres_scan('host=db.example.com', 'public', 't')",
+    "SELECT a FROM mysql_query('m', 'SELECT 1')",
+    # Databricks: files and streams by path or URL.
+    "SELECT a FROM read_files('s3://bucket/path/')",
+    "SELECT a FROM read_kafka(bootstrapServers => 'kafka.example.com:9092')",
+    "SELECT a FROM cloud_files_state('s3://bucket/checkpoint')",
+    # Oracle: a locator for a file on the database server.
+    "SELECT TO_CLOB(BFILENAME('DATA_DIR', 'x.txt')) AS c FROM dual",
+    # SQLite shell fileio.
+    "SELECT readfile('/etc/hostname') AS c",
+]
+
+
+@pytest.mark.parametrize("sql", REJECT_FILE_READER_FUNCTIONS)
+def test_rejects_file_and_url_reader_functions(sql: str) -> None:
+    refusal = check_read_only(sql)
+    assert refusal is not None, f"file reader not blocked: {sql!r}"
+    assert refusal.remediation == _REMEDIATION["dangerous_function"], refusal
+
+
+# A file named where a table belongs. DuckDB reads `FROM 'x.csv'` and `FROM "/data/x.parquet"` as
+# files with no function call in sight; Spark reads csv.`/path` the same way.
+REJECT_FILE_AS_TABLE = [
+    "SELECT a FROM '/path/secret.csv'",
+    "SELECT a FROM 'https://example.com/x.parquet'",
+    "SELECT a FROM 's3://bucket/x.parquet' AS t",
+    "SELECT a FROM 'x.csv';",
+    "SELECT a FROM E'/etc/hostname'",
+    "SELECT a FROM $$/etc/hostname$$",
+    'SELECT a FROM "/path/secret.csv"',
+    'SELECT a FROM "data.csv"',
+    'SELECT a FROM "https://example.com/x.parquet"',
+    "SELECT a FROM t, '/path/secret.csv'",
+    "SELECT a FROM t JOIN '/path/secret.csv' s USING (a)",
+    "SELECT a FROM t JOIN u ON t.a = u.a, '/path/secret.csv'",
+    "SELECT a FROM t\nJOIN\n'/path/secret.csv' s ON true",
+    "SELECT a FROM (SELECT a FROM '/path/secret.csv') s",
+    "WITH c AS (FROM '/path/secret.csv') SELECT a FROM c",
+    "SELECT a FROM csv.`/tmp/x.csv`",
+    "SELECT a FROM parquet.`s3://bucket/x`",
+]
+
+
+@pytest.mark.parametrize("sql", REJECT_FILE_AS_TABLE)
+def test_rejects_a_file_named_as_a_table(sql: str) -> None:
+    refusal = check_read_only(sql)
+    assert refusal is not None, f"file used as a table not blocked: {sql!r}"
+    assert refusal.remediation == _REMEDIATION["file_target"], refusal
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A FROM that is not a clause, before a string.
+        "SELECT EXTRACT(YEAR FROM '2020-01-01'::date) AS y",
+        "SELECT TRIM(BOTH FROM ' x ') AS t",
+        "SELECT SUBSTRING(name FROM 2) AS s FROM t",
+        "SELECT a FROM t WHERE b IS DISTINCT FROM 'x'",
+        "SELECT a FROM t WHERE b IS NOT DISTINCT FROM '/x'",
+        # A comma that does not separate tables, before a string.
+        "SELECT a FROM t WHERE b IN ('a', 'b/c')",
+        "SELECT 'a/b' AS p, 'https://x' AS u FROM t",
+        "SELECT a FROM t GROUP BY a, 'x'",
+        "SELECT CONCAT('https://', host) AS u FROM t",
+        # A path in a predicate, and quoted names that are not paths.
+        "SELECT a FROM t JOIN u ON t.k = u.k WHERE u.p = '/data/x.csv'",
+        "SELECT a FROM t WHERE url LIKE 'https://%'",
+        'SELECT a FROM "my table"',
+        'SELECT a FROM "sales"."orders"',
+        "SELECT a FROM `proj.ds.tbl`",
+        'SELECT a AS "rev/day" FROM t',
+        # Columns sharing a reader's prefix.
+        "SELECT read_count, glob_pattern, parquet_size FROM t",
+        "SELECT a FROM t WHERE name GLOB 'a*'",
+    ],
+)
+def test_file_checks_do_not_refuse_their_neighbours(sql: str) -> None:
+    assert check_read_only(sql) is None, f"false positive: {sql!r} -> {check_read_only(sql)}"
+
+
 def over_length_payload() -> str:
     """SQL past the length cap. A function rather than a constant so the ~50KB string is built only
     by the tests that need it (here and the refusal-contract corpus), not at every import."""
