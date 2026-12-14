@@ -705,7 +705,21 @@ REJECT_FILE_AS_TABLE = [
     "WITH c AS (FROM '/path/secret.csv') SELECT a FROM c",
     "SELECT a FROM csv.`/tmp/x.csv`",
     "SELECT a FROM parquet.`s3://bucket/x`",
+    # The walk back to the clause steps over parentheses and quoted names.
+    "SELECT a FROM (SELECT b FROM u) s, '/path/secret.csv'",
+    "SELECT (SELECT 1) AS x FROM '/path/secret.csv'",
+    'SELECT a FROM t, "where", \'/path/secret.csv\'',
 ]
+
+
+def test_the_clause_walks_end_safely_with_nothing_to_find() -> None:
+    """With no SELECT or parenthesis before it, a FROM is a clause; with no clause word before it,
+    a comma separates nothing. Neither shape reaches the walks from a statement the gate admits,
+    which opens with SELECT or WITH, so the helpers are pinned directly."""
+    from sql_guard import _from_is_clause, _in_table_list
+
+    assert _from_is_clause("x FROM", len("x FROM")) is True
+    assert _in_table_list("x ,", 2, ()) is False
 
 
 @pytest.mark.parametrize("sql", REJECT_FILE_AS_TABLE)
