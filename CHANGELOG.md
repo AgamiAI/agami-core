@@ -12,6 +12,19 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **A question two datasources disagree about now asks** (#475). Each datasource declares its own
+  ambiguities, so one could say to ask what "revenue" means while another said to answer with
+  invoices, and whichever schema was opened first decided. On a server,
+  `get_datasource_schema` now reads what the organization's other datasources declare. A question they share is served as one entry that asks if
+  any of them asks, or if they would answer with different defaults. It lists every option, and names
+  the datasource for one that only another can answer. A question only another datasource says to ask
+  about comes back as a signpost to it. Datasources that agree answer as before, and nothing changes
+  for an organization with one datasource or on a local install. Names and labels match whatever their case, spaces,
+  hyphens or underscores. The note beside these questions now also says to describe what a figure
+  means and never name the datasource that holds it.
+
 ### Fixed
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP

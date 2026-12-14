@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -30,7 +31,10 @@ from semantic_model.models import (
     stored_identity,
     table_key,
 )
+from semantic_model.shared_ambiguities import parse_declared
 from store import Store
+
+_LOG = logging.getLogger(__name__)
 
 # The per-datasource model tables write_datasource clears before a re-seed (so a redeploy
 # reproduces the served model rather than appending duplicates / hitting PK conflicts). Must stay in
@@ -254,6 +258,26 @@ def model_engines(store: Store, org_id: str = DEFAULT_ORG) -> dict[str, str]:
         engines.discard(None)
         if len(engines) == 1:
             out[r["datasource"]] = engines.pop()
+    return out
+
+
+def declared_ambiguities(store: Store, org_id: str = DEFAULT_ORG) -> dict[str, list[Any]]:
+    """`{datasource: its declared ambiguities}` for the org's served datasources, in ONE query.
+
+    What a question means can be disputed between two datasources (#475), so a schema reply about one
+    has to know what the others declare. Decodes the doc, as `model_engines` does, rather than
+    loading a model per datasource. An entry that does not validate is skipped and logged: another
+    datasource's bad entry must not break this one's reply."""
+    out: dict[str, list[Any]] = {}
+    for r in store.query("SELECT datasource, doc FROM datasource_model WHERE org_id = ?", (org_id,)):
+        try:
+            doc = json.loads(r["doc"])
+        except (TypeError, ValueError):
+            _LOG.warning("unreadable model document for datasource %s", r["datasource"])
+            continue
+        entries = parse_declared(doc, r["datasource"])
+        if entries:
+            out[r["datasource"]] = entries
     return out
 
 
