@@ -60,7 +60,15 @@ def model(tmp_path, monkeypatch):
         column_groups=GROUPS,
         column_group_descriptions={g: f"the {g} columns" for g in GROUPS},
     )
-    tables = [hub, *(_table(t, ["hub_id"]) for t in ["near", *FAR])]
+    near = _table(
+        "near",
+        ["hub_id", *GROUPS["large"]],
+        column_groups={"large": GROUPS["large"]},
+        column_group_descriptions={"large": "the large columns"},
+    )
+    tables = [hub, near, *(_table(t, ["hub_id"]) for t in FAR)]
+    # One table of another schema, whose name alone would not say which.
+    tables[-1]["schema"] = "archive"
     for t in tables:
         write(area / "tables" / f"{t['name']}.yaml", t)
     edges = [
@@ -70,11 +78,12 @@ def model(tmp_path, monkeypatch):
             "to_table": "hub",
             "to_column": "id",
             "relationship": "many_to_one",
+            **({"from_schema": "archive", "to_schema": "public"} if t == FAR[-1] else {}),
         }
         for t in ["near", *FAR]
     ]
     write(area / "relationships.yaml", {"relationships": edges})
-    refs = [{"storage_connection": "c", "schema": "public", "table": t["name"]} for t in tables]
+    refs = [{"storage_connection": "c", "schema": t["schema"], "table": t["name"]} for t in tables]
     write(area / "subject_area.yaml", {"name": "sales", "description": "Sales", "tables": refs})
     write(
         root / "datasource.yaml",
@@ -85,7 +94,7 @@ def model(tmp_path, monkeypatch):
             "subject_areas": ["subject_areas/sales"],
         },
     )
-    (root / "datasource.md").write_text("Always exclude drafts. " * 40)
+    (root / "datasource.md").write_text("Always exclude drafts. " * 400)
     monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path))
     return root
 
@@ -122,7 +131,8 @@ def test_joins_nobody_asked_for_go_first_and_keep_their_names(model, monkeypatch
     short, full = json.loads(sent), json.loads(whole)
     assert len(sent) < len(whole)
     (listed,) = short["joins_to_other_tables"]
-    assert listed["from"] == "hub" and set(listed["tables"]) == set(FAR)
+    assert listed["from"] == "hub"
+    assert set(listed["tables"]) == {*FAR[:-1], f"archive.{FAR[-1]}"}
     assert short["truncated"] is True and "`dataset_names`" in short["next_action"]
     # Nothing else moved, and what a wrong answer would come from is all still there.
     for key in ("tables", "relationships", "metrics", "domain_context", "model_version"):
@@ -131,9 +141,9 @@ def test_joins_nobody_asked_for_go_first_and_keep_their_names(model, monkeypatch
 
 
 def test_then_the_largest_unopened_group_gives_up_its_names(model, monkeypatch):
-    _budget(monkeypatch, len(_raw(dataset_names=["hub", "near"])) - 1)
-    _budget(monkeypatch, len(_raw(dataset_names=["hub", "near"])) - 800)
-    sent = _raw(dataset_names=["hub", "near"])
+    _budget(monkeypatch, len(_raw(dataset_names=["hub"])) - 1)
+    _budget(monkeypatch, len(_raw(dataset_names=["hub"])) - 800)
+    sent = _raw(dataset_names=["hub"])
     reply = json.loads(sent)
     groups = reply["tables"]["hub"]["column_groups"]
     assert groups["large"] == {"description": "the large columns", "column_count": 30}
@@ -142,12 +152,37 @@ def test_then_the_largest_unopened_group_gives_up_its_names(model, monkeypatch):
     assert len(sent) <= tools._SCHEMA_CHAR_BUDGET + NOTICE
 
 
-def test_a_group_the_caller_opened_is_never_shortened(model, monkeypatch):
+def test_a_group_opened_on_one_table_is_kept_there_and_shortened_elsewhere(model, monkeypatch):
     _budget(monkeypatch, 10)
-    reply = json.loads(_raw(dataset_names=["hub"], column_groups=["hub.large"]))
-    groups = reply["tables"]["hub"]["column_groups"]
-    assert groups["large"]["columns"] == GROUPS["large"] and groups["small"]["column_count"] == 2
-    assert set(GROUPS["large"]) <= {c["name"] for c in reply["tables"]["hub"]["columns"]}
+    reply = json.loads(_raw(dataset_names=["hub", "near"], column_groups=["hub.large"]))
+    hub, near = reply["tables"]["hub"], reply["tables"]["near"]
+    assert hub["column_groups"]["large"]["columns"] == GROUPS["large"]
+    assert set(GROUPS["large"]) <= {c["name"] for c in hub["columns"]}
+    assert hub["column_groups"]["small"]["column_count"] == 2
+    assert near["column_groups"]["large"]["column_count"] == 30
+
+
+def test_a_reply_with_nothing_to_shorten_does_not_say_it_was(model, monkeypatch):
+    _budget(monkeypatch, 10)
+    (model / "subject_areas" / "sales" / "relationships.yaml").unlink()
+    reply = json.loads(_raw(dataset_names=[FAR[0]]))
+    assert "truncated" not in reply and "next_action" not in reply
+
+
+def test_an_area_call_names_its_tables_however_short_the_reply(model, monkeypatch):
+    """Its advice is to ask for a table by name, so it has to have named them."""
+    reply = json.loads(_raw(area="sales", mode="index"))
+    assert "tables" not in reply["subject_areas"][0], "asked for at its shortest, it stays so"
+    _budget(monkeypatch, len(json.dumps(reply)) + 500)
+    short = json.loads(_raw(area="sales", mode="full"))
+    assert short["mode"] == "index" and short["truncated"] is True
+    (area,) = short["subject_areas"]
+    assert {t["name"] for t in area["tables"]} == {"hub", "near", *FAR}
+    DatasourceSchemaResult.model_validate(short)
+    # Too wide to list even by name: the count still arrives.
+    _budget(monkeypatch, 10)
+    (area,) = json.loads(_raw(area="sales"))["subject_areas"]
+    assert "tables" not in area and area["table_count"] == 14
 
 
 def test_the_domain_context_counts_towards_an_overviews_size(model, monkeypatch):

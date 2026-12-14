@@ -145,8 +145,8 @@ class SubjectAreaSummary(_Contract):
     name: str
     description: str | None = None
     default_time_window: str | None = None
-    # `summary`/`full` carry the table list; `index` carries the count instead. Exactly one of
-    # these is present per mode, so both are optional here.
+    # `summary`/`full` carry the table list; `index` carries the count instead, with the tables
+    # by name alone when an `area` call was shortened to it.
     tables: list[SubjectAreaTable] = Field(default_factory=list)
     table_count: int | None = None
 

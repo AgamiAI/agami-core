@@ -18,7 +18,8 @@ below corresponds to one such version.
   characters with a short preview, and the model then answers without the schema it asked for.
   `get_datasource_schema` measured its 60,000-character budget before adding the domain context, and
   never measured a `dataset_names` reply at all. It now measures the whole reply against 45,000. An
-  overview steps down to a shorter mode as before. A table reply first lists joins to tables the
+  overview steps down to a shorter mode as before, and an `area` call still names the area's tables
+  in the shortest one. A table reply first lists joins to tables the
   call didn't name by table only, then replaces the column names of groups the call didn't open with
   a count, largest first, until it fits. It then says so in `truncated` and `next_action`, with the
   call that returns the rest. Columns sent in full, joins between the named tables, metrics,
