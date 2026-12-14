@@ -1561,6 +1561,11 @@ def _run_trino(creds: dict[str, str], sql: str) -> ExecResult:
     return result
 
 
+# Option names as DuckDB's configuration reference spells them. An older DuckDB that lacks one
+# refuses the connect, which surfaces as "DuckDB open failed" rather than a connection left open.
+_DUCKDB_LOCKED_CONFIG = {"enable_external_access": False, "lock_configuration": True}
+
+
 def _run_duckdb(creds: dict[str, str], sql: str) -> ExecResult:
     """Tier-3 path for DuckDB using the duckdb python module (file or in-memory)."""
     try:
@@ -1569,7 +1574,11 @@ def _run_duckdb(creds: dict[str, str], sql: str) -> ExecResult:
         raise _driver_missing("duckdb", "duckdb", "duckdb")
     path = creds.get("path") or creds.get("database") or ":memory:"
     try:
-        conn = duckdb.connect(path, read_only=True)
+        # DuckDB reads files and URLs from SQL (`read_csv('/any/path')`, `FROM 'https://…'`), and
+        # `read_only=True` only stops writes to the database file. With external access off, the
+        # one file DuckDB opens is the database named here. Locking the configuration stops a
+        # statement turning a setting back on with SET, so the gate does not rest on the guard alone.
+        conn = duckdb.connect(path, read_only=True, config=_DUCKDB_LOCKED_CONFIG)
     except Exception as e:
         raise ExecutorError(f"DuckDB open failed: {e}", code=4)
     timeout_s = _resolve_timeout_s()

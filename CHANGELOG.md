@@ -32,6 +32,58 @@ below corresponds to one such version.
   the matching extra) instead of `pip install`. A uv project or tool environment gets
   `uv pip install`; every other environment keeps the `pip install` line.
 
+- **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
+  `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
+  directory requires a title and a read or write hint on every tool; ChatGPT's app directory
+  requires all three hints as explicit booleans. The four core tools carry plain titles (for
+  example, "Run read-only SQL") and state `openWorldHint: false`, since each reads only the
+  configured datasource or its semantic model. A tool registered without a title gets its name as
+  a sentence, keeping any capitals in it (`get_SQL_examples` lists as "Get SQL examples"). The
+  title is set on the tool itself (`Tool.title`, where the current spec puts it) and in its
+  annotations, on both servers. A tool that claims nothing now states the spec's defaults
+  (`readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`) instead of stating
+  nothing, which is the caution a client already applied. `register()` and
+  `create_app(extra_tools=...)` take two new opt-in flags, `destructive=False` for a write that
+  only adds and `open_world=False` for a tool confined to the configured datasource, and a
+  `title`. Like `read_only`, each flag must be a bool, and a title must be a string.
+
+  **Breaking for anything reading `tool_annotations` directly.** It used to return `None` for a
+  tool without `read_only`, and a two-key dict (`readOnlyHint`, `destructiveHint`) for one with it.
+  It now always returns all three hints, plus `title` when called with the tool's name. A caller
+  that relied on `None` for a write tool, or on the two-key dict, needs updating. Tools registered
+  through `register()` or `extra_tools` should declare `open_world` and `destructive` where they
+  apply; until they do, they list as destructive and open-world. Per CONTRIBUTING's semver table,
+  the release that ships this is a major bump.
+
+### Security
+
+- **SQL on a DuckDB datasource can no longer read files or URLs.** DuckDB reads a path, a glob
+  or a URL named in a statement, and `read_only=True` stops only writes to the database file, so
+  `execute_sql` could return the contents of a file on the machine it runs on, or fetch a URL,
+  when no semantic model was there to refuse the table. Two layers now stop it. The executor
+  opens every DuckDB connection with `enable_external_access` off and `lock_configuration` on, so
+  the only file DuckDB opens is the configured database and a statement cannot turn either
+  setting back with `SET`. The read-only gate refuses DuckDB's file and URL readers on every
+  engine (`read_csv*`, `read_json*`, `read_ndjson*`, `read_parquet`, `parquet_*`, `read_text`,
+  `read_blob`, `read_duckdb`, `glob`, `sniff_csv`, and the extension readers such as `read_xlsx`,
+  `st_read`, `delta_scan`, `iceberg_*` and the SQLite, Postgres and MySQL scanners), and a string,
+  or a quoted path or URL, standing where a table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`,
+  Spark's ``csv.`/path` ``). That includes DuckDB's `TABLE`, `SUMMARIZE`, `DESCRIBE`, `SHOW`,
+  `PIVOT` and `UNPIVOT` (and their aliases) before a string or a quoted path, as in
+  `FROM (TABLE 'x.csv')`, and any backticked name qualified by a Spark file format (`csv`, `json`,
+  `parquet`, `orc`, `avro`, `text`, `binaryFile`, `delta`, `xml`), as in ``parquet.`data` ``. The
+  same pass refuses Databricks `read_files` and its streaming readers, Oracle `BFILENAME` and the
+  SQLite shell's `readfile` / `writefile`. SQLite's scalar `glob(pattern, text)` is refused with
+  DuckDB's `glob`; write `text GLOB pattern` instead.
+
+  **This can break an existing DuckDB datasource.** A view in the database file that reads an
+  external file, such as `CREATE VIEW events AS SELECT * FROM read_parquet('events.parquet')`,
+  now fails with DuckDB's `Permission Error: … file system operations are disabled by
+  configuration` when a query reads it, because the executor opens the database with external
+  access off. To keep it, materialise the data into a DuckDB table, for example
+  `CREATE TABLE events AS SELECT * FROM read_parquet('events.parquet')` run once in a DuckDB shell
+  of your own, and query the table instead of the view.
+
 ### Fixed
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
