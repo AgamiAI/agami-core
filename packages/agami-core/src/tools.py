@@ -1934,7 +1934,9 @@ def _shorten_table_reply(result: dict[str, Any], fits: "Callable[[dict[str, Any]
     if joins:
         names: dict[str, list[str]] = {}
         for j in joins:
-            far = f"{j['schema']}.{j['table']}" if j.get("schema") else j["table"]
+            # An edge may already be written `schema.table` beside its schema.
+            qualify = j.get("schema") and "." not in j["table"]
+            far = f"{j['schema']}.{j['table']}" if qualify else j["table"]
             if far not in names.setdefault(j["from"], []):
                 names[j["from"]].append(far)
         result["joins_to_other_tables"] = [{"from": n, "tables": t} for n, t in names.items()]
@@ -2988,6 +2990,9 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
     tail: dict[str, Any] = {"scope": {"level": scope.level, "area": scope.area, "tables": list(scope.tables)}}
     # What execute_sql must be sent back on a hosted deployment (#364).
     tail["model_version"] = model_version
+    # Measured but never shed: dropping it would be the silent drop it exists to end.
+    if unknown_metrics:
+        tail["unknown_metric_names"] = unknown_metrics
 
     # The prose rides INSIDE the JSON, as `domain_context` (#477): it used to follow the object as
     # text, which a client's JSON parser rejects ("Extra data"), so a reply offloaded to a file
@@ -3160,11 +3165,13 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 # The caller asked what the area holds and got a count for size. Its tables' names
                 # are what the advice below needs, so they come back unless even they don't fit.
                 by_name = index or L.build_table_index(org)
-                (entry,) = result["subject_areas"]
-                entry["tables"] = [{"name": L.display_name(org, t, index=by_name)}
-                                   for t in org.subject_area(scope.area).tables_defined]
-                if not fits(result):
-                    del entry["tables"]
+                # A model can hold two areas of one name, and the reply lists both.
+                areas = [sa for sa in org.subject_areas if sa.name == scope.area]
+                for sa, entry in zip(areas, result["subject_areas"]):
+                    entry["tables"] = [{"name": L.display_name(org, t, index=by_name)}
+                                       for t in sa.tables_defined]
+                    if not fits(result):
+                        del entry["tables"]
             result["next_action"] = (
                 "Response was downgraded to fit the context budget. Request specific tables via "
                 "`dataset_names`"
@@ -3173,10 +3180,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                    else " or focus metrics with `query`.")
             )
 
-    # Outside the size budget above, like `scope` below: it is bounded by the caller's own list,
-    # and shedding it would be the silent drop it exists to end.
     if unknown_metrics:
-        result["unknown_metric_names"] = unknown_metrics
         # Noted here, where the reply reports them, and not before: the table branch above can still
         # refuse, and that refusal carries no metric names for the row to claim.
         for i, entry in enumerate(unknown_metrics):

@@ -185,6 +185,36 @@ def test_an_area_call_names_its_tables_however_short_the_reply(model, monkeypatc
     assert "tables" not in area and area["table_count"] == 14
 
 
+def test_two_areas_of_one_name_are_both_listed(model, monkeypatch):
+    """Two areas can share a name (the model index supports it), and the reply carries both."""
+    load = tools.get_cached_org
+
+    def doubled(profile):
+        org = load(profile)
+        return org.model_copy(update={"subject_areas": org.subject_areas * 2})
+
+    monkeypatch.setattr(tools, "get_cached_org", doubled)
+    _budget(monkeypatch, len(_raw(area="sales", mode="index")) + 1000)
+    short = json.loads(_raw(area="sales", mode="full"))
+    assert short["mode"] == "index" and len(short["subject_areas"]) == 2
+    assert all("hub" in {t["name"] for t in a["tables"]} for a in short["subject_areas"])
+
+
+def test_a_join_already_naming_its_schema_is_not_given_it_twice():
+    joins = [{"table": "archive.notes", "schema": "archive", "from": "hub"}]
+    reply = {"joins_to_other_tables": joins, "tables": {}}
+    tools._shorten_table_reply(reply, lambda _reply: False)
+    assert reply["joins_to_other_tables"] == [{"from": "hub", "tables": ["archive.notes"]}]
+
+
+def test_the_unknown_metric_report_is_measured_and_kept(model, monkeypatch):
+    _budget(monkeypatch, len(_raw(dataset_names=["hub"])) + 50)
+    asked = [f"no_such_metric_{i}" for i in range(20)]
+    reply = json.loads(_raw(dataset_names=["hub"], metric_names=asked))
+    assert [m["name"] for m in reply["unknown_metric_names"]] == asked
+    assert reply["truncated"] is True, "the report is what pushed it over"
+
+
 def test_the_domain_context_counts_towards_an_overviews_size(model, monkeypatch):
     whole = _raw()
     assert json.loads(whole)["mode"] == "full"
