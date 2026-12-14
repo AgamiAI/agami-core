@@ -2513,41 +2513,23 @@ def _ambiguities_by_name(org, profile: str, names: list[str], model_version: Any
 
 
 def _other_datasources_ambiguities(profile: str) -> dict[str, list[Any]]:
-    """What the organization's datasources other than `profile` declare as ambiguous (#475).
+    """What the organization's datasources other than `profile` declare as ambiguous (#475): one
+    query, scoped to the caller's organization, which is also what `list_datasources` shows them.
 
-    Served: one query, scoped to the caller's organization, which is also what `list_datasources`
-    shows them. Local: the `datasource.yaml` of each model beside this one, and no more of it,
-    because loading a wide neighbour takes seconds. One that cannot be read is skipped and logged, so
-    it costs the cross-check and never the reply."""
+    Served only. A local install's model folders are whatever one person connected, often unrelated
+    databases, and merging those would offer one database's meanings for another's question."""
     from store import Store
 
     store = Store.from_env()
-    if store is not None:
-        from model_store import declared_ambiguities
+    if store is None:
+        return {}
+    from model_store import declared_ambiguities
 
-        try:
-            found = declared_ambiguities(store, org_id=_current_org_id())
-        finally:
-            store.close()
-        return {ds: entries for ds, entries in found.items() if ds != profile}
-
-    import yaml
-    from semantic_model import loader as L
-    from semantic_model.shared_ambiguities import parse_declared
-
-    out: dict[str, list[Any]] = {}
-    for path in sorted(resolve_artifacts_dir().glob("*/datasource.yaml")):
-        name = path.parent.name
-        if name == profile:
-            continue
-        try:
-            # The loader's own read, so a command that confines reads to one folder confines this too.
-            entries = parse_declared(L._read_yaml(path), name)
-            if entries:
-                out[name] = entries
-        except (OSError, ValueError, yaml.YAMLError):
-            _LOG.warning("could not read the ambiguities %s declares", name, exc_info=True)
-    return out
+    try:
+        found = declared_ambiguities(store, org_id=_current_org_id())
+    finally:
+        store.close()
+    return {ds: entries for ds, entries in found.items() if ds != profile}
 
 
 def _ambiguity_entry(a) -> dict[str, Any]:

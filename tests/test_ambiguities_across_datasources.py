@@ -49,11 +49,11 @@ def _entry(name="sales", behaviour="ask", options=("Ordered", "Paid"), default="
     }
 
 
-@pytest.fixture(params=["local", "served"])
-def deploy(request, tmp_path, monkeypatch):
-    """Serve the given `{datasource: [entries]}`, from files and from the store alike."""
+@pytest.fixture
+def deploy(tmp_path, monkeypatch):
+    """Serve the given `{datasource: [entries]}`; `served=False` leaves them a local install."""
 
-    def _deploy(models):
+    def _deploy(models, served=True, rejected=None):
         artifacts = tmp_path / "artifacts"
         for name, entries in models.items():
             I.introspect(name, "postgres", runner=_runner, artifacts_dir=artifacts)
@@ -61,8 +61,12 @@ def deploy(request, tmp_path, monkeypatch):
             doc = yaml.safe_load(path.read_text())
             doc["ambiguities"] = entries
             path.write_text(yaml.safe_dump(doc, sort_keys=False))
+            if name in (rejected or {}):
+                (path,) = (artifacts / name).rglob(f"{rejected[name]}.yaml")
+                doc = yaml.safe_load(path.read_text()) | {"review_state": "rejected"}
+                path.write_text(yaml.safe_dump(doc, sort_keys=False))
         monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(artifacts))
-        if request.param == "served":
+        if served:
             url = f"sqlite://{tmp_path / 'app.db'}"
             store = Store.connect(url)
             store.run_migrations()
@@ -194,21 +198,60 @@ def test_the_cached_model_is_not_changed(deploy):
     assert own.behaviour == "answer_and_offer" and len(own.options) == 2
 
 
-def test_a_neighbour_is_read_not_loaded(deploy, monkeypatch):
-    """Loading a wide neighbour takes tens of seconds, on a reply that needs a few lines of it."""
-    deploy({"crm": [_entry(behaviour="answer_and_offer")], "ledger": [_entry()]})
-    loaded, load = [], tools._load_org
-    monkeypatch.setattr(tools, "_load_org", lambda p: loaded.append(p) or load(p))
-    assert _one(_ask("crm"))["behaviour"] == "ask"
-    assert set(loaded) <= {"crm"}
+def test_three_datasources_are_all_read(deploy):
+    offer = {"behaviour": "answer_and_offer"}
+    deploy(
+        {
+            "billing": [_entry(**offer) | {"when": "asked of billing"}],
+            "crm": [_entry(**offer) | {"when": "asked of crm"}, _entry("churn", **offer)],
+            "ledger": [
+                _entry(options=("Ordered", "Booked")) | {"when": "asked of ledger"},
+                _entry("churn"),
+            ],
+        }
+    )
+    reply = _ask("billing")
+    entry = _one(reply)
+    assert entry["also_declared_by"] == ["crm", "ledger"] and entry["behaviour"] == "ask"
+    assert [o["label"] for o in entry["options"]] == ["Ordered", "Paid", "Booked"]
+    for theirs in ("asked of billing", "asked of crm", "asked of ledger"):
+        assert theirs in entry["when"]
+    # `crm` answers `churn` and `ledger` asks about it, so the signpost leads to the one that asks.
+    (post,) = reply["ambiguity_signposts"]
+    assert post["open"] == {"datasource": "ledger", "ambiguity_names": ["churn"]}
 
 
-def test_an_unreadable_neighbour_never_breaks_a_reply(tmp_path, monkeypatch):
-    for name in ("crm", "ledger"):
-        I.introspect(name, "postgres", runner=_runner, artifacts_dir=tmp_path)
-    (tmp_path / "ledger" / "datasource.yaml").write_text("ambiguities: [unclosed")
-    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path))
-    assert _ask("crm")["datasource"] == "crm"
+def test_a_signpost_to_a_shared_question_says_when_either_raises_it(deploy):
+    mine = _entry(behaviour="answer_and_offer", applies_to=["orders"]) | {"when": "asked of ledger"}
+    deploy({"crm": [_entry() | {"when": "asked of crm"}], "ledger": [mine]})
+    (post,) = _ask("ledger", dataset_names=["customers"])["ambiguity_signposts"]
+    assert "asked of ledger" in post["when"] and "asked of crm" in post["when"]
+
+
+def test_the_ask_is_kept_when_one_datasource_spells_a_name_two_ways(deploy):
+    theirs = [_entry("net sales", behaviour="answer_and_offer"), _entry("Net_Sales")]
+    deploy({"crm": theirs, "ledger": [_entry("net sales", behaviour="answer_and_offer")]})
+    assert _one(_ask("ledger"))["behaviour"] == "ask"
+
+
+def test_what_a_neighbour_no_longer_serves_has_no_say(deploy):
+    """An entry tied to a rejected table is gone from its own datasource, so from here too."""
+    deploy(
+        {
+            "crm": [_entry(applies_to=["orders"]), _entry("churn", applies_to=["orders"])],
+            "ledger": [_entry(behaviour="answer_and_offer")],
+        },
+        rejected={"crm": "orders"},
+    )
+    reply = _ask("ledger")
+    assert _one(reply)["behaviour"] == "answer_and_offer" and "ambiguity_signposts" not in reply
+
+
+def test_a_local_install_does_not_mix_its_databases(deploy):
+    """Two folders on one laptop are not an organization, whatever their questions are called."""
+    deploy({"crm": [_entry()], "ledger": [_entry(behaviour="answer_and_offer")]}, served=False)
+    entry = _one(_ask("ledger"))
+    assert entry["behaviour"] == "answer_and_offer" and "also_declared_by" not in entry
 
 
 def test_the_store_skips_a_bad_entry_and_never_crosses_organizations(tmp_path):

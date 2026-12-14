@@ -81,7 +81,8 @@ def across_datasources(
     that datasource, and carrying it would put every model's small print in every reply."""
     by_name: dict[str, dict[str, Ambiguity]] = {}
     for datasource in sorted(others):
-        for a in others[datasource]:
+        # Two of one datasource's own entries can fold to one name; its `ask` is the one to keep.
+        for a in sorted(others[datasource], key=lambda a: a.behaviour != "ask"):
             by_name.setdefault(fold(a.name), {}).setdefault(datasource, a)
 
     shared = {a.name: _merged(a, by_name[fold(a.name)]) for a in own if fold(a.name) in by_name}
