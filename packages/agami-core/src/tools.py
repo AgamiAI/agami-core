@@ -5762,7 +5762,10 @@ def tool_title(name: str, meta: dict[str, Any]) -> str:
     title = meta.get("title")
     if isinstance(title, str) and title.strip():
         return title.strip()
-    return name.replace("_", " ").strip().capitalize()
+    # Only the first letter changes: `.capitalize()` lowercased the rest, so `get_SQL_examples`
+    # became "Get sql examples".
+    sentence = name.replace("_", " ").strip()
+    return sentence[:1].upper() + sentence[1:]
 
 
 def tool_annotations(meta: dict[str, Any], name: str | None = None) -> dict[str, Any]:
@@ -6322,6 +6325,7 @@ def register(
     org_free: bool = False,
     destructive: bool = True,
     open_world: bool = True,
+    title: str | None = None,
 ) -> None:
     """Add a tool to the shared TOOLS registry — the supported consumer extension point.
 
@@ -6331,7 +6335,8 @@ def register(
     `read_only` is the tool's own claim that it never mutates data (see `tool_annotations`); the
     default keeps a client's confirmation prompt for it. `destructive=False` (a write that only adds)
     and `open_world=False` (a tool confined to the configured datasource and model) are claims of
-    the same kind, and their defaults are the cautious values. `org_free` marks a tool that concerns no
+    the same kind, and their defaults are the cautious values. `title` is the name a client shows
+    for the tool; without one it is the name as a sentence (see `tool_title`). `org_free` marks a tool that concerns no
     organization, so a multi-tenant server neither adds `org_id` to it nor places its calls (see
     `require_org_id`)."""
     if name in TOOLS:
@@ -6343,6 +6348,8 @@ def register(
     for flag, value in (("destructive", destructive), ("open_world", open_world)):
         if not isinstance(value, bool):
             raise ValueError(f"tool {name!r} {flag} must be a bool")
+    if title is not None and not isinstance(title, str):
+        raise ValueError(f"tool {name!r} title must be a string")
     TOOLS[name] = {
         "handler": handler,
         "description": description,
@@ -6351,6 +6358,8 @@ def register(
         "destructive": destructive,
         "open_world": open_world,
     }
+    if title is not None:
+        TOOLS[name]["title"] = title
     if org_free:
         # Only when set, so a registered tool's entry is unchanged for every caller that never asks.
         TOOLS[name]["org_free"] = True

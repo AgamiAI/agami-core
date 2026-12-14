@@ -224,3 +224,83 @@ def test_title_is_the_name_as_a_sentence_unless_declared():
 def test_without_a_name_the_hints_carry_no_title():
     """Callers that only want the hints (and consumers' own tests) keep the old shape."""
     assert "title" not in tool_annotations(TOOLS["execute_sql"])
+
+
+def test_a_name_as_a_sentence_keeps_its_acronyms():
+    """Only the first letter is raised: `.capitalize()` lowered the rest, so an acronym in a tool's
+    name came out in lower case."""
+    assert tool_title("get_SQL_examples", {}) == "Get SQL examples"
+    assert tool_title("run_DuckDB_query", {}) == "Run DuckDB query"
+    assert tool_title("x", {}) == "X"
+    assert tool_title("", {}) == ""
+
+
+# --- The top-level Tool.title ------------------------------------------------------------------
+
+
+def _listed_over_stdio() -> dict:
+    stdin = "".join(
+        json.dumps(m) + "\n"
+        for m in (
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "mcp_harness"],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ},
+    )
+    by_id = {m.get("id"): m for m in map(json.loads, filter(str.strip, proc.stdout.splitlines()))}
+    return {t["name"]: t for t in by_id[2]["result"]["tools"]}
+
+
+@pytest.mark.parametrize("name", sorted(TOOLS))
+def test_both_servers_set_the_top_level_title(name):
+    """The 2025-06-18 spec puts a tool's display name on `Tool.title`; `annotations.title` is the
+    older place. Both servers set both, to the same text."""
+    http = _listed_over_http()[name].model_dump(by_alias=True, exclude_none=True)
+    stdio = _listed_over_stdio()[name]
+    assert http["title"] == stdio["title"] == TOOLS[name]["title"]
+    assert http["annotations"]["title"] == stdio["annotations"]["title"] == TOOLS[name]["title"]
+
+
+def test_a_consumer_tool_without_a_title_lists_its_name_as_a_sentence_over_http():
+    listed = _listed_over_http({**TOOLS, "log_note": _consumer_tool()})
+    assert listed["log_note"].title == "Log note"
+
+
+# --- A consumer's title ------------------------------------------------------------------------
+
+
+def test_register_takes_a_title():
+    try:
+        register("t_titled", lambda a: "ok", "reads", {"type": "object"}, title="Read the SQL log")
+        register("t_untitled", lambda a: "ok", "reads", {"type": "object"})
+        assert tool_annotations(TOOLS["t_titled"], "t_titled")["title"] == "Read the SQL log"
+        assert tool_title("t_untitled", TOOLS["t_untitled"]) == "T untitled"
+        assert "title" not in TOOLS["t_untitled"]
+    finally:
+        for name in ("t_titled", "t_untitled"):
+            TOOLS.pop(name, None)
+
+
+@pytest.mark.parametrize("value", [1, True, ["Title"], {"en": "Title"}])
+def test_register_refuses_a_title_that_is_not_a_string(value):
+    with pytest.raises(ValueError, match="title must be a string"):
+        register("t_bad", lambda a: "ok", "reads", {"type": "object"}, title=value)
+    assert "t_bad" not in TOOLS
+
+
+@pytest.mark.parametrize("value", [1, True, ["Title"], {"en": "Title"}])
+def test_create_app_refuses_a_title_that_is_not_a_string(monkeypatch, value):
+    pytest.importorskip("mcp")
+    import mcp_http
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://agami.example.com")
+    with pytest.raises(ValueError, match="title must be a string"):
+        mcp_http.create_app(extra_tools={"w": {**_consumer_tool(), "title": value}})

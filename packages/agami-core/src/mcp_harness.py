@@ -41,6 +41,7 @@ from tools import (
     server_version,
     tool_annotations,
     tool_description,
+    tool_title,
 )
 
 # MCP negotiates a protocol version during `initialize`: the client names the version it wants and
@@ -85,6 +86,7 @@ def _handle_tools_list(req_id: Any) -> None:
             # Per caller, as the HTTP server does it (#329), so the two servers state the same numbers.
             {
                 "name": name,
+                "title": tool_title(name, meta),
                 "description": tool_description(name, meta["description"]),
                 "inputSchema": meta["inputSchema"],
                 # Every tool states its title and hints, as the HTTP server does.
