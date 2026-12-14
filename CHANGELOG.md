@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-14
+
 ### Added
 
 - **An `agami-core` command starts the local stdio MCP server**, so an MCP registry or client can
@@ -52,8 +54,7 @@ below corresponds to one such version.
   It now always returns all three hints, plus `title` when called with the tool's name. A caller
   that relied on `None` for a write tool, or on the two-key dict, needs updating. Tools registered
   through `register()` or `extra_tools` should declare `open_world` and `destructive` where they
-  apply; until they do, they list as destructive and open-world. Per CONTRIBUTING's semver table,
-  the release that ships this is a major bump.
+  apply; until they do, they list as destructive and open-world. It ships in 0.10.0.
 
 ### Security
 

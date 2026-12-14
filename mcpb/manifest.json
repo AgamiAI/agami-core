@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "agami-core",
   "display_name": "Agami",
-  "version": "0.9.34",
+  "version": "0.10.0",
   "description": "Governed semantic model for AI-to-database access. Read-only SQL with a receipt. Runs locally.",
   "long_description": "Agami serves the semantic model you built with /agami-connect over stdio: every join is FK-derived or human-approved, every metric is signed off, and every answer carries a receipt with the SQL it ran. It runs on your machine, reads the credentials you already have, and makes no network call except to your own database. Pick your database type below so the bundle installs its driver.",
   "author": {
