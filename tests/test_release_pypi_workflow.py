@@ -103,3 +103,18 @@ def test_the_mcpb_bundle_is_attached_only_after_a_real_publish():
     assert 'gh release upload "$GITHUB_REF_NAME"' in runs, runs
     # Attaching needs only the run's own token: no stored secret.
     assert "secrets." not in json.dumps(job), "the bundle job must not reference a repo secret"
+
+
+def test_the_mcpb_bundle_checkout_leaves_no_token_for_the_npx_package():
+    # The job holds `contents: write` and runs a package npx fetches, so the checkout must not write
+    # the run's token into .git/config, where that package could read it. The upload authenticates
+    # with GH_TOKEN, and names the repository because it no longer leans on git's credentials.
+    wf, _ = _load()
+    job = wf["jobs"]["mcpb-bundle"]
+    checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert checkouts, job["steps"]
+    for step in checkouts:
+        assert (step.get("with") or {}).get("persist-credentials") is False, step
+    upload = next(s for s in job["steps"] if "gh release upload" in str(s.get("run", "")))
+    assert upload["env"]["GH_TOKEN"] == "${{ github.token }}", upload
+    assert '--repo "$GITHUB_REPOSITORY"' in upload["run"], upload

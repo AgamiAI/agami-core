@@ -78,7 +78,11 @@ jobs:
     permissions:
       contents: write   # `gh release upload` adds the bundle to this release's assets
     steps:
+      # This job holds `contents: write` and runs a package fetched by npx, so the checkout leaves no
+      # token in .git/config for it to find. The upload below authenticates with GH_TOKEN instead.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -99,4 +103,4 @@ jobs:
       - name: Attach the bundle to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist-mcpb/*.mcpb --clobber
+        run: gh release upload "$GITHUB_REF_NAME" dist-mcpb/*.mcpb --clobber --repo "$GITHUB_REPOSITORY"
