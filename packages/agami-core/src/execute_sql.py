@@ -26,6 +26,8 @@ Drivers (install only what you need):
     pip install snowflake-connector-python  # Snowflake
     pip install google-cloud-bigquery       # BigQuery
     # SQLite uses the stdlib `sqlite3` module — no install needed.
+    # Each driver is also an agami-core extra named for its database type (`agami-core[postgres]`);
+    # under uvx, which has no pip, pass it with `--with` instead (see `_driver_install_hint`).
 
 Exit codes:
     0  — success, CSV on stdout
@@ -946,11 +948,49 @@ def _require(creds: dict[str, str], *fields: str) -> None:
         )
 
 
+# --- Driver install hint ---------------------------------------------------------------------------
+#
+# A missing driver is an operator fix, and the right fix depends on how this interpreter was built.
+# `uvx` (and every MCP registry client that launches through it) builds a throwaway environment in
+# uv's cache from its `--with` list on each launch: it has no pip, and anything put into it by hand
+# is gone on the next launch. So the only instruction that works there is the launch command's own.
+
+_UV_CACHE_BUCKET = re.compile(r"^archive-v\d+$")
+
+
+def _made_by_uv(prefix: Path) -> bool:
+    """True when `pyvenv.cfg` records that uv created this environment (uv writes `uv = <version>`)."""
+    try:
+        lines = (prefix / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return any(line.partition("=")[0].strip() == "uv" for line in lines)
+
+
+def _driver_install_hint(package: str, extra: str, prefix: str | None = None) -> str:
+    """The sentence that tells an operator how to add `package` (agami-core's `extra`) HERE."""
+    root = Path(prefix if prefix is not None else sys.prefix)
+    if _made_by_uv(root):
+        if any(_UV_CACHE_BUCKET.match(part) for part in root.parts):
+            return (
+                f"This server runs in an environment uvx rebuilds on every launch, so add "
+                f"`--with {package}` to the uvx command that starts it, or launch it with "
+                f'`--with "agami-core[model,{extra}]"`.'
+            )
+        # A uv project or tool environment persists, but ships without pip.
+        return f'Run: uv pip install --python "{sys.executable}" {package}'
+    return f"Run: pip install {package}"
+
+
+def _driver_missing(module: str, package: str, extra: str) -> ExecutorError:
+    return ExecutorError(f"{module} not installed. {_driver_install_hint(package, extra)}", code=3)
+
+
 def _run_postgres(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import psycopg2  # type: ignore
     except ImportError:
-        raise ExecutorError("psycopg2 not installed. Run: pip install psycopg2-binary", code=3)
+        raise _driver_missing("psycopg2", "psycopg2-binary", "postgres")
     _require(creds, "host", "port", "user", "password", "database")
     key = ("postgres", creds["host"], creds["port"], creds["user"], creds["database"], creds.get("sslmode", "prefer"))
     try:
@@ -1045,7 +1085,7 @@ def _run_mysql(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import pymysql  # type: ignore
     except ImportError:
-        raise ExecutorError("pymysql not installed. Run: pip install pymysql", code=3)
+        raise _driver_missing("pymysql", "pymysql", "mysql")
     _require(creds, "host", "port", "user", "password", "database")
     try:
         conn = pymysql.connect(
@@ -1100,11 +1140,7 @@ def _run_snowflake(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import snowflake.connector  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "snowflake-connector-python not installed. "
-            "Run: pip install snowflake-connector-python",
-            code=3,
-        )
+        raise _driver_missing("snowflake-connector-python", "snowflake-connector-python", "snowflake")
     _require(creds, "account", "user")
     if not (creds.get("password") or creds.get("authenticator")):
         raise ExecutorError(
@@ -1185,11 +1221,7 @@ def _run_bigquery(creds: dict[str, str], sql: str) -> ExecResult:
         from google.cloud import bigquery  # type: ignore
         from google.oauth2 import service_account  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "google-cloud-bigquery not installed. "
-            "Run: pip install google-cloud-bigquery",
-            code=3,
-        )
+        raise _driver_missing("google-cloud-bigquery", "google-cloud-bigquery", "bigquery")
 
     _require(creds, "project")
     project = creds["project"]
@@ -1359,7 +1391,7 @@ def _run_sqlserver(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import pymssql  # type: ignore
     except ImportError:
-        raise ExecutorError("pymssql not installed. Run: pip install pymssql", code=3)
+        raise _driver_missing("pymssql", "pymssql", "sqlserver")
     _require(creds, "host", "user", "password")
     try:
         conn = pymssql.connect(
@@ -1404,7 +1436,7 @@ def _run_oracle(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import oracledb  # type: ignore
     except ImportError:
-        raise ExecutorError("python-oracledb not installed. Run: pip install oracledb", code=3)
+        raise _driver_missing("python-oracledb", "oracledb", "oracle")
     _require(creds, "user", "password")
     dsn = creds.get("dsn") or creds.get("url")
     if not dsn:
@@ -1447,10 +1479,7 @@ def _run_databricks(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         from databricks import sql as dbsql  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "databricks-sql-connector not installed. Run: pip install databricks-sql-connector",
-            code=3,
-        )
+        raise _driver_missing("databricks-sql-connector", "databricks-sql-connector", "databricks")
     _require(creds, "host", "http_path", "token")
     try:
         conn = dbsql.connect(
@@ -1492,7 +1521,7 @@ def _run_trino(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import trino  # type: ignore
     except ImportError:
-        raise ExecutorError("trino not installed. Run: pip install trino", code=3)
+        raise _driver_missing("trino", "trino", "trino")
     _require(creds, "host", "user")
     try:
         auth = None
@@ -1542,7 +1571,7 @@ def _run_duckdb(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import duckdb  # type: ignore
     except ImportError:
-        raise ExecutorError("duckdb not installed. Run: pip install duckdb", code=3)
+        raise _driver_missing("duckdb", "duckdb", "duckdb")
     path = creds.get("path") or creds.get("database") or ":memory:"
     try:
         # DuckDB reads files and URLs from SQL (`read_csv('/any/path')`, `FROM 'https://…'`), and

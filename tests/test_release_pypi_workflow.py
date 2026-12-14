@@ -86,3 +86,35 @@ def test_release_goes_to_pypi_dispatch_to_testpypi():
     # Dispatch → TestPyPI; release → default index (no repository-url override = real PyPI).
     assert "test.pypi.org" in str(dispatch[0].get("with", {}).get("repository-url", "")), dispatch[0]
     assert "repository-url" not in (release[0].get("with") or {}), release[0]
+
+
+def test_the_mcpb_bundle_is_attached_only_after_a_real_publish():
+    # The bundle pins agami-core to the release on PyPI, so attaching it before that publish (or on a
+    # TestPyPI dispatch) would hand a registry a bundle whose install fails.
+    wf, _ = _load()
+    job = wf["jobs"]["mcpb-bundle"]
+    assert job["needs"] == "publish", job
+    assert job["if"] == "github.event_name == 'release'", job
+    assert job["permissions"] == {"contents": "write"}, job["permissions"]
+    runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
+    assert "dev/build_mcpb.py" in runs, runs
+    # The official tooling validates the manifest, pinned to an exact version.
+    assert "@anthropic-ai/mcpb@2.1.2 validate" in runs, runs
+    assert 'gh release upload "$GITHUB_REF_NAME"' in runs, runs
+    # Attaching needs only the run's own token: no stored secret.
+    assert "secrets." not in json.dumps(job), "the bundle job must not reference a repo secret"
+
+
+def test_the_mcpb_bundle_checkout_leaves_no_token_for_the_npx_package():
+    # The job holds `contents: write` and runs a package npx fetches, so the checkout must not write
+    # the run's token into .git/config, where that package could read it. The upload authenticates
+    # with GH_TOKEN, and names the repository because it no longer leans on git's credentials.
+    wf, _ = _load()
+    job = wf["jobs"]["mcpb-bundle"]
+    checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert checkouts, job["steps"]
+    for step in checkouts:
+        assert (step.get("with") or {}).get("persist-credentials") is False, step
+    upload = next(s for s in job["steps"] if "gh release upload" in str(s.get("run", "")))
+    assert upload["env"]["GH_TOKEN"] == "${{ github.token }}", upload
+    assert '--repo "$GITHUB_REPOSITORY"' in upload["run"], upload

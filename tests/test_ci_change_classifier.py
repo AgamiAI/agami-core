@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,22 @@ VERSIONED = {
         {"name": "demo", "version": "1.0.0"}, indent=2
     ),
     "packages/agami-core/pyproject.toml": '[project]\nname = "demo"\nversion = "1.0.0"\n',
+    # The registry listings carry the version too, and move with it in the release PR.
+    "server.json": json.dumps(
+        {
+            "name": "demo",
+            "version": "1.0.0",
+            "packages": [
+                {
+                    "identifier": "demo",
+                    "version": "1.0.0",
+                    "runtimeArguments": [{"name": "--with", "value": "demo[model,{database}]"}],
+                }
+            ],
+        },
+        indent=2,
+    ),
+    "mcpb/manifest.json": json.dumps({"name": "demo", "version": "1.0.0"}, indent=2),
 }
 
 
@@ -143,9 +160,49 @@ def test_a_release_pr_runs_no_tests(repo):
             },
             id="a_non_version_line_in_a_versioned_file",
         ),
+        pytest.param(
+            {
+                **_bumped(),
+                "server.json": _bumped()["server.json"].replace("demo[model,", "demo[server,"),
+            },
+            id="a_non_version_line_in_a_registry_manifest",
+        ),
     ],
 )
 def test_anything_short_of_a_pure_release_runs_the_tests(repo, files):
     root, base = repo
     head = _commit(root, files)
     assert _classify(root, base, head) == "tests=true"
+
+
+def _versions_agree() -> str:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["changes"]["steps"]
+    return next(step for step in steps if step.get("name") == "release versions agree")["run"]
+
+
+def _check_versions(root: Path) -> subprocess.CompletedProcess:
+    if sys.version_info < (3, 11):
+        pytest.skip("the step reads pyproject with tomllib, as the runner's 3.11+ python3 does")
+    # This interpreter rather than whatever `python3` is on PATH, so the step runs on the version
+    # this leg tests.
+    script = _versions_agree().replace("python3 -", f'"{sys.executable}" -', 1)
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=root, capture_output=True, text=True, check=False,
+    )
+
+
+def test_the_version_check_passes_when_every_file_agrees(repo):
+    root, _ = repo
+    result = _check_versions(root)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("path", ["server.json", "mcpb/manifest.json"])
+def test_the_version_check_fails_a_release_that_skipped_a_registry_manifest(repo, path):
+    # Every other file bumped, this one left behind: the exact release that used to merge green.
+    root, _ = repo
+    _commit(root, {p: t for p, t in _bumped().items() if p != path})
+    result = _check_versions(root)
+    assert result.returncode != 0
+    assert "release versions disagree" in result.stderr + result.stdout

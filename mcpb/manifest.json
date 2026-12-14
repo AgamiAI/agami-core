@@ -1,0 +1,62 @@
+{
+  "manifest_version": "0.4",
+  "name": "agami-core",
+  "display_name": "Agami",
+  "version": "0.9.34",
+  "description": "Governed semantic model for AI-to-database access. Read-only SQL with a receipt. Runs locally.",
+  "long_description": "Agami serves the semantic model you built with /agami-connect over stdio: every join is FK-derived or human-approved, every metric is signed off, and every answer carries a receipt with the SQL it ran. It runs on your machine, reads the credentials you already have, and makes no network call except to your own database. Pick your database type below so the bundle installs its driver.",
+  "author": {
+    "name": "Agami AI",
+    "url": "https://agami.ai"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AgamiAI/agami-core"
+  },
+  "homepage": "https://agami.ai",
+  "documentation": "https://github.com/AgamiAI/agami-core/blob/main/docs/mcp-server.md",
+  "support": "https://github.com/AgamiAI/agami-core/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "--extra",
+        "${user_config.database}",
+        "src/server.py"
+      ],
+      "env": {
+        "AGAMI_PROFILE": "${user_config.profile}"
+      }
+    }
+  },
+  "user_config": {
+    "database": {
+      "type": "string",
+      "title": "Database type",
+      "description": "Installs the driver for it. One of: postgres, redshift, mysql, snowflake, bigquery, duckdb, sqlserver, oracle, databricks, trino, sqlite.",
+      "default": "postgres",
+      "required": true
+    },
+    "profile": {
+      "type": "string",
+      "title": "Profile",
+      "description": "Which semantic-model profile to serve. Leave empty for the one /agami-connect created.",
+      "default": "",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "linux", "win32"],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  },
+  "keywords": ["database", "sql", "semantic-layer", "governance", "read-only"],
+  "license": "LicenseRef-Agami-FUL"
+}

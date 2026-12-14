@@ -12,7 +12,25 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **An `agami-core` command starts the local stdio MCP server**, so an MCP registry or client can
+  launch it from the package alone: `uvx --with "agami-core[model,postgres]" agami-core`.
+  `python -m mcp_harness` works as before. The repo also carries the listing manifests for the
+  official MCP registry (`server.json`) and Glama (`glama.json`), and each release attaches an MCPB
+  bundle (`agami-core-<version>.mcpb`) that installs the server as a local extension, which is how
+  it lists on Smithery.
+- **One extra per database driver**: `postgres`, `redshift`, `mysql`, `snowflake`, `bigquery`,
+  `duckdb`, `sqlserver`, `oracle`, `databricks`, `trino`, and an empty `sqlite`. A launcher that
+  builds its environment from a package spec (uvx, a registry client, the bundle) now has a way to
+  get the driver in.
+
 ### Changed
+
+- **A missing driver under uvx says to change the launch command.** uvx rebuilds its environment on
+  every launch and ships no pip, so `driver_missing` there now says to add `--with <driver>` (or
+  the matching extra) instead of `pip install`. A uv project or tool environment gets
+  `uv pip install`; every other environment keeps the `pip install` line.
 
 - **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
   `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
