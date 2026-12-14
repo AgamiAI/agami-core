@@ -705,6 +705,29 @@ REJECT_FILE_AS_TABLE = [
     "WITH c AS (FROM '/path/secret.csv') SELECT a FROM c",
     "SELECT a FROM csv.`/tmp/x.csv`",
     "SELECT a FROM parquet.`s3://bucket/x`",
+    # A Spark file format qualifying a backticked name reads it as a path, separator or not.
+    "SELECT a FROM parquet.`data`",
+    "SELECT a FROM delta.`events`",
+    "SELECT a FROM text.`notes`",
+    "SELECT a FROM JSON.`logs`",
+    "SELECT a FROM binaryFile.`blobs`",
+    "SELECT a FROM t JOIN orc . `facts` f ON t.a = f.a",
+    "SELECT a FROM t, avro.`x`",
+    "SELECT a FROM xml.`feed`",
+    "SELECT a FROM csv.`rows`",
+    # DuckDB statements that take a table read a file named in its place.
+    "SELECT a FROM (TABLE 'x.csv')",
+    "SELECT a FROM t UNION ALL TABLE '/path/secret.csv'",
+    "SELECT a FROM (SUMMARIZE 'x.csv')",
+    "SELECT a FROM (DESCRIBE 'x.csv')",
+    "SELECT a FROM (SHOW 'x.csv')",
+    "SELECT a FROM (PIVOT 'x.csv' ON k USING sum(v))",
+    "SELECT a FROM (UNPIVOT 'x.csv' ON k)",
+    "SELECT a FROM (PIVOT_WIDER 'x.csv' ON k USING sum(v))",
+    "SELECT a FROM (PIVOT_LONGER 'x.csv' ON k)",
+    "SELECT a FROM (summarize E'x.csv')",
+    'SELECT a FROM (TABLE "x.csv")',
+    'SELECT a FROM (DESCRIBE "/data/x.parquet")',
     # The walk back to the clause steps over parentheses and quoted names.
     "SELECT a FROM (SELECT b FROM u) s, '/path/secret.csv'",
     "SELECT (SELECT 1) AS x FROM '/path/secret.csv'",
@@ -716,10 +739,11 @@ def test_the_clause_walks_end_safely_with_nothing_to_find() -> None:
     """With no SELECT or parenthesis before it, a FROM is a clause; with no clause word before it,
     a comma separates nothing. Neither shape reaches the walks from a statement the gate admits,
     which opens with SELECT or WITH, so the helpers are pinned directly."""
-    from sql_guard import _from_is_clause, _in_table_list
+    from sql_guard import _Clauses
 
-    assert _from_is_clause("x FROM", len("x FROM")) is True
-    assert _in_table_list("x ,", 2, ()) is False
+    assert _Clauses("x FROM", ()).from_opens_clause(len("x ")) is True
+    assert _Clauses("x ,", ()).in_table_list(2) is False
+    assert _Clauses(", x", ()).in_table_list(0) is False
 
 
 @pytest.mark.parametrize("sql", REJECT_FILE_AS_TABLE)
@@ -753,10 +777,70 @@ def test_rejects_a_file_named_as_a_table(sql: str) -> None:
         # Columns sharing a reader's prefix.
         "SELECT read_count, glob_pattern, parquet_size FROM t",
         "SELECT a FROM t WHERE name GLOB 'a*'",
+        # Backticked names under any other qualifier, and file formats that qualify no backtick.
+        "SELECT a FROM sales.`orders`",
+        "SELECT a FROM `proj`.`ds`.`tbl`",
+        "SELECT a FROM parquet_db.`events`",
+        "SELECT a FROM mytext.`notes`",
+        "SELECT a FROM delta.events",
+        'SELECT a FROM text."notes"',
+        "SELECT json.`payload` AS p FROM json",
+        # A `.` before a name with no word, or a number, before it qualifies nothing.
+        "SELECT (r).`x` AS v FROM t",
+        "SELECT a FROM t, 2.`x.csv`",
+        # DuckDB's table statements over a real table, and PIVOT's own string lists.
+        "SELECT a FROM (TABLE t)",
+        "SELECT a FROM (SUMMARIZE t)",
+        "SELECT a FROM (DESCRIBE t)",
+        'SELECT a FROM (DESCRIBE "my table")',
+        "SELECT a FROM (SHOW TABLES)",
+        "SELECT a FROM (PIVOT t ON k USING sum(v))",
+        "SELECT a FROM (PIVOT t ON k IN ('x', 'y') USING sum(v))",
+        "SELECT a FROM (UNPIVOT t ON k)",
+        "SELECT a FROM t PIVOT (sum(v) FOR k IN ('x', 'y'))",
+        "SELECT a FROM t UNPIVOT (v FOR k IN (c1, c2)) WHERE k = 'c1'",
+        "SELECT a AS table_name, 'x' AS describe_me FROM t",
     ],
 )
 def test_file_checks_do_not_refuse_their_neighbours(sql: str) -> None:
     assert check_read_only(sql) is None, f"false positive: {sql!r} -> {check_read_only(sql)}"
+
+
+def _best_time(sql: str) -> float:
+    """The fastest of three runs of `check_read_only`, so one slow scheduler tick does not count."""
+    import time
+
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        check_read_only(sql)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def _near_cap(item: str, opener: str = "SELECT x FROM t WHERE x IN (") -> str:
+    count = (_MAX_SQL_CHARS - len(opener) - 1) // (len(item) + 2)
+    return opener + ", ".join([item] * count) + ")"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "'a'",  # one literal per item: each one asks whether it stands as a table
+        "a, 'a'",  # a word between them, which a walk back would have to cross every time
+        "'a' 'a'",  # adjacent literals, which blank to one long run of spaces
+    ],
+)
+def test_the_file_target_check_stays_linear_near_the_length_cap(item: str) -> None:
+    """A statement near the cap made of string literals checks in about the time of one made of
+    numbers. The check once walked back over the whole statement for every literal, so a
+    50,000-character `IN ('a', …)` list took seconds against hundredths. The bound is relative to
+    that baseline, measured on the same machine, with a fixed allowance for a noisy CI runner."""
+    literals = _near_cap(item)
+    numbers = _near_cap("1" * len(item))
+    assert check_read_only(literals) is None
+    baseline = _best_time(numbers)
+    assert _best_time(literals) < 5 * baseline + 0.25, (baseline, item)
 
 
 def over_length_payload() -> str:

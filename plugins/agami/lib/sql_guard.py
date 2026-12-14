@@ -23,6 +23,7 @@ whole object rather than re-deriving a shape of their own.
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import NamedTuple
 
@@ -834,10 +835,21 @@ _DANGEROUS_FN_RE = re.compile(
 )
 
 
-# What may stand between FROM / JOIN and a string or quoted name: nothing, the prefix letter of an
-# `E'…'` / `N'…'` string, or a qualifier such as Spark's `parquet.` in `parquet.`/path``.
-_TARGET_PREFIX_RE = re.compile(r"(?:\b[A-Za-z]{1,2}|\b[A-Za-z_]\w*\s*\.)\s*$")
-_TARGET_KEYWORD_RE = re.compile(r"\b(FROM|JOIN)\s*$", re.IGNORECASE)
+# The words after which a string or quoted path stands where a table goes. FROM is one only when it
+# opens a clause (see `_Clauses`). The rest are DuckDB statements that take a table and read a
+# file named in its place: `(TABLE 'x.csv')`, `(SUMMARIZE 'x.csv')`, `(DESCRIBE 'x.csv')`,
+# `(SHOW 'x.csv')`, `(PIVOT 'x.csv' ON …)` and their aliases. None of them is followed by a string
+# in any other SQL, so a string after one is refused whatever it holds.
+_TABLE_KEYWORDS = frozenset({
+    "JOIN", "TABLE", "SUMMARIZE", "DESCRIBE", "SHOW",
+    "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER",
+})
+# Spark's file sources, which Spark and Databricks read as a path when they qualify a backticked
+# name: parquet.`data` reads the directory `data`, with no separator or suffix for
+# `_PATHLIKE_RE` to see. So a backticked name these qualify is refused whatever it holds.
+_SPARK_FILE_FORMATS = frozenset({
+    "csv", "json", "parquet", "orc", "avro", "text", "binaryfile", "delta", "xml",
+})
 # The words that open a clause. Walking back from a `,`, the first of these at the same depth says
 # whether the comma separates tables (`FROM a, 'x.csv'`) or anything else (`IN ('a', 'b')`). `ON`
 # and `USING` are not here: they sit inside a FROM clause, and `JOIN b ON …, 'x.csv'` is a table.
@@ -849,6 +861,8 @@ _CLAUSE_WORDS = frozenset({
 # `EXTRACT(YEAR FROM '2020-01-01')`, `TRIM(BOTH FROM ' x ')`, `SUBSTRING(s FROM 2)`.
 _FROM_ARGUMENT_FNS = frozenset({"EXTRACT", "TRIM", "SUBSTRING", "SUBSTR", "OVERLAY"})
 _TOKEN_RE = re.compile(r"\(|\)|[A-Za-z_][\w$]*")
+_SPACE_RUN_RE = re.compile(r"\s+")
+_WORD_RUN_RE = re.compile(r"\w+")
 # A quoted NAME is a file or URL to DuckDB (`FROM "/data/x.csv"`) and to Spark (`csv.`s3://…``)
 # when it reads as a path: a separator, a scheme, or a file suffix DuckDB opens by name.
 _PATHLIKE_RE = re.compile(
@@ -857,63 +871,126 @@ _PATHLIKE_RE = re.compile(
 )
 
 
-def _from_is_clause(text: str, at: int) -> bool:
-    """Whether the FROM ending at `text[:at]` opens a FROM clause rather than sitting in an argument.
+class _Clauses:
+    """Which clause each point of `text` sits in, read in one forward pass over its tokens.
 
-    `a IS DISTINCT FROM 'x'` compares, and `EXTRACT(YEAR FROM '…')` takes an argument. Any other
-    FROM is a clause, including DuckDB's FROM-first `(FROM 'x.csv')` inside a CTE.
+    The file-target check asks this once per string literal and quoted name. Answering by walking
+    back over the text before each one made the gate quadratic: a 50,000-character `IN ('a', …)`
+    list took seconds. Here every answer is a lookup, so the check stays linear in the statement.
     """
-    tokens = list(_TOKEN_RE.finditer(text, 0, at))
-    if len(tokens) >= 2 and tokens[-2].group(0).upper() == "DISTINCT":
-        return False
-    depth = 0
-    for index in range(len(tokens) - 2, -1, -1):
-        word = tokens[index].group(0)
-        if word == ")":
-            depth += 1
-        elif word == "(":
-            if depth == 0:
-                return not (index and tokens[index - 1].group(0).upper() in _FROM_ARGUMENT_FNS)
-            depth -= 1
-        elif depth == 0 and word.upper() == "SELECT":
-            return True
-    return True
+
+    def __init__(self, text: str, quoted: tuple[tuple[int, int], ...]) -> None:
+        self.text = text
+        # The maximal space runs and words, so stepping back over either is one search however
+        # long the run. A literal blanks to one space inside a run, so a step may start mid-run.
+        self._spaces = _Runs(_SPACE_RUN_RE, text)
+        self._words = _Runs(_WORD_RUN_RE, text)
+        self._starts: list[int] = []
+        self._in_list: list[bool] = []  # per token: whether a `,` after it separates FROM items
+        self._from_opens: dict[int, bool] = {}  # per FROM token start: whether it opens a clause
+        in_quotes = sorted(quoted)
+        quote_starts = [start for start, _ in in_quotes]
+        # One frame per open parenthesis: the word before it, whether a SELECT has appeared at its
+        # depth, and whether a `,` at its depth now separates the items of a FROM clause.
+        frames: list[list] = [["", False, False]]
+        previous = ""
+        for token in _TOKEN_RE.finditer(text):
+            word = token.group(0)
+            upper = word.upper()
+            frame = frames[-1]
+            if word == "(":
+                frames.append([previous, False, False])
+            elif word == ")":
+                if len(frames) > 1:
+                    frames.pop()
+            else:
+                if upper == "FROM":
+                    # `a IS DISTINCT FROM 'x'` compares and `EXTRACT(YEAR FROM …)` takes an
+                    # argument. Any other FROM is a clause, including DuckDB's FROM-first
+                    # `(FROM 'x.csv')` inside a CTE.
+                    self._from_opens[token.start()] = previous != "DISTINCT" and (
+                        frame[1] or frame[0] not in _FROM_ARGUMENT_FNS
+                    )
+                if upper == "SELECT":
+                    frame[1] = True
+                # A word inside a quoted name is a name: `"where"` does not open a clause.
+                if upper in _CLAUSE_WORDS and not _inside(in_quotes, quote_starts, token.start()):
+                    frame[2] = self._from_opens[token.start()] if upper == "FROM" else upper == "JOIN"
+            self._starts.append(token.start())
+            self._in_list.append(frames[-1][2])
+            previous = upper
+
+    def back_over_space(self, at: int) -> int:
+        return self._spaces.start_before(at)
+
+    def back_over_word(self, at: int) -> int:
+        return self._words.start_before(at)
+
+    def from_opens_clause(self, start: int) -> bool:
+        """Whether the FROM starting at `start` opens a FROM clause."""
+        return self._from_opens.get(start, True)
+
+    def in_table_list(self, comma: int) -> bool:
+        """Whether the `,` at `comma` separates items of a FROM clause."""
+        index = bisect.bisect_right(self._starts, comma) - 1
+        return index >= 0 and self._in_list[index]
 
 
-def _in_table_list(text: str, comma: int, quoted: tuple[tuple[int, int], ...]) -> bool:
-    """Whether the `,` at `text[comma]` separates items of a FROM clause.
+class _Runs:
+    """The maximal matches of a pattern over a text, to step back over the one before an offset."""
 
-    Walks back over tokens at the comma's own parenthesis depth to the word that opened the clause.
-    Words inside a quoted name are skipped: `"where"` is a name, not the clause.
+    def __init__(self, pattern: re.Pattern[str], text: str) -> None:
+        self._spans = [m.span() for m in pattern.finditer(text)]
+        self._starts = [start for start, _ in self._spans]
+
+    def start_before(self, at: int) -> int:
+        """The start of the match holding `text[at - 1]`, else `at`: a step back over the run."""
+        index = bisect.bisect_right(self._starts, at - 1) - 1
+        if index >= 0 and at - 1 < self._spans[index][1]:
+            return self._spans[index][0]
+        return at
+
+
+def _inside(spans: list[tuple[int, int]], starts: list[int], at: int) -> bool:
+    """Whether `at` falls inside one of `spans`, which are sorted and do not overlap."""
+    index = bisect.bisect_right(starts, at) - 1
+    return index >= 0 and at < spans[index][1]
+
+
+def _qualifier_before(clauses: _Clauses, at: int) -> tuple[str | None, int]:
+    """The qualifier word of `qualifier.<at>` and where it starts, else None and `at` unchanged."""
+    end = clauses.back_over_space(at)
+    if not end or clauses.text[end - 1] != ".":
+        return None, at
+    word_end = clauses.back_over_space(end - 1)
+    word_start = clauses.back_over_word(word_end)
+    word = clauses.text[word_start:word_end]
+    if not word or not (word[0].isalpha() or word[0] == "_"):
+        return None, at
+    return word, word_start
+
+
+def _stands_as_table(clauses: _Clauses, at: int) -> bool:
+    """Whether position `at` is where a table reference goes.
+
+    Steps back over what may stand between the clause word and the target: nothing, the prefix
+    letter of an `E'…'` / `N'…'` string, or a qualifier such as Spark's `parquet.`.
     """
-    depth = 0
-    for token in reversed(list(_TOKEN_RE.finditer(text, 0, comma))):
-        word = token.group(0)
-        if word == ")":
-            depth += 1
-        elif word == "(":
-            if depth == 0:
-                return False
-            depth -= 1
-        elif depth == 0 and word.upper() in _CLAUSE_WORDS:
-            if any(q_start <= token.start() < q_end for q_start, q_end in quoted):
-                continue
-            if word.upper() == "FROM":
-                return _from_is_clause(text, token.end())
-            return word.upper() == "JOIN"
-    return False
-
-
-def _stands_as_table(text: str, at: int, quoted: tuple[tuple[int, int], ...]) -> bool:
-    """Whether position `at` in `text` is where a table reference goes."""
-    before = text[:at].rstrip()
-    prefix = _TARGET_PREFIX_RE.search(before)
-    if prefix and not _TARGET_KEYWORD_RE.search(before):
-        before = before[: prefix.start()].rstrip()
-    keyword = _TARGET_KEYWORD_RE.search(before)
-    if keyword:
-        return keyword.group(1).upper() == "JOIN" or _from_is_clause(before, len(before))
-    return before.endswith(",") and _in_table_list(before, len(before) - 1, quoted)
+    text = clauses.text
+    qualifier, at = _qualifier_before(clauses, at)
+    end = clauses.back_over_space(at)
+    if qualifier is None:
+        start = clauses.back_over_word(end)
+        prefix = text[start:end]
+        if 1 <= len(prefix) <= 2 and prefix.isascii() and prefix.isalpha():
+            end = clauses.back_over_space(start)
+    start = clauses.back_over_word(end)
+    word = text[start:end].upper()
+    if word in _TABLE_KEYWORDS:
+        return True
+    if word == "FROM":
+        return clauses.from_opens_clause(start)
+    return bool(end) and text[end - 1] == "," and clauses.in_table_list(end - 1)
 
 
 def _file_target(sql: str, stripped: str) -> str | None:
@@ -922,17 +999,21 @@ def _file_target(sql: str, stripped: str) -> str | None:
     DuckDB reads `FROM 'x.csv'`, `FROM 'https://…'` and `FROM "/data/x.parquet"` as files, with no
     function call for `_DANGEROUS_FN_RE` to see; Spark reads `csv.`/path`` the same way. A string
     is never a table on any engine, so one in that position is refused whatever it holds. A quoted
-    name is refused there only when it reads as a path, since quoting an ordinary table is common.
+    name is refused there only when it reads as a path, or when it is backticked under a Spark
+    file format, since quoting an ordinary table is common.
     """
     neutral = _neutralize(sql)
-    quoted = neutral.quoted + neutral.backticked
+    clauses = _Clauses(stripped, neutral.quoted + neutral.backticked)
     for at in neutral.literals:
-        if _stands_as_table(stripped, min(at, len(stripped)), quoted):
+        if _stands_as_table(clauses, min(at, len(stripped))):
             return "a string in place of a table"
-    for start, end in quoted:
-        if end <= len(stripped) and _PATHLIKE_RE.search(stripped[start:end]):
-            if _stands_as_table(stripped, start, quoted):
-                return "a quoted path or URL in place of a table"
+    backticked = set(neutral.backticked)
+    for start, end in neutral.quoted + neutral.backticked:
+        qualifier, _ = _qualifier_before(clauses, start)
+        spark_file = (start, end) in backticked and (qualifier or "").lower() in _SPARK_FILE_FORMATS
+        named = spark_file or _PATHLIKE_RE.search(stripped[start:end])
+        if end <= len(stripped) and named and _stands_as_table(clauses, start):
+            return "a quoted path or URL in place of a table"
     return None
 
 
@@ -959,7 +1040,8 @@ def check_read_only(sql: str | None) -> Refusal | None:
           `pg_read_file`, `dblink`, `SLEEP`, `GET_LOCK`, `SYSTEM$…`, `OPENROWSET`,
           `read_csv`, ...)
       7. Reads a file by naming it as a table: a string, or a quoted path or URL, where a
-          table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`)
+          table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`, `(TABLE 'x.csv')`,
+          Spark's ``parquet.`data` ``)
     """
     if not sql or not sql.strip():
         return refuse(RULE_READ_ONLY, detail="empty statement", remediation=_REMEDIATION["empty"])

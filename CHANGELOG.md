@@ -25,9 +25,21 @@ below corresponds to one such version.
   `read_blob`, `read_duckdb`, `glob`, `sniff_csv`, and the extension readers such as `read_xlsx`,
   `st_read`, `delta_scan`, `iceberg_*` and the SQLite, Postgres and MySQL scanners), and a string,
   or a quoted path or URL, standing where a table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`,
-  Spark's ``csv.`/path` ``). The same pass refuses Databricks `read_files` and its streaming
-  readers, Oracle `BFILENAME` and the SQLite shell's `readfile` / `writefile`. SQLite's scalar
-  `glob(pattern, text)` is refused with DuckDB's `glob`; write `text GLOB pattern` instead.
+  Spark's ``csv.`/path` ``). That includes DuckDB's `TABLE`, `SUMMARIZE`, `DESCRIBE`, `SHOW`,
+  `PIVOT` and `UNPIVOT` (and their aliases) before a string or a quoted path, as in
+  `FROM (TABLE 'x.csv')`, and any backticked name qualified by a Spark file format (`csv`, `json`,
+  `parquet`, `orc`, `avro`, `text`, `binaryFile`, `delta`, `xml`), as in ``parquet.`data` ``. The
+  same pass refuses Databricks `read_files` and its streaming readers, Oracle `BFILENAME` and the
+  SQLite shell's `readfile` / `writefile`. SQLite's scalar `glob(pattern, text)` is refused with
+  DuckDB's `glob`; write `text GLOB pattern` instead.
+
+  **This can break an existing DuckDB datasource.** A view in the database file that reads an
+  external file, such as `CREATE VIEW events AS SELECT * FROM read_parquet('events.parquet')`,
+  now fails with DuckDB's `Permission Error: … file system operations are disabled by
+  configuration` when a query reads it, because the executor opens the database with external
+  access off. To keep it, materialise the data into a DuckDB table, for example
+  `CREATE TABLE events AS SELECT * FROM read_parquet('events.parquet')` run once in a DuckDB shell
+  of your own, and query the table instead of the view.
 
 ### Fixed
 
