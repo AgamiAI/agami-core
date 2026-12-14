@@ -39,27 +39,30 @@ def _default_label(a: Ambiguity) -> str | None:
     return next((fold(o.label) for o in a.options if o.default), None)
 
 
-def _merged(own: Ambiguity, twins: dict[str, Ambiguity]) -> dict[str, Any]:
-    """`own` as its datasource serves it, widened by every other datasource's entry of the same name.
+def _whens(versions: list[Ambiguity]) -> str:
+    """When any of them applies, each distinct condition once."""
+    distinct: dict[str, str] = {}
+    for v in versions:
+        distinct.setdefault(fold(v.when), v.when)
+    return " Or: ".join(distinct.values())
+
+
+def _merged(own: Ambiguity, theirs: list[tuple[str, Ambiguity]]) -> dict[str, Any]:
+    """`own` as its datasource serves it, widened by every entry of the same name elsewhere.
 
     - It asks when any of them asks, or when they would each answer with a different default.
     - It offers every option any of them declares. One only another datasource has names that
       datasource; a label they share keeps this datasource's `how`.
     - It marks a default only when all that declare one agree on it.
     - Its name and anchors stay this datasource's, so a recorded choice still matches its entry."""
-    versions = [own, *twins.values()]
+    versions = [own, *(a for _, a in theirs)]
     defaults = {d for d in map(_default_label, versions) if d is not None}
     asks = len(defaults) > 1 or any(v.behaviour == "ask" for v in versions)
-    entry = own.model_dump(exclude_defaults=True) | {"behaviour": "ask" if asks else own.behaviour}
 
-    whens, seen_whens = [own.when], {fold(own.when)}
     options = [o.model_dump(exclude_defaults=True) for o in own.options]
     labels = {fold(o.label) for o in own.options}
-    for datasource, twin in twins.items():
-        if fold(twin.when) not in seen_whens:
-            seen_whens.add(fold(twin.when))
-            whens.append(f"Or, from {datasource}: {twin.when}")
-        for o in twin.options:
+    for datasource, a in theirs:
+        for o in a.options:
             if fold(o.label) not in labels:
                 labels.add(fold(o.label))
                 options.append(o.model_dump(exclude_defaults=True) | {"datasource": datasource})
@@ -67,7 +70,12 @@ def _merged(own: Ambiguity, twins: dict[str, Ambiguity]) -> dict[str, Any]:
         o.pop("default", None)
         if len(defaults) == 1 and fold(o["label"]) in defaults:
             o["default"] = True
-    return entry | {"when": " ".join(whens), "options": options, "also_declared_by": list(twins)}
+    return own.model_dump(exclude_defaults=True) | {
+        "behaviour": "ask" if asks else own.behaviour,
+        "when": _whens(versions),
+        "options": options,
+        "also_declared_by": list(dict.fromkeys(ds for ds, _ in theirs)),
+    }
 
 
 def across_datasources(
@@ -79,24 +87,24 @@ def across_datasources(
     declares. `elsewhere`: a signpost for each question only others declare and at least one says to
     ask. Another datasource's `answer_and_offer` says nothing here: it describes how to answer from
     that datasource, and carrying it would put every model's small print in every reply."""
-    by_name: dict[str, dict[str, Ambiguity]] = {}
+    # Every declaration is kept: one datasource can spell a name two ways, and both have a say.
+    by_name: dict[str, list[tuple[str, Ambiguity]]] = {}
     for datasource in sorted(others):
-        # Two of one datasource's own entries can fold to one name; its `ask` is the one to keep.
-        for a in sorted(others[datasource], key=lambda a: a.behaviour != "ask"):
-            by_name.setdefault(fold(a.name), {}).setdefault(datasource, a)
+        for a in others[datasource]:
+            by_name.setdefault(fold(a.name), []).append((datasource, a))
 
     shared = {a.name: _merged(a, by_name[fold(a.name)]) for a in own if fold(a.name) in by_name}
     declared_here = {fold(a.name) for a in own}
     elsewhere = []
-    for name, versions in by_name.items():
-        asking = next(((ds, a) for ds, a in versions.items() if a.behaviour == "ask"), None)
+    for name, theirs in by_name.items():
+        asking = next(((ds, a) for ds, a in theirs if a.behaviour == "ask"), None)
         if name in declared_here or asking is None:
             continue
         datasource, a = asking
         elsewhere.append(
             {
                 "name": a.name,
-                "when": a.when,
+                "when": _whens([a, *(v for _, v in theirs)]),
                 "open": {"datasource": datasource, "ambiguity_names": [a.name]},
             }
         )

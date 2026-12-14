@@ -206,6 +206,7 @@ def test_three_datasources_are_all_read(deploy):
             "crm": [_entry(**offer) | {"when": "asked of crm"}, _entry("churn", **offer)],
             "ledger": [
                 _entry(options=("Ordered", "Booked")) | {"when": "asked of ledger"},
+                _entry("SALES") | {"when": "Asked of billing"},
                 _entry("churn"),
             ],
         }
@@ -214,8 +215,7 @@ def test_three_datasources_are_all_read(deploy):
     entry = _one(reply)
     assert entry["also_declared_by"] == ["crm", "ledger"] and entry["behaviour"] == "ask"
     assert [o["label"] for o in entry["options"]] == ["Ordered", "Paid", "Booked"]
-    for theirs in ("asked of billing", "asked of crm", "asked of ledger"):
-        assert theirs in entry["when"]
+    assert entry["when"] == "asked of billing Or: asked of crm Or: asked of ledger"
     # `crm` answers `churn` and `ledger` asks about it, so the signpost leads to the one that asks.
     (post,) = reply["ambiguity_signposts"]
     assert post["open"] == {"datasource": "ledger", "ambiguity_names": ["churn"]}
@@ -228,10 +228,30 @@ def test_a_signpost_to_a_shared_question_says_when_either_raises_it(deploy):
     assert "asked of ledger" in post["when"] and "asked of crm" in post["when"]
 
 
-def test_the_ask_is_kept_when_one_datasource_spells_a_name_two_ways(deploy):
-    theirs = [_entry("net sales", behaviour="answer_and_offer"), _entry("Net_Sales")]
-    deploy({"crm": theirs, "ledger": [_entry("net sales", behaviour="answer_and_offer")]})
-    assert _one(_ask("ledger"))["behaviour"] == "ask"
+@pytest.mark.parametrize("flip", [False, True], ids=["as declared", "reversed"])
+def test_every_spelling_one_datasource_uses_has_its_say(deploy, flip):
+    offer = {"behaviour": "answer_and_offer"}
+    theirs = [
+        _entry("net sales", **offer),
+        _entry("Net_Sales", options=("Invoiced", "Paid"), default="Invoiced", **offer),
+    ]
+    deploy({"crm": theirs[::-1] if flip else theirs, "ledger": [_entry("net sales", **offer)]})
+    entry = _one(_ask("ledger"))
+    assert entry["behaviour"] == "ask", "one of the two would answer with another default"
+    assert {o["label"] for o in entry["options"]} == {"Ordered", "Paid", "Invoiced"}
+    assert entry["also_declared_by"] == ["crm"]
+
+
+def test_a_signpost_elsewhere_says_when_any_of_them_raises_it(deploy):
+    deploy(
+        {
+            "billing": [],
+            "crm": [_entry() | {"when": "asked of crm"}],
+            "ledger": [_entry() | {"when": "asked of ledger"}],
+        }
+    )
+    (post,) = _ask("billing")["ambiguity_signposts"]
+    assert post["when"] == "asked of crm Or: asked of ledger"
 
 
 def test_what_a_neighbour_no_longer_serves_has_no_say(deploy):
