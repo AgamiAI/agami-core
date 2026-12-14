@@ -385,3 +385,17 @@ def test_the_console_script_entry_treats_ctrl_c_as_a_clean_exit(monkeypatch):
 
     monkeypatch.setattr(mcp_harness, "serve", interrupted)
     assert mcp_harness.main() == 0
+
+
+def test_running_the_module_exits_with_mains_code(monkeypatch, tmp_path):
+    """`python -m mcp_harness` exits with `main()`'s return code, in-process so coverage sees it."""
+    import io
+    import runpy
+
+    import pytest
+
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    with pytest.raises(SystemExit) as raised:
+        runpy.run_module("mcp_harness", run_name="__main__")
+    assert raised.value.code == 0

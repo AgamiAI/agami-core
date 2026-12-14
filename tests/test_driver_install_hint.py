@@ -57,3 +57,33 @@ def test_the_executor_relays_the_uvx_hint_for_a_missing_driver(tmp_path, monkeyp
     assert raised.value.code == 3
     assert raised.value.msg.startswith("duckdb not installed. ")
     assert "`--with duckdb`" in raised.value.msg
+
+
+@pytest.mark.parametrize(
+    "runner,blocked,package,extra",
+    [
+        ("_run_postgres", ["psycopg2"], "psycopg2-binary", "postgres"),
+        ("_run_mysql", ["pymysql"], "pymysql", "mysql"),
+        ("_run_snowflake", ["snowflake", "snowflake.connector"], "snowflake-connector-python",
+         "snowflake"),
+        ("_run_bigquery", ["google", "google.cloud", "google.cloud.bigquery"],
+         "google-cloud-bigquery", "bigquery"),
+        ("_run_sqlserver", ["pymssql"], "pymssql", "sqlserver"),
+        ("_run_oracle", ["oracledb"], "oracledb", "oracle"),
+        ("_run_databricks", ["databricks"], "databricks-sql-connector", "databricks"),
+        ("_run_trino", ["trino"], "trino", "trino"),
+    ],
+)
+def test_every_driver_names_its_package_and_extra(tmp_path, monkeypatch, runner, blocked, package,
+                                                  extra):
+    # Every engine's missing-driver branch goes through the same hint, so none is left saying
+    # `pip install` inside uvx. The driver import comes before any credential check.
+    prefix = _env(tmp_path / "uv" / "archive-v0" / "x", uv=True)
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    for module in blocked:
+        monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(execute_sql.ExecutorError) as raised:
+        getattr(execute_sql, runner)({}, "SELECT 1")
+    assert raised.value.code == 3
+    assert f"`--with {package}`" in raised.value.msg
+    assert f'agami-core[model,{extra}]' in raised.value.msg
