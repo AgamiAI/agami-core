@@ -45,6 +45,9 @@ jobs:
           found = {"marketplace metadata": market["metadata"]["version"]}
           found.update({f"marketplace plugin {p['name']}": p["version"] for p in market["plugins"]})
           found["plugin.json"] = json.load(open("plugins/agami/.claude-plugin/plugin.json"))["version"]
+          # The Agent Plugins / Open Plugins manifests are the same plugin for other hosts and directories.
+          found["Agent Plugins plugin.json"] = json.load(open("plugins/agami/plugin.json"))["version"]
+          found[".plugin/plugin.json"] = json.load(open("plugins/agami/.plugin/plugin.json"))["version"]
           with open("packages/agami-core/pyproject.toml", "rb") as f:
               found["pyproject.toml"] = tomllib.load(f)["project"]["version"]
           # The registry listings name the release they install, so a release that skipped them would
@@ -70,8 +73,8 @@ jobs:
             echo "draft: nothing is tested until it is marked ready for review"
             echo tests=false >> "$GITHUB_OUTPUT"; exit 0
           fi
-          versioned=".claude-plugin/marketplace.json plugins/agami/.claude-plugin/plugin.json packages/agami-core/pyproject.toml server.json mcpb/manifest.json"
-          release='^(CHANGELOG\.md|\.claude-plugin/marketplace\.json|plugins/agami/\.claude-plugin/plugin\.json|packages/agami-core/pyproject\.toml|server\.json|mcpb/manifest\.json)$'
+          versioned=".claude-plugin/marketplace.json plugins/agami/.claude-plugin/plugin.json plugins/agami/plugin.json plugins/agami/.plugin/plugin.json packages/agami-core/pyproject.toml server.json mcpb/manifest.json"
+          release='^(CHANGELOG\.md|\.claude-plugin/marketplace\.json|plugins/agami/\.claude-plugin/plugin\.json|plugins/agami/plugin\.json|plugins/agami/\.plugin/plugin\.json|packages/agami-core/pyproject\.toml|server\.json|mcpb/manifest\.json)$'
           files="$(git diff --name-only "$BASE...$HEAD")"
           other="$(printf '%s\n' "$files" | grep -vE '^$' | grep -vE "$release" || true)"
           # shellcheck disable=SC2086 # $versioned is a list of paths

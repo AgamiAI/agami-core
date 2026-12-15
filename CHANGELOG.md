@@ -12,6 +12,21 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **The plugin follows the Agent Plugins standard**, so hosts and plugin directories other than
+  Claude Code can find it. `plugins/agami/plugin.json` is its Agent Plugins 1.0.0 manifest, and
+  `plugins/agami/.plugin/plugin.json` the earlier Open Plugins one; both carry the same name,
+  version and description as the Claude manifest. A root `marketplace.json` lists the plugin at
+  `./plugins/agami` for readers that start from the repository root. No `mcp.json` ships with it:
+  the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
+
+### Fixed
+
+- **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
+  `./` source, but other marketplace readers prepend it and looked for the plugin under
+  `plugins/plugins/agami`.
+
 ## [0.10.0] — 2026-12-14
 
 ### Added
