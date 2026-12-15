@@ -28,6 +28,13 @@ VERSIONED = {
     "plugins/agami/.claude-plugin/plugin.json": json.dumps(
         {"name": "demo", "version": "1.0.0"}, indent=2
     ),
+    # The same plugin's Agent Plugins and Open Plugins manifests, for hosts other than Claude Code.
+    "plugins/agami/plugin.json": json.dumps(
+        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "demo",
+         "version": "1.0.0"},
+        indent=2,
+    ),
+    "plugins/agami/.plugin/plugin.json": json.dumps({"name": "demo", "version": "1.0.0"}, indent=2),
     "packages/agami-core/pyproject.toml": '[project]\nname = "demo"\nversion = "1.0.0"\n',
     # The registry listings carry the version too, and move with it in the release PR.
     "server.json": json.dumps(
@@ -115,7 +122,13 @@ def _classify(
 
 
 def _bumped() -> dict[str, str]:
-    return {path: text.replace("1.0.0", "1.0.1") for path, text in VERSIONED.items()}
+    # Only the version values: the Agent Plugins `$schema` URL names the spec's 1.0.0, not ours.
+    return {
+        path: text.replace('"version": "1.0.0"', '"version": "1.0.1"').replace(
+            'version = "1.0.0"', 'version = "1.0.1"'
+        )
+        for path, text in VERSIONED.items()
+    }
 
 
 def test_a_push_to_main_always_runs_the_tests(repo):
@@ -198,7 +211,10 @@ def test_the_version_check_passes_when_every_file_agrees(repo):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("path", ["server.json", "mcpb/manifest.json"])
+@pytest.mark.parametrize(
+    "path",
+    ["server.json", "mcpb/manifest.json", "plugins/agami/plugin.json", "plugins/agami/.plugin/plugin.json"],
+)
 def test_the_version_check_fails_a_release_that_skipped_a_registry_manifest(repo, path):
     # Every other file bumped, this one left behind: the exact release that used to merge green.
     root, _ = repo

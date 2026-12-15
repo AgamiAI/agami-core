@@ -146,10 +146,12 @@ When opening a PR that warrants a version bump, the checklist is:
 
 1. `.claude-plugin/marketplace.json` — bump both `metadata.version` and `plugins[0].version` to the same string.
 2. `plugins/agami/.claude-plugin/plugin.json` — bump `version`.
-3. `packages/agami-core/pyproject.toml` — bump `version` to that same string.
-4. `server.json` — bump `version` and `packages[0].version` (the MCP registry listing).
-5. `mcpb/manifest.json` — bump `version` (the MCPB bundle the release attaches for Smithery).
-6. Add a note to the PR description summarizing the user-visible change and which version it lands in.
+3. `plugins/agami/plugin.json` and `plugins/agami/.plugin/plugin.json` — bump `version` (the same
+   plugin's Agent Plugins and Open Plugins manifests, read by hosts and directories other than Claude Code).
+4. `packages/agami-core/pyproject.toml` — bump `version` to that same string.
+5. `server.json` — bump `version` and `packages[0].version` (the MCP registry listing).
+6. `mcpb/manifest.json` — bump `version` (the MCPB bundle the release attaches for Smithery).
+7. Add a note to the PR description summarizing the user-visible change and which version it lands in.
 
 Publishing is a **separate, deliberate step**: merging the bump ships nothing. `release-pypi.yml` and
 `release-image.yml` both trigger on `release: published`, so PyPI and GHCR only move once a GitHub
@@ -162,7 +164,8 @@ on the same release, once PyPI lists the version; it needs the `MCP_REGISTRY_PRI
 A release PR that touches only these version lines and the changelog heading still counts as
 release-only, so CI skips its tests. Keep every other line of `server.json` and
 `mcpb/manifest.json` version-free (the uvx argument carries no version; the registry client
-appends `agami-core==<version>` itself), or a release would run the full suite.
+appends `agami-core==<version>` itself), or a release would run the full suite. The root
+`marketplace.json` carries no version at all, so a release leaves it alone.
 
 Record notable user-visible changes in [`CHANGELOG.md`](CHANGELOG.md) (Keep a Changelog format) under the version that ships them.
 
