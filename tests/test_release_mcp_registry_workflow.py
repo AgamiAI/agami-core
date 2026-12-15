@@ -91,7 +91,12 @@ def test_the_key_reaches_the_tool_only_through_env():
         assert 'echo "$MCP_PRIVATE_KEY' not in step["run"], "the key must never be printed"
 
     login = steps[_step_index(steps, "login dns")]
-    assert login["run"].strip() == "./mcp-publisher login dns --domain agami.ai", login
+    assert login["run"].strip().endswith(
+        'MCP_PRIVATE_KEY="$seed" ./mcp-publisher login dns --domain agami.ai'
+    ), login
+    # The secret may be a PEM; the tool only ever gets the normalised hex seed, masked first.
+    assert 'seed="$(bash .github/scripts/mcp-registry-key.sh)"' in login["run"], login
+    assert 'echo "::add-mask::$seed"' in login["run"], login
     # mcp-publisher reads MCP_PRIVATE_KEY itself, so no flag puts the key on the command line.
     assert "--private-key" not in login["run"], login
     # The job-level env carries no secret, or every step would inherit it.
@@ -100,11 +105,14 @@ def test_the_key_reaches_the_tool_only_through_env():
 
 def test_a_missing_key_fails_the_run():
     steps = _job()["steps"]
-    check = steps[0]
-    assert SECRET in check["env"]["MCP_PRIVATE_KEY"], "the key check must come first"
-    assert '[ -z "$MCP_PRIVATE_KEY" ]' in check["run"], check["run"]
-    assert "::error::" in check["run"] and "exit 1" in check["run"], check["run"]
-    assert "[0-9a-fA-F]{64}" in check["run"], "the key must be checked as 64 hex characters"
+    # The first step that reads the key (the login reads it again).
+    check = next(i for i, s in enumerate(steps) if "mcp-registry-key.sh" in str(s.get("run", "")))
+    assert SECRET in steps[check]["env"]["MCP_PRIVATE_KEY"], steps[check]
+    gate = _step_index(steps, "https://pypi.org/pypi/agami-core/")
+    install = _step_index(steps, "mcp-publisher_linux_amd64.tar.gz")
+    assert check < gate < install, "the key check must come before the PyPI gate and any download"
+    # Only the checkout precedes it, so a bad key fails the run before anything else happens.
+    assert all("uses" in s for s in steps[:check]), steps[:check]
 
 
 def test_pypi_gate_runs_before_login_and_publish():

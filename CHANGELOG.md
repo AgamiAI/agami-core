@@ -22,7 +22,8 @@ below corresponds to one such version.
   the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
 - **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
-  with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI.
+  with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
+  secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
 
 ### Fixed
 
