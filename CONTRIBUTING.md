@@ -155,8 +155,9 @@ Publishing is a **separate, deliberate step**: merging the bump ships nothing. `
 `release-image.yml` both trigger on `release: published`, so PyPI and GHCR only move once a GitHub
 release is cut with a `v<version>` tag matching `packages/agami-core/pyproject.toml`. After the PyPI
 publish, the same workflow builds the MCPB bundle (`dev/build_mcpb.py`), validates it with the
-official MCPB tooling and attaches it to the release. Listing that bundle on Smithery and publishing
-`server.json` to the MCP registry are manual steps after that.
+official MCPB tooling and attaches it to the release. Listing that bundle on Smithery is a manual
+step after that. `release-mcp-registry.yml` publishes `server.json` to the MCP registry automatically
+on the same release, once PyPI lists the version; it needs the `MCP_REGISTRY_PRIVATE_KEY` repo secret.
 
 A release PR that touches only these version lines and the changelog heading still counts as
 release-only, so CI skips its tests. Keep every other line of `server.json` and
