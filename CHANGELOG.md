@@ -12,6 +12,12 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
+  workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
+  with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI.
+
 ## [0.10.0] — 2026-12-14
 
 ### Added

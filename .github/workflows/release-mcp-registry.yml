@@ -1,0 +1,136 @@
+name: Release MCP registry
+
+# Publishes server.json to the official MCP registry (registry.modelcontextprotocol.io) as
+# `ai.agami/agami-core`. The `ai.agami/` namespace is proven with DNS authentication: the agami.ai
+# apex carries a `v=MCPv1; k=ed25519; p=<public key>` TXT record, and this job signs a timestamp with
+# the matching private key.
+#
+# A separate workflow rather than a job in release-pypi.yml, because a dispatch there publishes to
+# TestPyPI. Here a dispatch from main publishes main's server.json to the real registry, which is how
+# a version already on PyPI gets listed without cutting a new release. Any other ref is refused. Either
+# way the listing only goes out once PyPI lists the exact version server.json installs: on a release
+# this job waits for release-pypi.yml's publish, on a dispatch it refuses a version PyPI doesn't have.
+#
+# Manual prerequisite (ONE-TIME): store the Ed25519 private key as the repo secret
+# MCP_REGISTRY_PRIVATE_KEY, as 64 hex characters (the raw 32-byte seed, not PEM). From a PEM key:
+#   openssl pkey -in key.pem -noout -text | sed -n '/priv:/,/pub:/p' | sed '1d;$d' | tr -d ' :\n'
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish-mcp-registry:
+    name: publish server.json -> MCP registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read   # checkout; the registry is authenticated by the DNS key, not a GitHub token
+    env:
+      # mcp-publisher is a release binary, pinned by version AND by the SHA-256 of the linux/amd64
+      # archive (from that release's registry_<version>_checksums.txt). Bumping it changes both lines.
+      MCP_PUBLISHER_VERSION: v1.8.20
+      MCP_PUBLISHER_SHA256: f190a1a2e86d424b63380737bf5b259a7ec2a41df223e507692ea9ed579eda68
+    steps:
+      # Fail before anything else when the key is absent or not the hex seed mcp-publisher reads, so a
+      # missing secret is a red run with a reason, never a silent pass. The key is only tested, never
+      # printed.
+      - name: Check the registry key is configured
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+        run: |
+          if [ -z "$MCP_PRIVATE_KEY" ]; then
+            echo "::error::The MCP_REGISTRY_PRIVATE_KEY repo secret is not set. Store the Ed25519 private key for the agami.ai TXT record as 64 hex characters."
+            exit 1
+          fi
+          # mcp-publisher trims only the ends of the value, so whitespace inside it is an error here too.
+          key="${MCP_PRIVATE_KEY#"${MCP_PRIVATE_KEY%%[![:space:]]*}"}"
+          key="${key%"${key##*[![:space:]]}"}"
+          if ! [[ "$key" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::MCP_REGISTRY_PRIVATE_KEY is not 64 hex characters. mcp-publisher takes the raw Ed25519 seed in hex, not a PEM file."
+            exit 1
+          fi
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      # The registry records whatever server.json says, permanently. So a release must carry the
+      # matching version, the manifest must install the version it lists, and PyPI must already serve
+      # it (the registry checks the package README for the mcp-name marker of that exact version). On
+      # a release, release-pypi.yml is publishing in parallel, so wait for it; a dispatch gets one look.
+      - name: Check server.json against the release and PyPI
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.error, urllib.request
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          server = json.load(open("server.json"))
+          version = server["version"]
+          pkg = server["packages"][0]
+          if pkg["registryType"] != "pypi" or pkg["identifier"] != "agami-core":
+              fail(f"server.json packages[0] is not the agami-core PyPI package: {pkg['registryType']}/{pkg['identifier']}")
+          if pkg["version"] != version:
+              fail(f"server.json version {version} != packages[0].version {pkg['version']}")
+
+          if os.environ["EVENT_NAME"] == "release":
+              tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+              if tag != version:
+                  fail(f"release tag {os.environ['GITHUB_REF_NAME']} != server.json version {version}")
+          elif os.environ["GITHUB_REF"] != "refs/heads/main":
+              # A listing is permanent, so a hand-run publishes only the reviewed server.json on main.
+              fail(f"run this by hand from main, not {os.environ['GITHUB_REF']}")
+
+          url = f"https://pypi.org/pypi/agami-core/{version}/json"
+          attempts = 40 if os.environ["EVENT_NAME"] == "release" else 1
+          for attempt in range(attempts):
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as resp:
+                      listed = json.load(resp)["info"]["version"]
+                  if listed != version:
+                      fail(f"PyPI answered {listed} for agami-core {version}")
+                  print(f"PyPI lists agami-core {version}")
+                  break
+              except urllib.error.HTTPError as err:
+                  if err.code != 404:
+                      fail(f"PyPI returned HTTP {err.code} for {url}")
+              if attempt + 1 < attempts:
+                  time.sleep(15)
+          else:
+              fail(f"PyPI does not list agami-core {version}; publish it there before the registry listing")
+          PY
+
+      - name: Install mcp-publisher (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${archive}"
+          echo "${MCP_PUBLISHER_SHA256}  ${archive}" | sha256sum --check --strict -
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive"
+          ./mcp-publisher --version
+
+      # mcp-publisher reads MCP_PRIVATE_KEY itself, which keeps the key off the command line (where
+      # other processes on the runner could read it) and out of the log.
+      - name: Log in to the MCP registry (DNS, agami.ai)
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+        run: ./mcp-publisher login dns --domain agami.ai
+
+      - name: Publish server.json
+        run: ./mcp-publisher publish
+
+      - name: Log out
+        if: always()
+        run: if [ -x ./mcp-publisher ]; then ./mcp-publisher logout; fi
