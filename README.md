@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><strong>The governance layer between AI and your data. Local. Private. Yours.</strong></p>
+<p align="center"><strong>The governance layer between AI and your data.</strong></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-fair--code-blue.svg" alt="License: fair-code"></a>
@@ -22,6 +22,8 @@
 **agami-core** is the source-available distribution of [Agami](https://agami.ai), the governance layer between AI and your data. It's a semantic layer built by AI agents and approved by your team.
 
 AI guesses your business logic and gets it confidently wrong. agami-core gives Claude your team's definitions (approved joins, signed-off metrics) and shows the SQL behind each answer. Same question, same answer, every time. It builds itself from your live schema, messy or clean, and gets better with each correction. The rules live in the model, not the prompt.
+
+A hosted version is available at [agami.ai](https://agami.ai), and you can try it on public data at [public.agami.ai](https://public.agami.ai).
 
 Real enterprise schemas have thousands of tables, mostly undocumented, with columns named `col_47` and three definitions of "revenue". That's the problem this solves.
 
@@ -53,7 +55,7 @@ Each path is walked through in full below ([Quickstart](#quickstart-under-5-minu
 
 - ✅ **Governed answers, not guesses** — every join is FK-derived or human-approved; every metric is signed off (name + role) before the runtime trusts it.
 - 🧾 **A receipt on every answer** — the literal SQL, the tables touched, the relationships used, and the model version it pinned. Reproducible, auditable.
-- 🔒 **Local and private** — runs inside Claude Code via Bash/Read/Write. Credentials, schema, and results never touch a server we operate.
+- 🔒 **Runs locally**: agami-core works inside Claude Code, VS Code, or Cursor through Bash, Read, and Write. When you run it locally, your credentials, schema, and results stay on your machine.
 - 🧩 **A portable semantic model** — plain YAML you own and can keep in git (subject areas, tables, entities, metrics, relationships). No lock-in.
 - 📋 **Built the way your warehouse's owners describe it** — when the joins aren't declared (a star schema of views, keys named for their role), fill in a [model spec workbook](plugins/agami/shared/model-spec-format.md) and the model is built exactly as it says.
 - 🎯 **Proof it still answers correctly** — keep a golden dataset of questions with agreed answers, and re-score the model against it whenever it changes.
