@@ -24,6 +24,12 @@ below corresponds to one such version.
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
   secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
+- **agami-core installs as a Gemini CLI extension**:
+  `gemini extensions install https://github.com/AgamiAI/agami-core`. A root `gemini-extension.json`
+  starts the local stdio MCP server with uvx, and the extension's database type setting picks the
+  driver (Postgres when left empty). A short `GEMINI.md` tells Gemini what to do when no model is
+  built yet or a driver is missing. The manifest's version moves with the other release versions,
+  so the Gemini CLI extension gallery can list each tagged release.
 
 ### Fixed
 

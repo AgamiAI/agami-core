@@ -56,6 +56,8 @@ jobs:
           found["server.json"] = server["version"]
           found.update({f"server.json package {p['identifier']}": p["version"] for p in server["packages"]})
           found["mcpb/manifest.json"] = json.load(open("mcpb/manifest.json"))["version"]
+          # The Gemini CLI gallery reads this manifest, and its version must equal the release tag.
+          found["gemini-extension.json"] = json.load(open("gemini-extension.json"))["version"]
           if len(set(found.values())) != 1:
               sys.exit(f"release versions disagree: {found}")
           print("release versions agree:", found["pyproject.toml"])
@@ -73,8 +75,8 @@ jobs:
             echo "draft: nothing is tested until it is marked ready for review"
             echo tests=false >> "$GITHUB_OUTPUT"; exit 0
           fi
-          versioned=".claude-plugin/marketplace.json plugins/agami/.claude-plugin/plugin.json plugins/agami/plugin.json plugins/agami/.plugin/plugin.json packages/agami-core/pyproject.toml server.json mcpb/manifest.json"
-          release='^(CHANGELOG\.md|\.claude-plugin/marketplace\.json|plugins/agami/\.claude-plugin/plugin\.json|plugins/agami/plugin\.json|plugins/agami/\.plugin/plugin\.json|packages/agami-core/pyproject\.toml|server\.json|mcpb/manifest\.json)$'
+          versioned=".claude-plugin/marketplace.json plugins/agami/.claude-plugin/plugin.json plugins/agami/plugin.json plugins/agami/.plugin/plugin.json packages/agami-core/pyproject.toml server.json mcpb/manifest.json gemini-extension.json"
+          release='^(CHANGELOG\.md|\.claude-plugin/marketplace\.json|plugins/agami/\.claude-plugin/plugin\.json|plugins/agami/plugin\.json|plugins/agami/\.plugin/plugin\.json|packages/agami-core/pyproject\.toml|server\.json|mcpb/manifest\.json|gemini-extension\.json)$'
           files="$(git diff --name-only "$BASE...$HEAD")"
           other="$(printf '%s\n' "$files" | grep -vE '^$' | grep -vE "$release" || true)"
           # shellcheck disable=SC2086 # $versioned is a list of paths

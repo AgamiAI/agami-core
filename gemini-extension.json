@@ -1,0 +1,26 @@
+{
+  "name": "agami-core",
+  "version": "0.10.0",
+  "description": "The governance layer between AI and your data: a governed semantic model and read-only SQL with a receipt. Runs locally.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "agami": {
+      "command": "uvx",
+      "args": ["--with", "agami-core[model,${AGAMI_DATABASE:-postgres}]", "agami-core"]
+    }
+  },
+  "settings": [
+    {
+      "name": "Database type",
+      "description": "Installs the driver for it. One of: postgres, redshift, mysql, snowflake, bigquery, duckdb, sqlserver, oracle, databricks, trino, sqlite. Leave empty for postgres.",
+      "envVar": "AGAMI_DATABASE",
+      "sensitive": false
+    },
+    {
+      "name": "Profile",
+      "description": "Which semantic-model profile to serve. Leave empty for the one /agami-connect created.",
+      "envVar": "AGAMI_PROFILE",
+      "sensitive": false
+    }
+  ]
+}

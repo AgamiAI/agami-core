@@ -151,7 +151,8 @@ When opening a PR that warrants a version bump, the checklist is:
 4. `packages/agami-core/pyproject.toml` — bump `version` to that same string.
 5. `server.json` — bump `version` and `packages[0].version` (the MCP registry listing).
 6. `mcpb/manifest.json` — bump `version` (the MCPB bundle the release attaches for Smithery).
-7. Add a note to the PR description summarizing the user-visible change and which version it lands in.
+7. `gemini-extension.json`: bump `version`, which the Gemini CLI gallery expects to equal the release tag.
+8. Add a note to the PR description summarizing the user-visible change and which version it lands in.
 
 Publishing is a **separate, deliberate step**: merging the bump ships nothing. `release-pypi.yml` and
 `release-image.yml` both trigger on `release: published`, so PyPI and GHCR only move once a GitHub

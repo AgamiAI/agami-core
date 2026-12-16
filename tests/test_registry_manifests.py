@@ -1,9 +1,10 @@
 """The MCP registry manifests launch a command the package actually installs, with a driver.
 
-server.json (the official MCP registry) starts the stdio server as `agami-core` through uvx, and
+server.json (the official MCP registry) starts the stdio server as `agami-core` through uvx,
 mcpb/manifest.json (the MCPB bundle Smithery and Claude Desktop install) starts it through
-`uv run`. If the console script, the registry name, the versions or the driver extras drift apart,
-every listing breaks at install time, after the listing is already public.
+`uv run`, and gemini-extension.json (the Gemini CLI extension gallery) starts it through uvx. If the
+console script, the registry name, the versions or the driver extras drift apart, every listing
+breaks at install time, after the listing is already public.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = REPO_ROOT / "packages" / "agami-core"
 PYPROJECT = PACKAGE / "pyproject.toml"
 MANIFEST = REPO_ROOT / "mcpb" / "manifest.json"
+GEMINI_MANIFEST = REPO_ROOT / "gemini-extension.json"
 
 sys.path.insert(0, str(REPO_ROOT / "dev"))
 import build_mcpb  # noqa: E402
@@ -37,6 +39,11 @@ REGISTRY_NAME = "ai.agami/agami-core"
 # appended spec as an executable name.
 LAUNCH_WITH = "agami-core[model,{database}]"
 
+# Gemini CLI expands `${VAR:-default}` in an extension's `args` from the extension's own settings, so
+# the database setting picks the driver extra and an empty one falls back to Postgres. A version here
+# would make the release PR change a non-version line; uvx resolves the newest release instead.
+GEMINI_LAUNCH_WITH = "agami-core[model,${AGAMI_DATABASE:-postgres}]"
+
 
 def _server_json() -> dict:
     return json.loads((REPO_ROOT / "server.json").read_text())
@@ -44,6 +51,10 @@ def _server_json() -> dict:
 
 def _manifest() -> dict:
     return json.loads(MANIFEST.read_text())
+
+
+def _gemini() -> dict:
+    return json.loads(GEMINI_MANIFEST.read_text())
 
 
 def _pyproject_field(table: str, key: str) -> str:
@@ -91,6 +102,7 @@ def test_every_manifest_is_at_the_package_version():
     assert server["version"] == version
     assert [p["version"] for p in server["packages"]] == [version]
     assert _manifest()["version"] == version
+    assert _gemini()["version"] == version
 
 
 def test_server_json_installs_the_package_with_a_driver_the_user_picks():
@@ -191,3 +203,38 @@ def test_glama_lists_maintainers():
     glama = json.loads((REPO_ROOT / "glama.json").read_text())
     assert glama["$schema"] == "https://glama.ai/mcp/schemas/server.json"
     assert glama["maintainers"] and all(isinstance(m, str) and m for m in glama["maintainers"])
+
+
+
+def test_gemini_manifest_has_the_fields_the_gallery_reads():
+    gemini = _gemini()
+    # Gemini CLI refuses an extension without these, or with any other character in the name.
+    assert gemini["name"] == _pyproject_field("project", "name")
+    assert re.fullmatch(r"[a-z0-9-]+", gemini["name"])
+    assert gemini["description"]
+    assert (REPO_ROOT / gemini["contextFileName"]).is_file()
+
+
+def test_gemini_manifest_launches_the_stdio_server_with_the_chosen_driver():
+    (server,) = _gemini()["mcpServers"].values()
+    assert server["command"] == "uvx"
+    # The last argument is the console script, which test_console_script_points_at_the_stdio_server
+    # holds to the server.
+    assert server["args"] == ["--with", GEMINI_LAUNCH_WITH, "agami-core"]
+    assert _pyproject_field("project.scripts", "agami-core")
+    default = re.search(r"\$\{AGAMI_DATABASE:-([a-z]+)\}", server["args"][1]).group(1)
+    assert default in _driver_extras()
+    assert not re.search(r"\d+\.\d+\.\d+", json.dumps(server)), (
+        "a pinned version in an argument makes the release PR change a non-version line"
+    )
+
+
+def test_gemini_settings_name_every_driver():
+    settings = {s["envVar"]: s for s in _gemini()["settings"]}
+    assert set(settings) == {"AGAMI_DATABASE", "AGAMI_PROFILE"}
+    assert all(s["name"] and s["description"] and s["sensitive"] is False for s in settings.values())
+    # Gemini CLI has no choice list, so the description is the list; it must name every extra.
+    description = settings["AGAMI_DATABASE"]["description"]
+    listed = re.search(r"One of: ([a-z, ]+)\.", description).group(1).split(", ")
+    assert listed == _driver_extras()
+    assert "Leave empty for postgres." in description, "the fallback named here is the one in args"

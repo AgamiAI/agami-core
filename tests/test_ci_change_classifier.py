@@ -52,6 +52,15 @@ VERSIONED = {
         indent=2,
     ),
     "mcpb/manifest.json": json.dumps({"name": "demo", "version": "1.0.0"}, indent=2),
+    # The Gemini CLI extension manifest, whose version the gallery compares with the release tag.
+    "gemini-extension.json": json.dumps(
+        {
+            "name": "demo",
+            "version": "1.0.0",
+            "mcpServers": {"demo": {"command": "uvx", "args": ["--with", "demo[model]", "demo"]}},
+        },
+        indent=2,
+    ),
 }
 
 
@@ -180,6 +189,15 @@ def test_a_release_pr_runs_no_tests(repo):
             },
             id="a_non_version_line_in_a_registry_manifest",
         ),
+        pytest.param(
+            {
+                **_bumped(),
+                "gemini-extension.json": _bumped()["gemini-extension.json"].replace(
+                    "demo[model]", "demo[model,postgres]"
+                ),
+            },
+            id="a_non_version_line_in_the_gemini_manifest",
+        ),
     ],
 )
 def test_anything_short_of_a_pure_release_runs_the_tests(repo, files):
@@ -213,7 +231,13 @@ def test_the_version_check_passes_when_every_file_agrees(repo):
 
 @pytest.mark.parametrize(
     "path",
-    ["server.json", "mcpb/manifest.json", "plugins/agami/plugin.json", "plugins/agami/.plugin/plugin.json"],
+    [
+        "server.json",
+        "mcpb/manifest.json",
+        "plugins/agami/plugin.json",
+        "plugins/agami/.plugin/plugin.json",
+        "gemini-extension.json",
+    ],
 )
 def test_the_version_check_fails_a_release_that_skipped_a_registry_manifest(repo, path):
     # Every other file bumped, this one left behind: the exact release that used to merge green.
