@@ -132,3 +132,87 @@ def test_the_root_marketplace_carries_no_version():
     root = _json(REPO_ROOT / "marketplace.json")
     assert "version" not in root.get("metadata", {})
     assert all("version" not in entry for entry in root["plugins"])
+
+
+# --- directory listings ------------------------------------------------------------------------
+# Claude's plugin directory reads displayName, icon and the listing URLs from the Claude manifest,
+# and the plugin's README as the listing's description. Antigravity's marketplace needs a display
+# name, a logo, a README and an author; for an Agent Plugins manifest its own keys sit under
+# extensions["com.google.antigravity"], because the 1.0.0 schema is closed at the top level.
+
+ANTIGRAVITY = "com.google.antigravity"
+GITHUB_BLOB = "https://github.com/AgamiAI/agami-core/blob/main/"
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    # The IHDR chunk is always first: width and height are the two big-endian ints after its tag.
+    head = path.read_bytes()[:24]
+    assert head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR", f"{path} is not a PNG"
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def _in_plugin(relative: str) -> Path:
+    path = (PLUGIN / relative).resolve()
+    assert path.is_relative_to(PLUGIN.resolve()), relative
+    assert path.is_file(), relative
+    return path
+
+
+def test_the_claude_manifest_carries_the_directory_listing_fields():
+    claude = _claude_manifest()
+    assert claude["displayName"].strip()
+    assert claude["author"]["name"] and claude["author"]["url"].startswith("https://")
+    for field in ("homepage", "documentationUrl", "supportUrl", "privacyPolicyUrl"):
+        assert claude[field].startswith("https://"), field
+    # The two links into this repository must land on files that exist on main.
+    for field in ("documentationUrl", "privacyPolicyUrl"):
+        assert claude[field].startswith(GITHUB_BLOB), field
+        assert (REPO_ROOT / claude[field].removeprefix(GITHUB_BLOB)).is_file(), field
+
+
+def test_the_icon_is_a_square_png_the_directory_accepts():
+    # The directory takes a square PNG of 512 to 2048 px under 2 MB; SVG and WebP are refused.
+    icon = _in_plugin(_claude_manifest()["icon"])
+    assert icon.suffix == ".png" and icon.stat().st_size < 2 * 1024 * 1024
+    width, height = _png_size(icon)
+    assert width == height and 512 <= width <= 2048, (width, height)
+
+
+def test_antigravity_reads_the_same_name_and_logo_as_claude():
+    claude = _claude_manifest()
+    listing = _json(PLUGIN / "plugin.json")["extensions"][ANTIGRAVITY]
+    assert listing["displayName"] == claude["displayName"]
+    # Antigravity's rule: a brand title, with no host name in front and no "Plugin" or "MCP" after.
+    name = listing["displayName"]
+    assert not re.match(r"(?i)(antigravity|gemini|claude|cursor)\b", name)
+    assert not re.search(r"(?i)\b(plugin|mcp)$", name)
+    # One logo for both listings, so they cannot show different marks.
+    assert _in_plugin(listing["logo"]) == _in_plugin(claude["icon"])
+    prompts = listing["suggestedPrompts"]
+    assert 1 <= len(prompts) <= 3 and all(p.strip() for p in prompts)
+
+
+def test_every_manifest_and_marketplace_entry_carries_the_same_keywords():
+    claude = _claude_manifest()["keywords"]
+    assert claude and all(k == k.lower() for k in claude)
+    assert _json(PLUGIN / "plugin.json")["keywords"] == claude
+    for index in ("marketplace.json", ".claude-plugin/marketplace.json"):
+        (entry,) = _json(REPO_ROOT / index)["plugins"]
+        assert entry["keywords"] == claude, index
+
+
+def test_the_plugin_folder_has_a_readme_a_listing_can_show():
+    # Both directories show the plugin folder's README. Claude's counts at least 40 words outside
+    # code blocks; the plugin folder is all an installer gets, so its links are absolute.
+    text = (PLUGIN / "README.md").read_text(encoding="utf-8")
+    prose = re.sub(r"```.*?```", "", text, flags=re.S)
+    assert len(prose.split()) >= 40
+    assert GITHUB_BLOB + "docs/privacy.md" in text
+    assert "https://github.com/AgamiAI/agami-core/issues" in text
+    assert "governance layer" in text and "trust layer" not in text
+    assert not re.search(r"\]\((?!https://)", text), "relative link in the plugin README"
+
+
+def test_the_plugin_has_no_top_level_bin_directory():
+    # claude.ai and Cowork refuse to install a plugin with a top-level bin/.
+    assert not (PLUGIN / "bin").exists()

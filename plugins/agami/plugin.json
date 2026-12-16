@@ -10,5 +10,26 @@
   },
   "homepage": "https://github.com/AgamiAI/agami-core",
   "repository": "https://github.com/AgamiAI/agami-core",
-  "license": "LicenseRef-Agami-FUL"
+  "license": "LicenseRef-Agami-FUL",
+  "keywords": [
+    "database",
+    "governance",
+    "governance-layer",
+    "semantic-layer",
+    "semantic-model",
+    "sql",
+    "postgres",
+    "snowflake"
+  ],
+  "extensions": {
+    "com.google.antigravity": {
+      "displayName": "Agami",
+      "logo": ".claude-plugin/icon.png",
+      "suggestedPrompts": [
+        "Connect the built-in sample database",
+        "Who are the top 5 customers by total spend?",
+        "Show me what in the semantic model still needs sign-off"
+      ]
+    }
+  }
 }

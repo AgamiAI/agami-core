@@ -20,6 +20,14 @@ below corresponds to one such version.
   version and description as the Claude manifest. A root `marketplace.json` lists the plugin at
   `./plugins/agami` for readers that start from the repository root. No `mcp.json` ships with it:
   the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
+- **The plugin is ready to list in Claude's plugin directory and Google Antigravity's marketplace.**
+  `plugins/agami/README.md` says what the plugin does, how to install it in each host, and what it
+  runs and reaches, with links to the privacy page and to GitHub issues for support. The plugin has a
+  square icon at `.claude-plugin/icon.png`. The Claude manifest gains a display name ("Agami"), the
+  icon, keywords, and documentation, support and privacy policy links. The Agent Plugins manifest
+  gains the same keywords and, under `extensions["com.google.antigravity"]`, the display name, the
+  same icon as its logo, and three suggested prompts. Tests hold the listing fields, the icon's size
+  and the README to what each directory accepts.
 - **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
