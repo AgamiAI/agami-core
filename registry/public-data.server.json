@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ai.agami/public-data",
+  "title": "Agami Public Data",
+  "description": "Query public education data with governed SQL. Built on agami-core, #2 on BIRD LiveSQLBench Large.",
+  "version": "1.0.0",
+  "websiteUrl": "https://public.agami.ai",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://public.agami.ai/mcp"
+    }
+  ]
+}

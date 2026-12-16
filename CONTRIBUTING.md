@@ -160,6 +160,8 @@ publish, the same workflow builds the MCPB bundle (`dev/build_mcpb.py`), validat
 official MCPB tooling and attaches it to the release. Listing that bundle on Smithery is a manual
 step after that. `release-mcp-registry.yml` publishes `server.json` to the MCP registry automatically
 on the same release, once PyPI lists the version; it needs the `MCP_REGISTRY_PRIVATE_KEY` repo secret.
+To (re)publish the hosted Agami Public Data entry, bump `version` in `registry/public-data.server.json`,
+merge it, then run `release-mcp-registry.yml` by hand from main with `manifest: public-data`.
 
 A release PR that touches only these version lines and the changelog heading still counts as
 release-only, so CI skips its tests. Keep every other line of `server.json` and

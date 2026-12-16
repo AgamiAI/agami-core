@@ -5,6 +5,8 @@ other test exercises it. A registry listing is permanent once published, and the
 signing key for the whole `ai.agami/` namespace, so this locks the invariants it promises: the
 triggers, a pinned and checksum-verified mcp-publisher, a checkout that leaves no token behind, the
 key reaching the tool only through env from its secret, and the PyPI gate running before any login.
+A dispatch can instead publish the hosted Public Data listing, which has no package and so no PyPI
+gate; a release can never pick it, and a hand run of either publishes only from main.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "release-mcp-registry.yml"
 SECRET = "secrets.MCP_REGISTRY_PRIVATE_KEY"
+PUBLIC_DATA = "registry/public-data.server.json"
 
 
 def _load():
@@ -42,6 +45,25 @@ def test_triggers_are_release_and_dispatch():
     _, triggers = _load()
     assert set(triggers) == {"release", "workflow_dispatch"}, triggers
     assert triggers["release"]["types"] == ["published"], triggers
+
+
+def test_a_dispatch_picks_the_listing_and_defaults_to_agami_core():
+    _, triggers = _load()
+    manifest = triggers["workflow_dispatch"]["inputs"]["manifest"]
+    assert manifest["type"] == "choice", manifest
+    assert manifest["options"] == ["agami-core", "public-data"], manifest
+    assert manifest["default"] == "agami-core", manifest
+
+
+def test_only_a_dispatch_can_publish_the_public_data_listing():
+    chosen = _job()["env"]["REGISTRY_MANIFEST"]
+    # A release has no inputs, so it must fall through to server.json; the event check makes that
+    # explicit rather than relying on an empty input.
+    assert "github.event_name == 'workflow_dispatch'" in chosen, chosen
+    assert "inputs.manifest == 'public-data'" in chosen, chosen
+    assert f"'{PUBLIC_DATA}'" in chosen, chosen
+    assert chosen.rstrip(" }").endswith("|| 'server.json'"), chosen
+    assert (WORKFLOW.parent.parent.parent / PUBLIC_DATA).is_file()
 
 
 def test_least_privilege_permissions():
@@ -129,6 +151,28 @@ def test_pypi_gate_runs_before_login_and_publish():
     assert "GITHUB_REF_NAME" in gate_run, "a release must match its tag"
     assert '!= "refs/heads/main"' in gate_run, "a dispatch publishes only main's server.json"
     assert "attempts = 40 if" in gate_run and "else 1" in gate_run, gate_run
+    # The PyPI gate is agami-core's: it reads server.json, so it runs only when that is the manifest.
+    assert steps[gate]["if"] == "env.REGISTRY_MANIFEST == 'server.json'", steps[gate]
+
+
+def test_public_data_gate_runs_before_login_and_holds_main_only():
+    steps = _job()["steps"]
+    gate = _step_index(steps, "ai.agami/public-data")
+    install = _step_index(steps, "mcp-publisher_linux_amd64.tar.gz")
+    login = _step_index(steps, "login dns")
+    assert gate < install < login, (gate, install, login)
+    assert steps[gate]["if"] == f"env.REGISTRY_MANIFEST == '{PUBLIC_DATA}'", steps[gate]
+    gate_run = steps[gate]["run"]
+    assert '!= "refs/heads/main"' in gate_run, "a hand run publishes only main's manifest"
+    assert 'server.get("packages")' in gate_run, "the remote-only listing must carry no package"
+    assert '["https://public.agami.ai/mcp"]' in gate_run, gate_run
+    assert SECRET not in json.dumps(steps[gate]), steps[gate]
+
+
+def test_publish_sends_the_chosen_manifest():
+    steps = _job()["steps"]
+    publish = steps[_step_index(steps, "./mcp-publisher publish")]["run"]
+    assert publish.strip() == './mcp-publisher publish "$REGISTRY_MANIFEST"', publish
 
 
 def test_pypi_publish_stays_in_its_own_workflow():

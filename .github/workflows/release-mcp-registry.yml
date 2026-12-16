@@ -1,7 +1,10 @@
 name: Release MCP registry
 
 # Publishes server.json to the official MCP registry (registry.modelcontextprotocol.io) as
-# `ai.agami/agami-core`. The `ai.agami/` namespace is proven with DNS authentication: the agami.ai
+# `ai.agami/agami-core`. A dispatch with `manifest: public-data` instead publishes
+# registry/public-data.server.json as `ai.agami/public-data`, the hosted Agami Public Data server at
+# https://public.agami.ai/mcp. That listing has only a remote URL and no package, so it has no PyPI
+# gate and keeps its own version; a release never publishes it. The `ai.agami/` namespace is proven with DNS authentication: the agami.ai
 # apex carries a `v=MCPv1; k=ed25519; p=<public key>` TXT record, and this job signs a timestamp with
 # the matching private key.
 #
@@ -11,6 +14,8 @@ name: Release MCP registry
 # way the listing only goes out once PyPI lists the exact version server.json installs: on a release
 # this job waits for release-pypi.yml's publish, on a dispatch it refuses a version PyPI doesn't have.
 #
+# Either way a hand run publishes only from main, because a listing is permanent.
+#
 # Manual prerequisite (ONE-TIME): store the Ed25519 private key as the repo secret
 # MCP_REGISTRY_PRIVATE_KEY, either as the PEM OpenSSL wrote (-----BEGIN PRIVATE KEY----- ...) or as
 # the 64-hex-character seed. .github/scripts/mcp-registry-key.sh turns either into the hex seed.
@@ -19,6 +24,14 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      manifest:
+        description: Which listing to publish. agami-core is server.json; public-data is the hosted Public Data server.
+        type: choice
+        options:
+          - agami-core
+          - public-data
+        default: agami-core
 
 concurrency:
   group: mcp-registry
@@ -36,6 +49,9 @@ jobs:
       # archive (from that release's registry_<version>_checksums.txt). Bumping it changes both lines.
       MCP_PUBLISHER_VERSION: v1.8.20
       MCP_PUBLISHER_SHA256: f190a1a2e86d424b63380737bf5b259a7ec2a41df223e507692ea9ed579eda68
+      # The manifest this run publishes. Only a dispatch can pick the Public Data listing; a release
+      # always publishes server.json, the listing that follows agami-core's version.
+      REGISTRY_MANIFEST: ${{ github.event_name == 'workflow_dispatch' && inputs.manifest == 'public-data' && 'registry/public-data.server.json' || 'server.json' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -55,6 +71,7 @@ jobs:
       # it (the registry checks the package README for the mcp-name marker of that exact version). On
       # a release, release-pypi.yml is publishing in parallel, so wait for it; a dispatch gets one look.
       - name: Check server.json against the release and PyPI
+        if: env.REGISTRY_MANIFEST == 'server.json'
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -100,6 +117,33 @@ jobs:
               fail(f"PyPI does not list agami-core {version}; publish it there before the registry listing")
           PY
 
+      # The Public Data listing installs nothing, so there is no PyPI version to wait for. It is checked
+      # instead for what it must be: a hand run from main, the ai.agami/public-data name, no package,
+      # and only the public https URL on public.agami.ai.
+      - name: Check the Public Data manifest
+        if: env.REGISTRY_MANIFEST == 'registry/public-data.server.json'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              # A listing is permanent, so a hand-run publishes only the reviewed manifest on main.
+              fail(f"run this by hand from main, not {os.environ['GITHUB_REF']}")
+          server = json.load(open(os.environ["REGISTRY_MANIFEST"]))
+          if server["name"] != "ai.agami/public-data":
+              fail(f"the Public Data manifest is named {server['name']}")
+          if server.get("packages"):
+              fail("the Public Data manifest must list no package; it is a remote server only")
+          urls = [r["url"] for r in server["remotes"]]
+          if urls != ["https://public.agami.ai/mcp"]:
+              fail(f"the Public Data manifest must list only https://public.agami.ai/mcp, not {urls}")
+          print(f"publishing ai.agami/public-data {server['version']}")
+          PY
+
       - name: Install mcp-publisher (pinned, checksum-verified)
         run: |
           set -euo pipefail
@@ -122,8 +166,9 @@ jobs:
           echo "::add-mask::$seed"
           MCP_PRIVATE_KEY="$seed" ./mcp-publisher login dns --domain agami.ai
 
-      - name: Publish server.json
-        run: ./mcp-publisher publish
+      # mcp-publisher takes the manifest path as its one argument, and reads ./server.json without it.
+      - name: Publish the manifest
+        run: ./mcp-publisher publish "$REGISTRY_MANIFEST"
 
       - name: Log out
         if: always()
