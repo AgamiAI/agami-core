@@ -12,7 +12,7 @@ model** where every join is FK-derived or human-approved and every metric is sig
 runtime trusts it. Every answer then ships a **receipt** — the exact SQL it ran and the model
 version it pinned — so a silent join mistake never reaches you as a confident wrong number.
 
-It runs **locally**: credentials, schema, and query results never leave your machine.
+It runs **locally** and makes no network calls of its own: credentials and the semantic model stay in files on your machine.
 
 ## Most people don't `pip install` this
 

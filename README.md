@@ -55,7 +55,7 @@ Each path is walked through in full below ([Quickstart](#quickstart-under-5-minu
 
 - ✅ **Governed answers, not guesses** — every join is FK-derived or human-approved; every metric is signed off (name + role) before the runtime trusts it.
 - 🧾 **A receipt on every answer** — the literal SQL, the tables touched, the relationships used, and the model version it pinned. Reproducible, auditable.
-- 🔒 **Runs locally**: agami-core works inside Claude Code, VS Code, or Cursor through Bash, Read, and Write. When you run it locally, your credentials, schema, and results stay on your machine.
+- 🔒 **Runs locally**: agami-core works inside Claude Code (CLI, VS Code, or Cursor) through Bash, Read, and Write, and makes no network calls of its own. Credentials and the semantic model stay in files on your machine. See [privacy](docs/privacy.md) for what your AI assistant sends its model provider.
 - 🧩 **A portable semantic model** — plain YAML you own and can keep in git (subject areas, tables, entities, metrics, relationships). No lock-in.
 - 📋 **Built the way your warehouse's owners describe it** — when the joins aren't declared (a star schema of views, keys named for their role), fill in a [model spec workbook](plugins/agami/shared/model-spec-format.md) and the model is built exactly as it says.
 - 🎯 **Proof it still answers correctly** — keep a golden dataset of questions with agreed answers, and re-score the model against it whenever it changes.
