@@ -29,6 +29,16 @@ below corresponds to one such version.
   clients, the credentials file, the bundled sample as a zero-setup first run, a first-run check
   and troubleshooting. The README's install section links to it.
 
+### Changed
+
+- **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
+  README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
+  `marketplace.json`), the package README and the docs say "governance layer" where they said
+  "trust layer". The README tagline drops "Local. Private. Yours.", the "Local and private" point now
+  says what is true of agami-core (it runs in your own tools, and your credentials and data stay on
+  your machine), and the README notes the hosted version at agami.ai and the public data demo.
+  Links to the README's old `#the-trust-layer` section still land on it.
+
 ### Fixed
 
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
