@@ -13,7 +13,7 @@ Run agami on your own machines, for your own people (multi-user included):
 - **NL→SQL + local execution** against your DB (Postgres / Supabase / Redshift /
   MySQL / Snowflake / BigQuery / SQL Server / Oracle / Databricks / Trino / DuckDB /
   SQLite).
-- The **trust layer**: confidence, sign-off, receipts, snapshots, git-native history.
+- The **governance layer**: confidence, sign-off, receipts, snapshots, git-native history.
 - **Corrections** + the `examples.yaml` few-shot library.
 - The **local MCP server** (`agami serve`) — stdio, no auth, no network.
   See [mcp-server.md](mcp-server.md).

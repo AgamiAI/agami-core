@@ -25,6 +25,16 @@ below corresponds to one such version.
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
   secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
 
+### Changed
+
+- **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
+  README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
+  `marketplace.json`), the package README and the docs say "governance layer" where they said
+  "trust layer". The README tagline drops "Local. Private. Yours.", the "Local and private" point now
+  says what is true of agami-core (it runs in your own tools, and your credentials and data stay on
+  your machine), and the README notes the hosted version at agami.ai and the public data demo.
+  Links to the README's old `#the-trust-layer` section still land on it.
+
 ### Fixed
 
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a

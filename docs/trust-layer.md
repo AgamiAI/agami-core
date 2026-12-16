@@ -1,4 +1,4 @@
-# The trust layer (in depth)
+# The governance layer (in depth)
 
 Most AI data agents quietly pick a join, quietly pick a definition of "revenue",
 and quietly return a number. agami makes every one of those decisions **auditable**:
@@ -7,7 +7,7 @@ approved by a named person — and every answer carries a receipt showing which.
 everything else sent to the AI client, says only *whether* a definition is approved; who approved
 it stays in the model, for the people who own it.
 
-This page is the deep dive. For the summary, see the [README](../README.md#the-trust-layer).
+This page is the deep dive. For the summary, see the [README](../README.md#the-governance-layer).
 
 ## How it works, in three moves
 
@@ -24,7 +24,7 @@ This page is the deep dive. For the summary, see the [README](../README.md#the-t
    receipt says *that* plainly too, rather than leaving the section empty and letting
    silence read as clean.
 
-There is **no threshold to tune.** The trust layer is driven by review *state*
+There is **no threshold to tune.** The governance layer is driven by review *state*
 (`unreviewed` / `approved` / `rejected` / `stale`), not a numeric score you configure —
 so "governed" means a person or the database vouched for it, not "the confidence was
 above 0.8".
