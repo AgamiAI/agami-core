@@ -132,3 +132,74 @@ def test_the_root_marketplace_carries_no_version():
     root = _json(REPO_ROOT / "marketplace.json")
     assert "version" not in root.get("metadata", {})
     assert all("version" not in entry for entry in root["plugins"])
+
+
+# --- directory listings ------------------------------------------------------------------------
+# Claude's plugin directory shows the plugin folder's README as the listing's description and takes
+# its icon from `.claude-plugin/icon.png`; the display name and the listing links are entered in the
+# developer portal's own form, not in the manifest (see the closed key set below).
+
+GITHUB_BLOB = "https://github.com/AgamiAI/agami-core/blob/main/"
+# The Claude manifest's top-level keys, closed. Claude Code 2.1.75 and earlier (back to at least
+# 2.0.76) reject a manifest with any key they don't know, `displayName` and `icon` included, and then
+# load no plugin at all: everyone on those versions who updated would lose every skill with no
+# error. Newer clients strip unknown keys, so only an old client shows the break. A key is added
+# here only once the oldest client we support accepts it.
+CLAUDE_MANIFEST_FIELDS = {
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+}
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    # The IHDR chunk is always first: width and height are the two big-endian ints after its tag.
+    head = path.read_bytes()[:24]
+    assert head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR", f"{path} is not a PNG"
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def test_the_claude_manifest_carries_only_keys_every_supported_client_accepts():
+    manifest = _claude_manifest()
+    assert set(manifest) <= CLAUDE_MANIFEST_FIELDS, set(manifest) - CLAUDE_MANIFEST_FIELDS
+    assert set(manifest["author"]) <= {"name", "email", "url"}
+
+
+def test_the_icon_is_a_square_png_the_directory_accepts():
+    # `claude plugin validate` asks for a square PNG of 512 to 2048 px under 2 MB at
+    # .claude-plugin/icon.png; SVG and WebP are refused.
+    icon = PLUGIN / ".claude-plugin" / "icon.png"
+    assert icon.stat().st_size < 2 * 1024 * 1024
+    width, height = _png_size(icon)
+    assert width == height and 512 <= width <= 2048, (width, height)
+
+
+def test_every_manifest_and_marketplace_entry_carries_the_same_keywords():
+    claude = _claude_manifest()["keywords"]
+    assert claude and all(k == k.lower() for k in claude)
+    assert _json(PLUGIN / "plugin.json")["keywords"] == claude
+    for index in ("marketplace.json", ".claude-plugin/marketplace.json"):
+        (entry,) = _json(REPO_ROOT / index)["plugins"]
+        assert entry["keywords"] == claude, index
+
+
+def test_the_plugin_folder_has_a_readme_a_listing_can_show():
+    # Claude's pre-submission checklist blocks a plugin folder whose README has fewer than 40 words
+    # outside code blocks. The plugin folder is all an installer gets, so its links are absolute.
+    text = (PLUGIN / "README.md").read_text(encoding="utf-8")
+    prose = re.sub(r"```.*?```", "", text, flags=re.S)
+    assert len(prose.split()) >= 40
+    assert GITHUB_BLOB + "docs/privacy.md" in text
+    assert "https://github.com/AgamiAI/agami-core/issues" in text
+    assert "governance layer" in text and "trust layer" not in text
+    assert not re.search(r"\]\((?!https://)", text), "relative link in the plugin README"
+
+
+def test_the_plugin_has_no_top_level_bin_directory():
+    # claude.ai and Cowork refuse to install a plugin with a top-level bin/.
+    assert not (PLUGIN / "bin").exists()

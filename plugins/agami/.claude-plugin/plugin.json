@@ -9,5 +9,15 @@
   },
   "homepage": "https://github.com/AgamiAI/agami-core",
   "repository": "https://github.com/AgamiAI/agami-core",
-  "license": "LicenseRef-Agami-FUL"
+  "license": "LicenseRef-Agami-FUL",
+  "keywords": [
+    "database",
+    "governance",
+    "governance-layer",
+    "semantic-layer",
+    "semantic-model",
+    "sql",
+    "postgres",
+    "snowflake"
+  ]
 }
