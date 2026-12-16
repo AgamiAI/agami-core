@@ -100,13 +100,16 @@ So: **bump the version on any commit that changes user-visible behavior.**
 
 ### When to bump what
 
-The version lives in **four places across three files**. They must always match:
+The version lives in **seven places across five files**. They must always match, and CI's "release
+versions agree" step fails the build when one does not:
 
 - `.claude-plugin/marketplace.json` — `metadata.version` and `plugins[0].version`
 - `plugins/agami/.claude-plugin/plugin.json` — `version`
 - `packages/agami-core/pyproject.toml` — `version`, the one published to PyPI. `release-pypi.yml`
   fails the publish when the release tag doesn't match it, so a bump that misses this file doesn't
   ship a wrong version — it doesn't ship at all.
+- `server.json` — `version` and `packages[0].version`, the release the MCP registry listing installs
+- `mcpb/manifest.json` — `version`, the release the MCPB bundle pins
 
 Use semver:
 
@@ -143,12 +146,26 @@ When opening a PR that warrants a version bump, the checklist is:
 
 1. `.claude-plugin/marketplace.json` — bump both `metadata.version` and `plugins[0].version` to the same string.
 2. `plugins/agami/.claude-plugin/plugin.json` — bump `version`.
-3. `packages/agami-core/pyproject.toml` — bump `version` to that same string.
-4. Add a note to the PR description summarizing the user-visible change and which version it lands in.
+3. `plugins/agami/plugin.json` and `plugins/agami/.plugin/plugin.json` — bump `version` (the same
+   plugin's Agent Plugins and Open Plugins manifests, read by hosts and directories other than Claude Code).
+4. `packages/agami-core/pyproject.toml` — bump `version` to that same string.
+5. `server.json` — bump `version` and `packages[0].version` (the MCP registry listing).
+6. `mcpb/manifest.json` — bump `version` (the MCPB bundle the release attaches for Smithery).
+7. Add a note to the PR description summarizing the user-visible change and which version it lands in.
 
 Publishing is a **separate, deliberate step**: merging the bump ships nothing. `release-pypi.yml` and
 `release-image.yml` both trigger on `release: published`, so PyPI and GHCR only move once a GitHub
-release is cut with a `v<version>` tag matching `packages/agami-core/pyproject.toml`.
+release is cut with a `v<version>` tag matching `packages/agami-core/pyproject.toml`. After the PyPI
+publish, the same workflow builds the MCPB bundle (`dev/build_mcpb.py`), validates it with the
+official MCPB tooling and attaches it to the release. Listing that bundle on Smithery is a manual
+step after that. `release-mcp-registry.yml` publishes `server.json` to the MCP registry automatically
+on the same release, once PyPI lists the version; it needs the `MCP_REGISTRY_PRIVATE_KEY` repo secret.
+
+A release PR that touches only these version lines and the changelog heading still counts as
+release-only, so CI skips its tests. Keep every other line of `server.json` and
+`mcpb/manifest.json` version-free (the uvx argument carries no version; the registry client
+appends `agami-core==<version>` itself), or a release would run the full suite. The root
+`marketplace.json` carries no version at all, so a release leaves it alone.
 
 Record notable user-visible changes in [`CHANGELOG.md`](CHANGELOG.md) (Keep a Changelog format) under the version that ships them.
 

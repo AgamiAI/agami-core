@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -39,7 +40,10 @@ from contextvars import ContextVar, Token
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from ports import Org
 
 # ---------------------------------------------------------------------------
 # Paths & config resolution (mirrors execute_sql.py / file-layout.md exactly)
@@ -57,6 +61,7 @@ from guardrail import (
     RECEIPT_GOVERNANCE_DISABLED,
     RECEIPT_NO_MODEL,
     RULE_AUDIT_UNAVAILABLE,
+    RULE_STORE_UNAVAILABLE,
     Envelope,
     Failure,
     Receipt,
@@ -65,6 +70,7 @@ from guardrail import (
     receipt_from_assembled,
     undetermined_receipt,
 )
+from ports import clean_client_name
 
 # The tool edge's logger. The audit write is best-effort — it must never break an answer — but
 # "best-effort" is not "silent": a permanently broken sink has to be distinguishable from a working
@@ -210,6 +216,10 @@ _SHARED_INSTRUCTIONS = (
     "`result_affected` is true and an `unmatched` output column are each a real gap between what "
     "the org means and what the answer counted — name the "
     "number affected and why, and re-run when the question wanted the other reading.\n"
+    # Launch review C5: the numbers were right and the comparison drawn from them was wrong, because
+    # the model ranked and subtracted by reading the table.
+    "Comparisons: any ranking, ratio, gap or difference you state in an answer must come from a "
+    "column the query computed, never from mental arithmetic on the returned table.\n"
     "Caller identity: when a tool result includes `caller_identity`, that is the verified asker — "
     "resolve any self-referential term in the question ('my', 'me', 'I', 'mine') against it, never "
     "against a stored example's SQL, even one you are otherwise mirroring closely.\n"
@@ -945,6 +955,22 @@ def _current_org_id() -> str:
 # store), and the request never reaches the handler — only this contextvar does.
 current_org_id = _current_org_id
 
+# The organization THIS TOOL CALL named and the resolver placed it in, under a multi-tenant resolver
+# (`ports.CallOrgResolver`). The transport sets it, together with `_current_org_ctx`, inside the context
+# the one handler runs in — never on the request — so two calls in flight on one connection each see
+# their own. None outside such a call: on a single-tenant deployment, on an `org_free` tool, and on
+# every path that is not an MCP tool call.
+_call_org_ctx: ContextVar[Org | None] = ContextVar("agami_call_org", default=None)
+
+
+def current_call_org() -> Org | None:
+    """The `ports.Org` this tool call named and was placed in, or None when the call named none.
+
+    Distinct from `current_org_id`, which always answers: that one falls back to the request's org and
+    then the deployment's. A consumer that must not guess — a check that would otherwise read a
+    remembered selection — asks this instead, and treats None as "not inside a per-call org"."""
+    return _call_org_ctx.get()
+
 
 def _credential_org_id() -> str:
     """The org that selects WAREHOUSE CREDENTIALS — deliberately NOT always the row-scoping org.
@@ -1231,12 +1257,16 @@ def tool_list_datasources(_args: dict[str, Any]) -> str:
             # the literal 'default' when several are served and none is named, and reporting that
             # would read as a real account (#253); the data tools refuse that omission already.
             listed = any(d["datasource"] == active for d in out)
+            # `count` so a client states how many datasources there are from the server rather than
+            # by counting the list by eye (launch review D-E: "17 datasources" beside 16 listed).
             return json.dumps(
-                {"datasources": out, "active_datasource": active if listed else None}, separators=REPLY_SEPARATORS
+                {"datasources": out, "count": len(out), "active_datasource": active if listed else None},
+                separators=REPLY_SEPARATORS,
             )
         return json.dumps(
             {
                 "datasources": [],
+                "count": 0,
                 "note": "No models deployed to this server yet. Load one with the deploy's model "
                 "loader (model_deploy scans <artifacts_dir>/*/datasource.yaml).",
             },
@@ -1273,11 +1303,14 @@ def tool_list_datasources(_args: dict[str, Any]) -> str:
         return json.dumps(
             {
                 "datasources": [],
+                "count": 0,
                 "note": "No profiles found in your credentials file. Run the agami-connect skill first.",
             },
             separators=REPLY_SEPARATORS,
         )
-    return json.dumps({"datasources": out, "active_datasource": active}, separators=REPLY_SEPARATORS)
+    return json.dumps(
+        {"datasources": out, "count": len(out), "active_datasource": active}, separators=REPLY_SEPARATORS
+    )
 
 
 def _dialect_fields(engine: "str | None") -> dict[str, Any]:
@@ -3718,7 +3751,11 @@ def _finalize_execution(
     try:
         from semantic_model import units  # stdlib-only; safe even without model deps
 
-        markdown = units.format_table(columns, data_rows, unit_map, _resolve_labels(profile, sql))
+        # Readable headers in the table a person sees (launch review D-A); `columns` below keeps
+        # the raw aliases, which is what anything reading the rows by name needs.
+        markdown = units.format_table(
+            columns, data_rows, unit_map, _resolve_labels(profile, sql), humanize_headers=True
+        )
     except Exception:
         markdown = None
 
@@ -3865,7 +3902,39 @@ def _point_to_declaring_datasource(env: Envelope, sql: str | None, profile: str 
     return _replace(env, refusal=_replace(refusal, remediation=remediation))
 
 
-def _log_refusal(env: Envelope, profile: str | None) -> None:
+# Which surface the in-flight call came through, for the refusal log line: `mcp_http` sets "mcp" for
+# a /mcp request. Unset means some other caller — a consumer running the tools in-process (a web
+# chat, say) can set its own name here.
+_call_surface_ctx: ContextVar[str | None] = ContextVar("agami_call_surface", default=None)
+
+# The rules whose `detail` names what the statement reached for, echoed from the caller's own SQL
+# and already sanitized and capped by the gate (`runtime._echo_identifiers`).
+_RULES_NAMING_AN_IDENTIFIER = frozenset({"column_scope", "table_scope"})
+
+
+def _refusal_offending(refusal: Any) -> str | None:
+    """The table(s) or column(s) a scope refusal names, or None for every other rule.
+
+    Taken from the detail's first sentence — `query references column(s) not in the semantic
+    model: a.x, b.y — only …` — so it carries the caller's own identifiers and nothing the model
+    declares."""
+    if refusal.rule not in _RULES_NAMING_AN_IDENTIFIER:
+        return None
+    _, sep, rest = refusal.detail.partition(": ")
+    if not sep:
+        return None
+    return rest.split(" — ", 1)[0][:LOG_DATASOURCE_MAX_CHARS] or None
+
+
+def _sql_fingerprint(sql: str | None) -> str:
+    """A short SHA-256 prefix of the statement: enough to tell whether two refusals are the same SQL
+    and to find it in the audit row, without the statement itself reaching the log."""
+    if not sql:
+        return "-"
+    return hashlib.sha256(sql.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _log_refusal(env: Envelope, profile: str | None, sql: str | None = None) -> None:
     """One server-log line per refused statement, beside the audit rows `_record_execution` writes.
 
     The audit rows are the record; this is what an operator watching the server's own log sees
@@ -3885,15 +3954,23 @@ def _log_refusal(env: Envelope, profile: str | None) -> None:
     `datasource` is the one caller-written field, and a read-only refusal is reached before anything
     checks that the name exists — so it is cut to a bound and written as a repr. Bare, a newline in it
     started a second line of exactly this shape, naming whatever rule and organization the caller
-    chose."""
+    chose.
+
+    Launch review (Part 2) added three fields: the surface the call came through, the identifiers a
+    scope refusal names (the caller's own, already echoed back to it in `detail`, bounded and as a
+    repr), and a SHA-256 prefix of the statement — never the statement."""
     if env.status != "refused" or env.refusal is None:
         return
     _LOG.warning(
-        "execute_sql refused: rule=%s datasource=%r org_id=%s audit_id=%s",
+        "execute_sql refused: rule=%s datasource=%r org_id=%s audit_id=%s surface=%s "
+        "offending=%r sql_sha256=%s",
         env.refusal.rule,
         (profile or "")[:LOG_DATASOURCE_MAX_CHARS],
         _current_org_id(),
         env.audit_id or "-",
+        _call_surface_ctx.get() or "-",
+        _refusal_offending(env.refusal),
+        _sql_fingerprint(sql),
     )
 
 
@@ -3981,7 +4058,7 @@ def _emit(
     # Logged BEFORE the audit write: on a served deployment that write is load-bearing and re-raises
     # when it fails (`_record_query`), and a refusal whose row could not be written is exactly the one
     # an operator most needs to see in the server log.
-    _log_refusal(env, profile)
+    _log_refusal(env, profile, sql)
     _record_execution(env, sql=sql, profile=profile, args=args, row_count=row_count)
     # Publish the TYPED outcome for the tool-call recorder (ACE-098). It runs later, in the
     # transport's `finally`, where the Envelope no longer exists and only this serialized string
@@ -4288,8 +4365,28 @@ def _fitting(entries: list[Any], budget: int) -> list[Any]:
     return kept
 
 
+def _column_holds(key: str, value: Any) -> bool:
+    """Whether a parameter with a column of its own is stored there. Each such column holds one
+    shape — `basis` a list, `example` an object, the rest text — and a value of another shape is
+    stored as NULL, which a call refused by its schema can send."""
+    if key == "basis":
+        return isinstance(value, list)
+    if key == "example":
+        return isinstance(value, dict)
+    return isinstance(value, str)
+
+
+def _text_argument(args: dict[str, Any], key: str) -> str | None:
+    """A text column's value off the arguments, or None when the call sent something else."""
+    value = args.get(key)
+    return value if isinstance(value, str) else None
+
+
 def _bounded_arguments(name: str, raw: dict[str, Any]) -> str | None:
-    """The parameters a call was sent, bounded, except those with a column of their own.
+    """The parameters a call was sent, bounded, except those stored in a column of their own.
+
+    One with a column of its own but of a shape that column cannot hold is kept here instead, so a
+    row still shows what a call refused for its arguments was sent.
 
     For one of core's own tools, only the parameters core's own schema declares for it (#625): a
     property a consumer adds to that tool is the consumer's, and core cannot know what it holds or
@@ -4301,7 +4398,11 @@ def _bounded_arguments(name: str, raw: dict[str, Any]) -> str | None:
     own = _OWN_COLUMN_ARGUMENTS | ({"example"} if name == "execute_sql" else set())
     declared = _CORE_DECLARED_ARGUMENTS.get(name)
     values, truncated = _audit_value(
-        {k: v for k, v in raw.items() if k not in own and (declared is None or k in declared)}
+        {
+            k: v
+            for k, v in raw.items()
+            if not (k in own and _column_holds(k, v)) and (declared is None or k in declared)
+        }
     )
     if not values:
         return None
@@ -4410,6 +4511,31 @@ def _record_execution(
         # Keyed on the RULE rather than on a flag threaded down from the gate: the rule is the fact,
         # a flag would be a second way to say it, and the two could disagree.
         return
+    if refusal is not None and refusal.rule == RULE_STORE_UNAVAILABLE:
+        # The store failed while the model was read, so this write is likely to fail the same way.
+        # Attempted, because the store may be back by now and the refusal is worth keeping; not
+        # load-bearing, because nothing ran — the rule principle 7 enforces is "no answer without a
+        # record", and a refusal is not an answer. Raising here would turn the "busy, try again"
+        # refusal into an error at the serializer, as `audit_unavailable` would without its skip.
+        try:
+            _write_query_record(env, sql=sql, profile=profile, args=args, row_count=row_count)
+        except Exception as exc:
+            _LOG.warning("query-execution audit write for store_unavailable failed: %s",
+                         type(exc).__name__)
+        return
+    _write_query_record(env, sql=sql, profile=profile, args=args, row_count=row_count)
+
+
+def _write_query_record(
+    env: Envelope,
+    *,
+    sql: str | None,
+    profile: str | None,
+    args: dict[str, Any] | None,
+    row_count: int,
+) -> None:
+    """The body of `_record_execution`: build the row from the Envelope and write it."""
+    refusal = env.refusal
     stored_sql, sql_truncated = _bounded_audit_sql(sql or "")
     # The RAW driver text, for the operator only — the caller's `failure.message` is the classified
     # value-free sentence and stays that way. Present only when the chokepoint ran in THIS process:
@@ -5010,9 +5136,13 @@ def record_tool_call(
     org_id: str | None = None,
     datasource: str | None = None,
     missed: list[dict[str, Any]] | None = None,
+    client_app: str | None = None,
 ) -> None:
-    """Record one MCP tool call to the activity log (the transport calls this for **every** tool). The
-    audit-grade fields are server-observed; `success`/`row_count`/`error_kind` are derived from the
+    """Record one MCP tool call to the activity log. The HTTP transport (`mcp_http`) calls this once for
+    **every** call to a tool it serves, including one refused before its handler ran: for arguments
+    that do not fit the tool's `inputSchema` (`error_kind` `schema_invalid`) or for an organization
+    it could not be placed in. A call naming no tool this caller can see has no row; the stdio server
+    keeps no activity log. The audit-grade fields are server-observed; `success`/`row_count`/`error_kind` are derived from the
     result (a tool returns a refusal or failure body without raising, so `raised` alone would see
     almost nothing). The self-report fields (`user_question`/`agent_query`/`thread_id`) are whatever
     Claude supplied — may be None.
@@ -5052,6 +5182,9 @@ def record_tool_call(
     - `missed` is the names the handler found the model lacked, each `{kind, name,
       did_you_mean}`, bounded here. Like `datasource` it is an independent override, not one of the
       coherent trio: a partial miss is still a success.
+    - `client_app` is the calling app's name as the authenticated principal carries it
+      (`Principal.client`, #737), cleaned here for the reason `basis` is bounded here. Never read off
+      `arguments`: it comes from sign-in, not from anything the model sends. None is "not recorded".
     """
     args = arguments or {}
     derived_success, derived_row_count, derived_error_kind = True, None, None
@@ -5171,11 +5304,14 @@ def record_tool_call(
         "actor": actor,
         # The datasource the call RAN against when the handler published one (#328), else the argument.
         # `datasource_source` keeps what the argument alone used to show: whether the client named it.
-        "datasource": datasource or args.get("datasource"),
+        "datasource": datasource or _text_argument(args, "datasource"),
         "datasource_source": (
-            "explicit" if args.get("datasource") else ("resolved" if datasource else None)
+            "explicit"
+            if _text_argument(args, "datasource")
+            else ("resolved" if datasource else None)
         ),
-        "sql": args.get("sql"),
+        # Text only: a call refused by its schema can send any shape, and the record holds text.
+        "sql": _text_argument(args, "sql"),
         "row_count": derived_row_count if isinstance(derived_row_count, int) else None,
         "execution_ms": execution_ms,
         "success": derived_success,
@@ -5201,9 +5337,9 @@ def record_tool_call(
         # consumer tool carrying an `example` key of its own would otherwise write a claim nothing
         # verified into columns the migration says are NULL for every other tool.
         **(_example_claim(args.get("example")) if name == "execute_sql" else _NO_EXAMPLE_CLAIM),
-        "thread_id": thread_id if thread_id is not None else args.get("thread_id"),
+        "thread_id": thread_id if thread_id is not None else _text_argument(args, "thread_id"),
         "correlation_id": (  # the turn (one user question)
-            correlation_id if correlation_id is not None else args.get("correlation_id")
+            correlation_id if correlation_id is not None else _text_argument(args, "correlation_id")
         ),
         # The statement, where one ran. A plain override rather than one of the coherent trio: it is
         # an identity, so a stated value cannot contradict a derived one the way an outcome can.
@@ -5218,6 +5354,7 @@ def record_tool_call(
         # The size of the text the client received; a call that raised sent none.
         "result_chars": result_chars,
         "result_tokens_est": math.ceil(result_chars / 4) if result_chars is not None else None,
+        "client_app": clean_client_name(client_app),
     }
     if org_id is not None:
         # Set rather than left absent, so `_record_tool_call`'s `setdefault` keeps it instead of
@@ -5361,7 +5498,14 @@ def _record_tool_call(rec: dict[str, Any]) -> None:
             DbActivitySink(store).record_tool_call(ToolCallRecord(**rec))
         finally:
             store.close()
-    except Exception:
+    except Exception as exc:
+        # `store_unavailable` is best-effort here for the reason `_record_execution` gives: the
+        # store already failed this call, nothing ran, and raising from the transport's `finally`
+        # would replace the "busy, try again" refusal with a transport error.
+        if rec.get("error_kind") == RULE_STORE_UNAVAILABLE:
+            _LOG.warning("tool-call audit write for store_unavailable failed: %s",
+                         type(exc).__name__)
+            return
         if _audit_is_load_bearing():
             raise
         _LOG.warning("tool-call audit write failed; the answer is unaffected", exc_info=True)
@@ -5466,6 +5610,66 @@ def require_thread_id(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str
     return out
 
 
+#: The input every org-scoped tool declares under a multi-tenant resolver, and the key core takes out of
+#: a call's arguments before its handler runs.
+ORG_ID_PROPERTY = "org_id"
+_ORG_ID_PROP = {
+    "type": "string",
+    # Optional in the schema on purpose (a one-org caller may leave it out), so the description is the
+    # only thing telling the model what happens when it does: a refusal, not a guessed org.
+    "description": "The organization this call is for: an org_id from list_organizations. Send it on "
+    "every call; it may be left out only when list_organizations returns exactly one organization. "
+    "When you can reach more than one organization, a call without org_id is refused. If you do not "
+    "know the id, call list_organizations first.",
+}
+
+
+def is_org_free(meta: dict[str, Any]) -> bool:
+    """Whether a tool concerns no organization, so it neither declares nor is scoped by `org_id`.
+
+    Opt-in by the literal `True`, like `read_only`: a tool is org-scoped unless its author said
+    otherwise, so a new tool that forgot to say is placed in an org rather than run in none."""
+    return meta.get("org_free") is True
+
+
+def require_org_id(registry: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Return `registry` with an optional `org_id` input on every tool that is not `org_free`.
+
+    Applied by the transport only under a multi-tenant resolver (`ports.CallOrgResolver`); a
+    single-tenant deployment never calls this, so its schemas stay byte-identical.
+
+    **Optional, not required.** The MCP SDK validates arguments against the listed schema before
+    dispatch, and a client keeps the definitions it fetched until the person reconnects. Required
+    would answer every call from such a client with "Input validation error" — including callers who
+    reach one organization and have nothing to choose. Optional lets the resolver decide: one
+    reachable org needs no `org_id`; several, and a call naming none is refused with a remediation.
+
+    Copy-on-write, like `require_thread_id`: `TOOLS` is never mutated. A tool that already declares
+    its own `org_id` and is not `org_free` is refused at construction — the transport would take that
+    argument away from it, so the tool would silently stop receiving it.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for name, meta in registry.items():
+        if is_org_free(meta):
+            out[name] = meta
+            continue
+        schema = meta.get("inputSchema") or {}
+        properties = schema.get("properties") or {}
+        if ORG_ID_PROPERTY in properties:
+            raise ValueError(
+                f"tool {name!r} declares its own {ORG_ID_PROPERTY!r}; under a multi-tenant resolver core "
+                f"owns that input. Mark the tool org_free if its org_id means something else."
+            )
+        out[name] = {
+            **meta,
+            "inputSchema": {
+                **schema,
+                "properties": {**properties, ORG_ID_PROPERTY: dict(_ORG_ID_PROP)},
+            },
+        }
+    return out
+
+
 def statement_limits(org_id: str | None = None) -> dict[str, int]:
     """The row cap and per-statement deadline enforced for an organisation — ``org_id``, or the
     current request's when omitted — computed the way the executor's own call computes them, so
@@ -5550,31 +5754,69 @@ def tool_description(name: str, description: str) -> str:
     return description.replace(_EXECUTE_SQL_LIMITS_AT_IMPORT, _execute_sql_limits_sentence())
 
 
-def tool_annotations(meta: dict[str, Any]) -> dict[str, bool] | None:
-    """The MCP tool annotations a registry entry advertises, in the spec's field names, or None for
-    an entry that declares none. Called by both MCP servers at list-tools time so the two transports
-    state the same hints.
+def tool_title(name: str, meta: dict[str, Any]) -> str:
+    """The human-readable title a tool advertises: the entry's own `title` when it declares one,
+    else its name as a sentence (`list_datasources` -> "List datasources"). Every tool gets one
+    because Claude's connector directory rejects a tool without a title, and a consumer tool
+    registered without one should not be the reason a deployment cannot be listed."""
+    title = meta.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    # Only the first letter changes: `.capitalize()` lowercased the rest, so `get_SQL_examples`
+    # became "Get sql examples".
+    sentence = name.replace("_", " ").strip()
+    return sentence[:1].upper() + sentence[1:]
+
+
+def tool_annotations(meta: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+    """The MCP tool annotations a registry entry advertises, in the spec's field names. Called by
+    both MCP servers at list-tools time so the two transports state the same hints.
+
+    All three hints are always stated, because the directories that review them read an omitted
+    hint as a missing one: ChatGPT's app directory requires `readOnlyHint`, `destructiveHint` and
+    `openWorldHint` as explicit booleans on every tool, and Claude's connector directory flags a
+    tool that states neither a read nor a write hint.
 
     `read_only: True` becomes `readOnlyHint` with `destructiveHint` off — the spec defaults that one
     to ON, so leaving it implicit would contradict the read-only claim. The hints are what a client's
     confirmation policy keys off: Gemini Enterprise assumes an un-annotated tool can mutate data and
     asks the person before each call, so a reading tool without the hint costs a prompt per query,
-    per distinct argument set. Opt-in, and only by the literal `True`: an entry without the flag, or
-    with a config-sourced `"false"` string on it, advertises nothing and keeps whatever caution the
-    client applies by default, which is what a consumer tool that writes (feedback, say) must get.
-    Every core tool carries the flag because every one reads — the three model lookups by
-    construction, `execute_sql` by the guard, which admits one SELECT and nothing else."""
-    if meta.get("read_only") is not True:
-        return None
-    return {"readOnlyHint": True, "destructiveHint": False}
+    per distinct argument set. `destructive: False` marks a write whose effects only add, and
+    `open_world: False` a tool confined to the configured datasource and model.
+
+    A claim the entry does not make is stated at the spec's own default, the cautious end: not
+    read-only, destructive, open-world. That is deliberate, not a guess about the tool. The server
+    cannot tell a write from a read, or an additive write from an overwrite, except by what the
+    tool's author says, and each hint lowers a client's caution only when it is false (or, for
+    `readOnlyHint`, true). So a missing claim keeps exactly the caution a client applied when
+    nothing was stated, and lowering it takes the literal bool: a config-sourced `"false"` string
+    or a falsy number is not a claim. A consumer write that only adds (feedback, say) passes
+    `destructive=False` rather than being guessed into it. Every core tool carries `read_only`
+    because every one reads — the three model lookups by construction, `execute_sql` by the guard,
+    which admits one SELECT and nothing else — and `open_world: False` for the reason on its entry.
+
+    With `name`, the annotations also carry the tool's `title` (see `tool_title`)."""
+    read_only = meta.get("read_only") is True
+    hints: dict[str, Any] = {
+        "readOnlyHint": read_only,
+        # A read cannot destroy; for a write, only its author's literal False says it only adds.
+        "destructiveHint": not read_only and meta.get("destructive") is not False,
+        "openWorldHint": meta.get("open_world") is not False,
+    }
+    if name is not None:
+        hints = {"title": tool_title(name, meta), **hints}
+    return hints
 
 
 TOOLS: dict[str, dict[str, Any]] = {
     "list_datasources": {
+        "title": "List datasources",
         "handler": tool_list_datasources,
-        # Advertised as the MCP `readOnlyHint`; see `tool_annotations` for why and for the bar a
-        # tool must clear to carry it.
+        # Advertised as the MCP hints; see `tool_annotations` for why and for the bar a tool must
+        # clear to carry each. Read-only: it lists the datasources the deployment's models name.
+        # Closed-world: the list is this deployment's own configuration, never anything outside it.
         "read_only": True,
+        "open_world": False,
         "description": (
             "List the datasources this deployment serves. Each entry carries `datasource`, "
             "`database_type`, `engine` and `table_count`, plus the `description` its model declares WHEN it "
@@ -5613,8 +5855,12 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "get_datasource_schema": {
+        "title": "Get datasource schema",
         "handler": tool_get_datasource_schema,
+        # Read-only and closed-world: it returns the configured semantic model for one datasource,
+        # and reads nothing but that model.
         "read_only": True,
+        "open_world": False,
         "description": (
             "Fetch the semantic model for a datasource, sized to fit context. Narrow it two "
             "ways: `area` to one subject area; `dataset_names=[...]` to those tables, which also "
@@ -5735,8 +5981,12 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "get_prompt_examples": {
+        "title": "Get example queries",
         "handler": tool_get_prompt_examples,
+        # Read-only and closed-world: it ranks the curated examples stored with the model, and
+        # reads nothing else.
         "read_only": True,
+        "open_world": False,
         "description": (
             "Fetch the curated few-shot NL→SQL examples for a datasource, ranked by the question and "
             "capped (`top_k`, default 10), each with its `area`. "
@@ -5805,8 +6055,14 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "execute_sql": {
+        "title": "Run read-only SQL",
         "handler": tool_execute_sql,
+        # Read-only: the guard admits one SELECT and nothing else (the audit row it writes is the
+        # server's own record, not a change to the caller's data). Closed-world: it runs against
+        # the one configured datasource, and the guard refuses the SQL that reaches past it
+        # (`dblink`, `OPENROWSET`, `EXTERNAL_QUERY`, server-file reads).
         "read_only": True,
+        "open_world": False,
         "description": (
             "Execute a single read-only SELECT / WITH...SELECT against the datasource. "
             "Executed by execute_sql.py — locally on a skill install, on the server for a hosted "
@@ -6066,6 +6322,10 @@ def register(
     description: str,
     inputSchema: dict[str, Any],
     read_only: bool = False,
+    org_free: bool = False,
+    destructive: bool = True,
+    open_world: bool = True,
+    title: str | None = None,
 ) -> None:
     """Add a tool to the shared TOOLS registry — the supported consumer extension point.
 
@@ -6073,14 +6333,33 @@ def register(
     Note create_app merges a consumer's extra tools over a *copy* of TOOLS; register() mutates the
     module global directly (the stdio path uses it), so its dup-guard is the safety net either way.
     `read_only` is the tool's own claim that it never mutates data (see `tool_annotations`); the
-    default keeps a client's confirmation prompt for it."""
+    default keeps a client's confirmation prompt for it. `destructive=False` (a write that only adds)
+    and `open_world=False` (a tool confined to the configured datasource and model) are claims of
+    the same kind, and their defaults are the cautious values. `title` is the name a client shows
+    for the tool; without one it is the name as a sentence (see `tool_title`). `org_free` marks a tool that concerns no
+    organization, so a multi-tenant server neither adds `org_id` to it nor places its calls (see
+    `require_org_id`)."""
     if name in TOOLS:
         raise ValueError(f"tool {name!r} is already registered")
     if not isinstance(read_only, bool):
         raise ValueError(f"tool {name!r} read_only must be a bool")
+    if not isinstance(org_free, bool):
+        raise ValueError(f"tool {name!r} org_free must be a bool")
+    for flag, value in (("destructive", destructive), ("open_world", open_world)):
+        if not isinstance(value, bool):
+            raise ValueError(f"tool {name!r} {flag} must be a bool")
+    if title is not None and not isinstance(title, str):
+        raise ValueError(f"tool {name!r} title must be a string")
     TOOLS[name] = {
         "handler": handler,
         "description": description,
         "inputSchema": inputSchema,
         "read_only": read_only,
+        "destructive": destructive,
+        "open_world": open_world,
     }
+    if title is not None:
+        TOOLS[name]["title"] = title
+    if org_free:
+        # Only when set, so a registered tool's entry is unchanged for every caller that never asks.
+        TOOLS[name]["org_free"] = True

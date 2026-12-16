@@ -182,12 +182,13 @@ def test_a_cut_condition_never_reads_as_a_complete_one(unf, where, expect):
     "text,dialect,kept",
     [
         ("x = 'it\\'s (", "mysql", "x = "),
+        ("x = 'a\\' AND (y", "redshift", "x = "),
         ("x = 'it''s (", "postgres", "x = "),
         ("x = 'it''s' AND (y", "postgres", "x = 'it''s' AND (y"),
         ("[weird (name] = 1 AND (y", "tsql", "[weird (name] = 1 AND (y"),
         ("x = [open (", "tsql", "x = "),
     ],
-    ids=["backslash", "doubled-open", "doubled-closed", "tsql-closed", "tsql-open"],
+    ids=["backslash", "redshift-backslash", "doubled-open", "doubled-closed", "tsql-closed", "tsql-open"],
 )
 def test_a_cut_knows_each_dialects_quotes(text, dialect, kept):
     """A backslash escapes a quote where the dialect writes it so, and T-SQL's `[name]` is quoted:

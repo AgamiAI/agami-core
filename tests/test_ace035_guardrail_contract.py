@@ -234,7 +234,11 @@ CONTRACT_RULES = frozenset({
 # `datasource` on an organization serving several. It is a routing decision made before any statement
 # or model is consulted, which the contract's list predates. It belongs in the contract; until it is
 # transcribed there, it is declared here so the drift this test guards against stays visible.
-LOCAL_ADDITIONS: frozenset[str] = frozenset({"datasource_required", "stale_model", "example_required"})
+# `store_unavailable` (launch review I2) is the fourth: the model store failed, which is a deployment
+# state, not a finding about the statement.
+LOCAL_ADDITIONS: frozenset[str] = frozenset(
+    {"datasource_required", "stale_model", "example_required", "store_unavailable"}
+)
 
 
 def _declared_rules() -> set[str]:
@@ -290,6 +294,7 @@ def test_an_unpinned_rule_still_fails_loudly():
         # and the model alone. The ban is a determinability refusal, not a reach.
         ("select_star", "undetermined"),
         ("model_unavailable", "undetermined"),
+        ("store_unavailable", "undetermined"),
         # ACE-097's sibling of the line above, on the same argument: the deployment cannot record,
         # so we stopped before asking whether the statement was unsafe or out of scope. Neither of
         # those two reasons is a claim we made.

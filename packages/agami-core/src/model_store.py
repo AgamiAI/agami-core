@@ -714,9 +714,9 @@ class DbActivitySink:
             "execution_ms, success, error_kind, source, user_question, agent_query, thread_id, "
             "correlation_id, refusal_detail, refusal_remediation, audit_id, basis, "
             "conversation_id, client_model, datasource_source, example_id, example_use, "
-            "arguments, missed, miss_count, result_chars, result_tokens_est) "
+            "arguments, missed, miss_count, result_chars, result_tokens_est, client_app) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?)",
+            "?, ?, ?, ?, ?, ?)",
             (
                 uuid4().hex,
                 record.ts,
@@ -771,6 +771,8 @@ class DbActivitySink:
                 getattr(record, "miss_count", None),
                 getattr(record, "result_chars", None),
                 getattr(record, "result_tokens_est", None),
+                # The app that made the call (029, #737), `getattr`-guarded like the columns above.
+                getattr(record, "client_app", None),
             ),
         )
         self._store.commit()
@@ -792,7 +794,9 @@ _TOOL_CALL_COLS = (
     # and not the other is recorded faithfully and reaches no reader at all.
     "client_model, datasource_source, "
     # The example the client says it consulted (026, #376), so the activity view can show it.
-    "example_id, example_use"
+    "example_id, example_use, "
+    # The app that made the call (029, #737). NULL is "not recorded", never a guess.
+    "client_app"
 )
 
 
@@ -859,6 +863,11 @@ def list_sessions(
     every call appears, query or not (the non-query tools — list_datasources, get_datasource_schema, …
     — fold into the conversation alongside the execute_sql calls). Grouping + aggregation are done in
     Python (portable, no dialect-specific GROUP BY)."""
+    from ports import UNPLACED_ORG_ID
+
+    if org_id == UNPLACED_ORG_ID:
+        # Calls refused placement, from any caller: never one tenant's activity, whatever asks for it.
+        return []
     rows = store.query(
         f"SELECT {_TOOL_CALL_COLS} FROM tool_calls WHERE org_id = ? ORDER BY ts DESC LIMIT ?",
         (org_id, limit),

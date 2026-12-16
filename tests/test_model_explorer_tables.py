@@ -553,19 +553,37 @@ def test_review_lists_its_items_in_one_table_and_keeps_the_kind_bulk_buttons(mod
         GRID
         + """
       activeTab = 'review'; reviewSubTab = 'eyes'; renderAll();
-      console.log(JSON.stringify({ heads: heads(), kinds: rows().map(r => r.children[1].textContent), labels: labels() }));""",
+      const open = { heads: heads(), kinds: rows().map(r => r.attrs['data-kind']), labels: labels() };
+      reviewSubTab = 'approved'; reviewSubTabChosen = true; renderAll();
+      console.log(JSON.stringify({ ...open, decided: heads() }));""",
     )
-    assert out["heads"][1:] == [
-        "Kind",
-        "Item",
-        "Area",
-        "Why it's here",
-        "Confidence",
-        "Status",
-        "Actions",
-    ]
-    assert out["kinds"] == ["Metric"] * 3
+    # No Kind column (each kind sits under its own header) and, while every row waits, no Status
+    assert out["heads"][1:] == ["Item", "Area", "Why it's here", "Confidence", "Actions"]
+    # a decided pile says who decided instead; how agami came by it is history there
+    assert out["decided"][1:] == ["Item", "Area", "Why it's here", "Status", "Actions"]
+    assert out["kinds"] == ["metric"] * 3
     assert "✓ Approve 3" in out["labels"] and "✕ Reject 3" in out["labels"]
+
+
+@needs_node
+def test_reviews_table_fits_a_1280_window_and_its_why_is_never_clipped(model):
+    # A demo at 1280px showed "Why it's here" cut mid-word under the sticky Actions: the table was
+    # wider than its box and scrolled under them. It now fits (958px for the table at 1280).
+    out = _run_page(
+        model,
+        GRID
+        + """
+      const floor = () => +grid().attrs.style.split('min-width:')[1].split('px')[0];
+      activeTab = 'review'; reviewSubTab = 'eyes'; reviewSubTabChosen = true; renderAll(); const open = floor();
+      reviewSubTab = 'approved'; renderAll(); const decided = floor();
+      console.log(JSON.stringify({ open, decided }));""",
+    )
+    assert out["open"] <= 958 and out["decided"] <= 958
+    from test_render_model_explorer import TEMPLATE
+
+    css = TEMPLATE.read_text(encoding="utf-8")
+    full = css.split(".cell-full {", 1)[1].split("}", 1)[0]
+    assert "white-space: normal" in full and "clamp" not in full and "ellipsis" not in full
 
 
 @needs_node
@@ -641,14 +659,14 @@ def test_a_metric_and_an_entity_with_one_name_are_ticked_apart(model):
         GRID
         + """
       activeTab = 'review'; reviewSubTab = 'eyes'; reviewSubTabChosen = true; renderAll();
-      const metric = rows().find(r => r.attrs['data-qname'] === 'sales.order_rows' && r.children[1].textContent === 'Metric');
+      const metric = rows().find(r => r.attrs['data-qname'] === 'sales.order_rows' && r.attrs['data-kind'] === 'metric');
       metric.walk([]).find(n => n.attrs.class === 'row-select').click();
       const ticked = rows().filter(r => r.walk([]).some(n => n.attrs.class === 'row-select' && n.attrs.checked))
-                           .map(r => r.children[1].textContent + ' ' + r.attrs['data-qname']);
+                           .map(r => r.attrs['data-kind'] + ' ' + r.attrs['data-qname']);
       walkAll('tab-content').filter(n => n.tagName === 'BUTTON').find(b => b.textContent.startsWith('Approve selected')).click();
       console.log(JSON.stringify({ ticked, ops }));""",
     )
-    assert out["ticked"] == ["Metric sales.order_rows"]
+    assert out["ticked"] == ["metric sales.order_rows"]
     assert out["ops"] == {
         "sales.order_rows": {
             "op": "approve",
@@ -675,7 +693,9 @@ def test_sorting_is_a_button_and_the_heading_says_which_way(model):
 
 
 @needs_node
-def test_confidence_shows_only_on_rows_still_waiting_and_is_never_green(model):
+def test_the_confidence_column_fills_every_row_and_quietly_once_decided(model):
+    # A demo on a fully approved model showed the column empty: every row now says how agami came by
+    # it, and only the rows still waiting carry the filled chip.
     out = _run_page(
         model,
         GRID
@@ -686,13 +706,29 @@ def test_confidence_shows_only_on_rows_still_waiting_and_is_never_green(model):
       rowOf('sales.signed_orders').walk([]).find(n => (n.attrs.class || '').startsWith('row-exp')).click();
       const card = grid().walk([]).find(n => n.tagName === 'TR' && n.attrs.class === 'detail-row');
       activeTab = 'joins'; renderAll();
-      console.log(JSON.stringify({ waiting, approved, card: chips(card), join: chips(rows()[0]) }));""",
+      console.log(JSON.stringify({ waiting, approved, card: chips(card), join: chips(rows()[0]),
+        sorted: joinCols().find(c => c.key === 'conf').sort === confSort }));""",
     )
     assert out["waiting"] == ["conf-chip conf-proposed tip"]
-    assert out["approved"] == [] and out["join"] == []  # approved: the status says it all
+    # Metrics has no Confidence column: the chip by its name flags only a metric still waiting
+    assert out["approved"] == []
+    assert out["join"] == [
+        "conf-chip conf-confirmed tip conf-settled"
+    ]  # agami signed it off itself
     assert out["card"] == [
         "conf-chip conf-proposed tip"
-    ]  # the open card still says how agami came by it
+    ]  # the open card says how agami came by it, as before
+    assert out["sorted"]
+
+
+def test_a_decided_rows_confidence_is_drawn_without_its_fill_and_the_header_fits():
+    from test_render_model_explorer import TEMPLATE
+
+    css = TEMPLATE.read_text(encoding="utf-8")
+    settled = css.split(".conf-chip.conf-settled {", 1)[1].split("}", 1)[0]
+    assert "background: transparent" in settled
+    # "CONFIDENCE" in the 11px spaced capitals of a heading needs more than the 104px it was given
+    assert css.count("{ key: 'conf', label: 'Confidence', width: 116,") == 3
 
 
 def test_no_confidence_chip_borrows_the_approved_green():
@@ -728,14 +764,14 @@ def test_read_only_hides_the_table_change_controls():
 
 
 @needs_node
-@pytest.mark.parametrize("tab", ["metrics", "joins", "review", "cross_datasource"])
+@pytest.mark.parametrize("tab", ["metrics", "joins", "cross_datasource"])  # Review fits instead
 def test_every_column_has_a_floor_and_the_table_is_never_narrower_than_their_sum(model, tab):
     out = _run_page(
         model,
         GRID
         + f"""
       activeTab = '{tab}'; reviewSubTab = 'eyes'; reviewSubTabChosen = true; renderAll();
-      const cols = {{ metrics: metricCols, joins: joinCols, review: reviewCols }}['{tab}'];
+      const cols = {{ metrics: metricCols, joins: joinCols }}['{tab}'];
       const t = grid();
       console.log(JSON.stringify({{ style: t.attrs.style, wrap: t.parentNode.attrs.class,
         floors: cols ? cols().map(c => c.width || c.min || 0) : null }}));""",
@@ -762,7 +798,7 @@ def test_narrow_layout_rules_scroll_rather_than_squeeze():
     for col in (
         "'def', label: 'Definition', min: 220",
         "'calc', label: 'Calculation', min: 220",
-        "'why', label: \"Why it's here\", min: 240",
+        "'why', label: \"Why it's here\", min: 200",
     ):
         assert col in css
 

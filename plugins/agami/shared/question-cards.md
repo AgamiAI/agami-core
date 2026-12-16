@@ -157,11 +157,12 @@ it would hold the turn and the URL would never reach the person. A view-only pag
 
 ```bash
 bash "<plugin_root>/scripts/py" serve_page.py <file.html> --minutes 30
-# run_in_background; its first line is {"url": "http://localhost:<port>/<name>"}, and it exits when the time is up
+# run_in_background; its first line is {"url": "http://localhost:<port>/<token>/<name>"}, and it exits when the time is up
 ```
 
 Read that first line from the background task's output and print the URL in your reply as a Markdown
-link: the person can't see the task's output.
+link: the person can't see the task's output. The URL carries the page's access token, as a saving
+page's does: print it exactly, in the chat and nowhere else.
 
 ### 6a. A page that saves its decisions
 

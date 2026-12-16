@@ -93,3 +93,34 @@ def test_uvicorn_factory_import_string_resolves(monkeypatch):
     factory = getattr(importlib.import_module(module_name), attr)
     assert callable(factory)
     assert isinstance(factory(), Starlette)
+
+
+def test_refresh_checks_and_sign_in_checks_do_not_share_threads():
+    """A slow identity provider answering refresh checks must not hold the threads every /mcp request
+    validates its token on, nor the other way round: each runs with the other's pool fully held."""
+    import async_offload
+
+    def held(limiter):
+        holders = [object() for _ in range(int(limiter.total_tokens))]
+        for holder in holders:
+            limiter.acquire_on_behalf_of_nowait(holder)
+        return holders
+
+    async def run_with(busy, run):
+        limiter = busy()
+        holders = held(limiter)
+        try:
+            with anyio.fail_after(5):
+                return await run(lambda: "ran")
+        finally:
+            for holder in holders:
+                limiter.release_on_behalf_of(holder)
+
+    async def both():
+        refresh = await run_with(async_offload._sign_in_threads, async_offload.run_refresh_check)
+        sign_in = await run_with(
+            async_offload._refresh_check_threads, async_offload.run_sign_in_check
+        )
+        return refresh, sign_in
+
+    assert anyio.run(both) == ("ran", "ran")

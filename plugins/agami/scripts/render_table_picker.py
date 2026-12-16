@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -29,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _scratch_out  # noqa: E402
 import inventory_summary  # noqa: E402
+from _page_fill import fill  # noqa: E402
 
 _SHARED = Path(__file__).resolve().parent.parent / "shared"
 TEMPLATE = _SHARED / "table-picker-template.html"
@@ -59,11 +59,7 @@ def render(inventory: dict) -> str:
         "DATA": script_json(data),
     }
     # One pass, so a value that happens to contain a placeholder is never filled in again.
-    return re.sub(
-        r"\{\{(PROFILE|LOGO|DATA)\}\}",
-        lambda m: values[m.group(1)],
-        TEMPLATE.read_text(encoding="utf-8"),
-    )
+    return fill(TEMPLATE.read_text(encoding="utf-8"), values)
 
 
 def main(argv: list[str] | None = None) -> int:

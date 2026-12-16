@@ -53,6 +53,8 @@ import os
 import sys
 from pathlib import Path
 
+import _scratch_out
+from _page_fill import fill, html_text, script_json
 from _read_only_view import make_read_only
 
 VALID_TYPES = {"bar", "line", "pie", "doughnut", "scatter"}
@@ -204,29 +206,26 @@ def render(
     theme_css = (SHARED_DIR / "theme.css").read_text(encoding="utf-8")
     chartjs = CHARTJS_PATH.read_text(encoding="utf-8")
 
-    # JSON embeds carry user/model text (SQL, insights, descriptions). Escape `</` so a
-    # `</script>` can't terminate the <script> block (JS unescapes `<\/` → `</`). The
-    # template's doc comment has no real `{{…}}` tokens, so a user `-->` can't close it.
-    def j(obj):
-        return json.dumps(obj).replace("</", "<\\/")
+    # JSON embeds carry user/model text (SQL, insights, descriptions); `script_json` keeps it from
+    # ending or holding open the <script> block. The template's doc comment has no real `{{…}}`
+    # tokens, so a user `-->` can't close it.
+    j = script_json
 
-    # Chart.js goes in first and the library carries no `{{` token, so no later replace touches it;
-    # a `{{CHARTJS}}` typed into a title or section can't pull the library in a second time.
-    out = (
-        template
-        .replace("{{CHARTJS}}", chartjs, 1)
-        .replace("{{REPORT_TITLE}}", title)
-        .replace("{{REPORT_TITLE_JSON}}", j(title))
-        .replace("{{REPORT_SUMMARY_JSON}}", j(summary or ""))
-        .replace("{{GENERATED_AT}}", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
-        .replace("{{SECTIONS_JSON}}", j(sections))
+    # One pass, so a placeholder name typed into a title or a section stays text: filled in by a
+    # later replace it spliced the stylesheet into the sections JSON, or the library in a second time.
+    return fill(template, {
+        "CHARTJS": chartjs,
+        "REPORT_TITLE": html_text(title),
+        "REPORT_TITLE_JSON": j(title),
+        "REPORT_SUMMARY_JSON": j(summary or ""),
+        "GENERATED_AT": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "SECTIONS_JSON": j(sections),
         # `null` for receipt-less reports — the template's JS checks `if (receipt)` and skips.
-        .replace("{{RECEIPT_JSON}}", j(receipt))
-        .replace("{{AGAMI_LOGO_DARK_TEXT}}", logo_dark_svg)
-        .replace("{{AGAMI_LOGO_LIGHT_TEXT}}", logo_light_svg)
-        .replace("{{THEME_CSS}}", theme_css)
-    )
-    return out
+        "RECEIPT_JSON": j(receipt),
+        "AGAMI_LOGO_DARK_TEXT": logo_dark_svg,
+        "AGAMI_LOGO_LIGHT_TEXT": logo_light_svg,
+        "THEME_CSS": theme_css,
+    })
 
 
 def main() -> int:
@@ -270,9 +269,9 @@ def main() -> int:
             return 1
 
     out_path = Path(os.path.expanduser(args.out))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     html = render(title=args.title, summary=args.summary, sections=sections, receipt=receipt)
-    out_path.write_text(make_read_only(html) if args.read_only else html, encoding="utf-8")
+    # Owner-only (0600): the page carries the query's rows.
+    _scratch_out.save(out_path, make_read_only(html) if args.read_only else html)
     print(f"Wrote {out_path} ({len(sections)} section{'s' if len(sections) != 1 else ''}"
           f"{', with trust receipt' if receipt else ''})")
     return 0

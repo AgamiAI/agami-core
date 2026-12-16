@@ -8,7 +8,8 @@ local `agami serve`.
 Verification is **explicit and uniform** for every provider (a provider is just a discovery URL +
 client id/secret): the ID token's RS256 signature is checked against the IdP JWKS, and
 `aud`/`iss`/`exp`/`nonce`/`email_verified` are all asserted *here*, not left implicit to a provider
-SDK. That is the whole reason this is a generic client rather than google-auth/msal.
+SDK. That is the whole reason this is a generic client rather than google-auth/msal. A token from a
+refresh-token grant swaps the nonce for the account's bound `sub` (`verify_refreshed_id_token`).
 """
 
 from __future__ import annotations
@@ -237,6 +238,35 @@ def verify_id_token(p: Provider, id_token: str, *, nonce: str) -> Identity:
     `email_verified`, so that claim is not read there), Microsoft on `common` by `_check_any_tenant`.
     For a tenant-pinned Microsoft the pin is the trust, so neither is needed. `preferred_username` is
     never used as identity."""
+    claims = _decode(p, id_token, require=("exp", "aud", "iss", "sub", "nonce"))
+    if claims.get("nonce") != nonce:
+        raise ValueError("nonce mismatch")
+    return _identity(p, claims)
+
+
+def verify_refreshed_id_token(p: Provider, id_token: str, *, subject: str) -> Identity:
+    """Verify an ID token the IdP returned from a refresh-token grant, for the account already bound to
+    `subject`. Raises on any failure, including a token for any other subject.
+
+    Every check `verify_id_token` makes, except the nonce: a refreshed token never carries the one
+    sent at sign-in, because no authorize request preceded it. What stands in for the nonce is the
+    binding: the token must name the very `sub` the account was bound to when the person signed in,
+    so a valid token for somebody else, or one replayed from a different account, is refused.
+
+    A separate function rather than an optional `nonce` on `verify_id_token`, so the sign-in path can
+    never be loosened by passing None, and so the subject cannot be left out here."""
+    if not isinstance(subject, str) or not subject.strip():
+        raise ValueError("no bound subject to check the refreshed id token against")
+    claims = _decode(p, id_token, require=("exp", "aud", "iss", "sub"))
+    identity = _identity(p, claims)
+    if identity.subject != subject:
+        raise ValueError("refreshed id token is for a different account")
+    return identity
+
+
+def _decode(p: Provider, id_token: str, *, require: tuple[str, ...]) -> dict:
+    """The token's claims once its RS256 signature, `aud`, `exp` and (unless `common`) `iss` hold, with
+    every claim in `require` present. Raises on any failure."""
     meta = _discover(p)
     # Reuse the JWKS client per provider — it keeps its own key cache, so steady-state logins don't
     # re-fetch the IdP's keys on every request (and don't amplify into the IdP under load).
@@ -244,7 +274,7 @@ def verify_id_token(p: Provider, id_token: str, *, nonce: str) -> Identity:
     if jwks_uri not in _jwks_clients:
         _jwks_clients[jwks_uri] = jwt.PyJWKClient(jwks_uri)
     signing_key = _jwks_clients[jwks_uri].get_signing_key_from_jwt(id_token).key
-    claims = jwt.decode(
+    return jwt.decode(
         id_token,
         signing_key,
         algorithms=["RS256"],
@@ -252,10 +282,13 @@ def verify_id_token(p: Provider, id_token: str, *, nonce: str) -> Identity:
         # `common`'s discovery issuer is a template, so the issuer is checked per token, against its
         # own tenant, in `_check_any_tenant`. It is still required to be present.
         issuer=None if p.any_tenant else meta["issuer"],
-        options={"require": ["exp", "aud", "iss", "sub", "nonce"]},
+        options={"require": list(require)},
     )
-    if claims.get("nonce") != nonce:
-        raise ValueError("nonce mismatch")
+
+
+def _identity(p: Provider, claims: dict) -> Identity:
+    """The `Identity` from decoded claims, once the address is proven the way `p` requires (see
+    `verify_id_token`) and `sub` is usable. Raises ValueError naming the check that failed."""
     if p.key == "microsoft" and p.any_tenant:
         _check_any_tenant(p, claims)
     elif p.key == "microsoft" and not p.pinned:

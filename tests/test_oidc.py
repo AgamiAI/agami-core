@@ -1142,3 +1142,101 @@ def test_a_redirect_with_its_own_query_keeps_it_and_gets_ours_as_separate_parame
     assert q["tenant"] == ["demo"] and q["error"] == ["access_denied"] and q["state"] == ["s1"]
     assert oauth_server._with_query(REDIRECT, "code=c") == REDIRECT + "?code=c"
     assert oauth_server._with_query(q_redirect, "code=c") == q_redirect + "&code=c"
+
+
+# --- a refreshed id token: no nonce, bound to the account's subject -------------
+#
+# An id token from a refresh-token grant carries no sign-in nonce. `verify_refreshed_id_token` makes
+# every other check `verify_id_token` makes and requires the subject the account is bound to instead.
+
+
+def _refreshed(**overrides) -> str:
+    """A Google id token as a refresh grant returns it: no nonce."""
+    claims = {"iss": ISSUER, "aud": CLIENT_ID, "exp": 9_999_999_999, "sub": "google-sub-123"}
+    claims |= {"email": "you@example.com", "email_verified": True, **overrides}
+    claims = {k: v for k, v in claims.items() if v is not None}  # None drops a claim
+    return jwt.encode(claims, _PRIV_PEM, algorithm="RS256", headers={"kid": "test"})
+
+
+def test_refreshed_id_token_verifies_without_a_nonce(env):
+    identity = oidc.verify_refreshed_id_token(
+        oidc.provider("google"), _refreshed(), subject="google-sub-123"
+    )
+    assert identity == Identity(email="you@example.com", subject="google-sub-123")
+
+
+def test_refreshed_id_token_ignores_a_nonce_it_happens_to_carry(env):
+    # The original nonce is not known at refresh time, so one present is neither required nor read.
+    p = oidc.provider("google")
+    assert oidc.verify_refreshed_id_token(p, _refreshed(nonce="x"), subject="google-sub-123")
+
+
+@pytest.mark.parametrize("subject", ["someone-else", "GOOGLE-SUB-123", "google-sub-123 ", "", "  "])
+def test_refreshed_id_token_for_another_subject_is_refused(env, subject):
+    with pytest.raises(ValueError, match="different account|no bound subject"):
+        oidc.verify_refreshed_id_token(oidc.provider("google"), _refreshed(), subject=subject)
+
+
+@pytest.mark.parametrize(
+    "bad, error",
+    [
+        ({"aud": "someone-else"}, jwt.InvalidAudienceError),
+        ({"iss": "https://evil.example.com"}, jwt.InvalidIssuerError),
+        ({"exp": 1}, jwt.ExpiredSignatureError),
+        ({"exp": None}, jwt.MissingRequiredClaimError),
+        ({"sub": None}, jwt.MissingRequiredClaimError),
+        ({"email_verified": False}, ValueError),
+        ({"email": None}, ValueError),
+    ],
+)
+def test_refreshed_id_token_keeps_the_sign_in_checks(env, bad, error):
+    with pytest.raises(error):
+        oidc.verify_refreshed_id_token(
+            oidc.provider("google"), _refreshed(**bad), subject="google-sub-123"
+        )
+
+
+def test_refreshed_id_token_signed_by_another_key_is_refused(env):
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    claims = {"iss": ISSUER, "aud": CLIENT_ID, "exp": 9_999_999_999, "sub": "google-sub-123"}
+    forged = jwt.encode(
+        {**claims, "email": "you@example.com", "email_verified": True}, other, "RS256"
+    )
+    with pytest.raises(jwt.InvalidSignatureError):
+        oidc.verify_refreshed_id_token(oidc.provider("google"), forged, subject="google-sub-123")
+
+
+def test_sign_in_still_requires_the_nonce(env):
+    # The refresh path must not have loosened sign-in: a nonce-less token is refused there.
+    with pytest.raises(jwt.MissingRequiredClaimError):
+        oidc.verify_id_token(oidc.provider("google"), _refreshed(), nonce="the-nonce")
+
+
+def test_refreshed_id_token_on_common_keeps_the_tenant_checks(common):
+    p = oidc.provider("microsoft")
+    good = _work_token(xms_edov=True, nonce=None)
+    assert oidc.verify_refreshed_id_token(p, good, subject="ms-work-sub").subject == "ms-work-sub"
+    assert oidc.verify_refreshed_id_token(p, _personal_token(nonce=None), subject="ms-personal-sub")
+    with pytest.raises(ValueError, match="domain is not verified"):
+        oidc.verify_refreshed_id_token(p, _work_token(nonce=None), subject="ms-work-sub")
+    with pytest.raises(ValueError, match="issuer does not match"):
+        oidc.verify_refreshed_id_token(
+            p,
+            _work_token(xms_edov=True, nonce=None, iss=_issuer(MS_OTHER_TENANT)),
+            subject="ms-work-sub",
+        )
+    with pytest.raises(ValueError, match="different account"):
+        oidc.verify_refreshed_id_token(p, good, subject="ms-personal-sub")
+
+
+def test_refreshed_id_token_on_consumers_refuses_a_work_tenant(consumers):
+    p = oidc.provider("microsoft")
+    assert oidc.verify_refreshed_id_token(p, _personal_token(nonce=None), subject="ms-personal-sub")
+    with pytest.raises(ValueError, match="not a personal Microsoft account"):
+        oidc.verify_refreshed_id_token(
+            p, _personal_token(nonce=None, tid=MS_WORK_TENANT), subject="ms-personal-sub"
+        )

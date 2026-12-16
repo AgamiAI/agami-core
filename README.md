@@ -186,6 +186,8 @@ columns.
 > The optional local MCP server is pure-stdlib Python and is cross-platform.
 
 The same plugin works across Claude Code CLI, VS Code, and Cursor.
+It also carries an [Agent Plugins](https://agent-plugins.org) manifest (`plugins/agami/plugin.json`),
+so hosts and plugin directories that follow that standard can install it from this repository too.
 
 **Claude Code CLI** — in the Claude Code prompt:
 

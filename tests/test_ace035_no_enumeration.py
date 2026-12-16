@@ -856,6 +856,12 @@ _NO_VECTOR = {
         "and the two words `use` accepts; it never lists, "
         "counts or quotes the stored examples. Driven directly by tests/test_example_required.py."
     ),
+    guardrail.RULE_STORE_UNAVAILABLE: (
+        "Not drivable from this matrix: no STATEMENT produces it. It fires when the model store "
+        "fails twice while the model is read (launch review I2), and the matrix's store is healthy. "
+        "Its text is two fixed sentences with nothing interpolated — no table, column, statement, "
+        "driver text or DSN. Driven directly by tests/test_store_unavailable_refusal.py."
+    ),
     # `RULE_MODEL_SAFETY` sat here and its note said THIS IS THE ENTRY TO DELETE FIRST, because the
     # branch it stood in for included the sensitive-column refusal, whose `sens.columns` listed every
     # sensitive column of a `SELECT *`-ed table — declared names the caller never sent. The entry has

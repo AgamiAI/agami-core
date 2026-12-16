@@ -12,12 +12,271 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **The plugin follows the Agent Plugins standard**, so hosts and plugin directories other than
+  Claude Code can find it. `plugins/agami/plugin.json` is its Agent Plugins 1.0.0 manifest, and
+  `plugins/agami/.plugin/plugin.json` the earlier Open Plugins one; both carry the same name,
+  version and description as the Claude manifest. A root `marketplace.json` lists the plugin at
+  `./plugins/agami` for readers that start from the repository root. No `mcp.json` ships with it:
+  the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
+- **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
+  workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
+  with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
+  secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
+
+### Fixed
+
+- **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
+  `./` source, but other marketplace readers prepend it and looked for the plugin under
+  `plugins/plugins/agami`.
+
 ### Changed
 
 - **agami is "the governance layer between AI and your data", as on agami.ai.** The README, the
   plugin and marketplace descriptions, the package README and the docs say "governance layer" where
   they said "trust layer", and the README opens with the website's description of agami-core. Links
   to the README's old `#the-trust-layer` section still land on it.
+
+## [0.10.0] — 2026-12-14
+
+### Added
+
+- **An `agami-core` command starts the local stdio MCP server**, so an MCP registry or client can
+  launch it from the package alone: `uvx --with "agami-core[model,postgres]" agami-core`.
+  `python -m mcp_harness` works as before. The repo also carries the listing manifests for the
+  official MCP registry (`server.json`) and Glama (`glama.json`), and each release attaches an MCPB
+  bundle (`agami-core-<version>.mcpb`) that installs the server as a local extension, which is how
+  it lists on Smithery.
+- **One extra per database driver**: `postgres`, `redshift`, `mysql`, `snowflake`, `bigquery`,
+  `duckdb`, `sqlserver`, `oracle`, `databricks`, `trino`, and an empty `sqlite`. A launcher that
+  builds its environment from a package spec (uvx, a registry client, the bundle) now has a way to
+  get the driver in.
+
+### Changed
+
+- **A missing driver under uvx says to change the launch command.** uvx rebuilds its environment on
+  every launch and ships no pip, so `driver_missing` there now says to add `--with <driver>` (or
+  the matching extra) instead of `pip install`. A uv project or tool environment gets
+  `uv pip install`; every other environment keeps the `pip install` line.
+
+- **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
+  `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
+  directory requires a title and a read or write hint on every tool; ChatGPT's app directory
+  requires all three hints as explicit booleans. The four core tools carry plain titles (for
+  example, "Run read-only SQL") and state `openWorldHint: false`, since each reads only the
+  configured datasource or its semantic model. A tool registered without a title gets its name as
+  a sentence, keeping any capitals in it (`get_SQL_examples` lists as "Get SQL examples"). The
+  title is set on the tool itself (`Tool.title`, where the current spec puts it) and in its
+  annotations, on both servers. A tool that claims nothing now states the spec's defaults
+  (`readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`) instead of stating
+  nothing, which is the caution a client already applied. `register()` and
+  `create_app(extra_tools=...)` take two new opt-in flags, `destructive=False` for a write that
+  only adds and `open_world=False` for a tool confined to the configured datasource, and a
+  `title`. Like `read_only`, each flag must be a bool, and a title must be a string.
+
+  **Breaking for anything reading `tool_annotations` directly.** It used to return `None` for a
+  tool without `read_only`, and a two-key dict (`readOnlyHint`, `destructiveHint`) for one with it.
+  It now always returns all three hints, plus `title` when called with the tool's name. A caller
+  that relied on `None` for a write tool, or on the two-key dict, needs updating. Tools registered
+  through `register()` or `extra_tools` should declare `open_world` and `destructive` where they
+  apply; until they do, they list as destructive and open-world. It ships in 0.10.0.
+
+### Security
+
+- **SQL on a DuckDB datasource can no longer read files or URLs.** DuckDB reads a path, a glob
+  or a URL named in a statement, and `read_only=True` stops only writes to the database file, so
+  `execute_sql` could return the contents of a file on the machine it runs on, or fetch a URL,
+  when no semantic model was there to refuse the table. Two layers now stop it. The executor
+  opens every DuckDB connection with `enable_external_access` off and `lock_configuration` on, so
+  the only file DuckDB opens is the configured database and a statement cannot turn either
+  setting back with `SET`. The read-only gate refuses DuckDB's file and URL readers on every
+  engine (`read_csv*`, `read_json*`, `read_ndjson*`, `read_parquet`, `parquet_*`, `read_text`,
+  `read_blob`, `read_duckdb`, `glob`, `sniff_csv`, and the extension readers such as `read_xlsx`,
+  `st_read`, `delta_scan`, `iceberg_*` and the SQLite, Postgres and MySQL scanners), and a string,
+  or a quoted path or URL, standing where a table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`,
+  Spark's ``csv.`/path` ``). That includes DuckDB's `TABLE`, `SUMMARIZE`, `DESCRIBE`, `SHOW`,
+  `PIVOT` and `UNPIVOT` (and their aliases) before a string or a quoted path, as in
+  `FROM (TABLE 'x.csv')`, and any backticked name qualified by a Spark file format (`csv`, `json`,
+  `parquet`, `orc`, `avro`, `text`, `binaryFile`, `delta`, `xml`), as in ``parquet.`data` ``. The
+  same pass refuses Databricks `read_files` and its streaming readers, Oracle `BFILENAME` and the
+  SQLite shell's `readfile` / `writefile`. SQLite's scalar `glob(pattern, text)` is refused with
+  DuckDB's `glob`; write `text GLOB pattern` instead.
+
+  **This can break an existing DuckDB datasource.** A view in the database file that reads an
+  external file, such as `CREATE VIEW events AS SELECT * FROM read_parquet('events.parquet')`,
+  now fails with DuckDB's `Permission Error: … file system operations are disabled by
+  configuration` when a query reads it, because the executor opens the database with external
+  access off. To keep it, materialise the data into a DuckDB table, for example
+  `CREATE TABLE events AS SELECT * FROM read_parquet('events.parquet')` run once in a DuckDB shell
+  of your own, and query the table instead of the view.
+
+### Fixed
+
+- **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
+  server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
+  wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call
+  was recorded, so the commonest client mistake never appeared in `tool_calls`. The server now makes
+  the same check itself and records the call with `success=0`, `error_kind` `schema_invalid` and its
+  arguments, bounded as on any other call. The handler still never runs, and the client gets the
+  same "Input validation error" reply. A parameter with a column of its own sent in a shape that
+  column cannot hold (`sql` as a list) is kept with the other arguments instead of dropped. A tool
+  hidden from the caller now answers `Unknown tool` whatever arguments it is sent; before, a call
+  with bad arguments could get a schema error instead, which told the caller the tool exists. The
+  `server` extra now needs `mcp>=1.10`, the first release that lets the server turn the SDK's check
+  off.
+- **The receipt lists a column read only as a `JOIN ... USING` key.** `SELECT o.id FROM orders o
+  JOIN customers c USING (email)` reads `email` on both tables, but the receipt's column list did not
+  include it, so anything checking the receipt for a sensitive column missed it. Each USING key is now
+  listed for both joined tables, the way `ON o.email = c.email` is, including several keys, outer
+  joins, joins inside a subquery or CTE, and a chain of joins. A `NATURAL JOIN` lists the columns both
+  tables share when the model declares both, reading each table's columns from the schema it names;
+  when it cannot tell (a CTE or subquery on one side, or a name declared in two schemas), the columns
+  section says so instead of listing nothing. When a table left of a USING may hold the key but the
+  model does not declare it, the read is counted on the same marker. A USING key projected
+  unqualified (`SELECT email ... USING (email)`) is now flagged `sensitive` when the model marks it
+  so, and a sensitive column read only as a USING or NATURAL JOIN key withholds the values of a
+  condition holding a subquery, as a sensitive column named anywhere else does.
+- **A value with a quote or a backslash in it now stays one string literal on Redshift, BigQuery
+  and Databricks** (#647). Redshift reads a backslash as an escape, so a value ending in one left
+  the literal open; it is now doubled there, as on MySQL and Snowflake. BigQuery and Databricks do
+  not read `''` as a quote (on Databricks `'it''s'` silently became `its`), so a quote is now
+  written as the octal escape `\047`, which the read-only gate also accepts. Receipts on Redshift
+  now cut a long condition knowing that a backslash escapes there too.
+- **Text on a local page can no longer change the page, and another user on the machine can't read
+  it** (#652). A model description, a question or a chart section holding a placeholder name such as
+  `{{THEME_CSS}}` had that placeholder filled in inside the page's data, and the model explorer,
+  the examples page and the chart died on load. Every page renderer now fills its template in one
+  pass, so such text is shown as written. The title and the profile name are escaped as text in
+  the HTML and written as a JSON string inside a script (the examples page had
+  `const profile = "<profile>";`), on the model explorer, examples, chart and golden pages. The
+  view-only server (`serve_page.py` without `--decisions`) now serves the page and the files beside
+  it only under a random token, `http://localhost:<port>/<token>/<name>`, as the saving mode does,
+  and every rendered page is written owner-only (0600) where the chart, golden-run, golden-datasets
+  and reconcile pages were written at the default umask.
+- **No receipt section carries a value compared with a sensitive column** (#659). The columns
+  section withheld it, but a join's `predicate` (`JOIN customers c ON ... AND c.email = '...'`), an
+  aggregate's label and its findings (`SUM(CASE WHEN c.email = '...' THEN 1 END)`), a matched
+  metric's `expression`, a declared relationship's `on:` (on the join item and in a restriction's
+  `via ...` line) and a declared filter's `expr` still copied it into the receipt. Each now shows the
+  condition with every value replaced by `<withheld>` when it names a sensitive column, the same rule
+  the columns section follows, including a column read only as a USING or NATURAL JOIN key. A
+  condition naming no sensitive column keeps its values, and a model author's text is shown as
+  written unless something in it is withheld.
+- **A query that returns just as the outer time limit runs out now keeps its result** (#177). The
+  outer limit runs the executor on a worker thread, and both threads then took the same lock to
+  settle the count of abandoned calls. When the caller took it first, a call whose executor had
+  already returned was refused with `resource_limit`, and an error it had raised was lost. The
+  worker now records that the executor returned before it waits for that lock, and the caller
+  decides from that record, so the result or the error reaches the caller. An executor still
+  running at the limit is refused as before, and the abandoned-call count stays right in every
+  ordering. It took an executor that outlives its own time limit to reach this: an injected executor
+  with none, or the built-in BigQuery path, whose `job.result()` wait has no client-side bound and
+  can outlast the job's server-side `job_timeout_ms` when the client stalls.
+
+## [0.9.34] — 2026-12-05
+
+### Added
+
+- **`oidc.verify_refreshed_id_token(p, id_token, *, subject)`** verifies an ID token an identity
+  provider returned from a refresh-token grant. It makes every check sign-in makes except the nonce,
+  which a refreshed token never carries, and requires `sub` to equal the subject the account is
+  already bound to. `verify_id_token` is unchanged.
+- **An optional refresh check on the OAuth token endpoint** (`Adapters.refresh_check`, or
+  `oauth_server.set_refresh_check`). A consumer's synchronous `check(username)` (an async function
+  or async generator is refused at registration) is asked on every refresh-token grant after the
+  token is validated and before anything is issued, on a small worker pool of its own, so a slow
+  identity provider cannot hold the threads token validation runs on. No transaction is held open
+  while it runs. Returning None allows; raising `ports.RefreshRefused` answers `invalid_grant` and
+  revokes that token's lineage; any other exception, or any other return value (`False` included),
+  answers 500 and changes nothing. A token revoked while the check runs is still refused. With no
+  check registered, renewal is unchanged.
+
+## [0.9.33] — 2026-12-02
+
+### Added
+
+- **Every connector tool call writes one INFO line** to the server log: the tool, the organization
+  it ran as, the calling app (its registered name, else the User-Agent's product token), the outcome
+  (`ok`, `refused:<rule>`, `failed:<kind>`, `unknown_tool`, `exception`) and the latency. Never the
+  arguments, the statement or any row.
+- **A /mcp request the transport rejects is logged with its reason** (WARNING, on a 400 or 404):
+  an unsupported protocol version, a missing or unknown session, a body that would not parse. The
+  protocol-version header is logged; the session id only as present or absent; the bearer never.
+- **The execute_sql refusal line carries more**: the surface the call came through (`mcp` for a
+  /mcp call, settable by an in-process consumer), the table or column a scope refusal names, and the
+  first 12 hex digits of the statement's SHA-256. Never the statement itself.
+- **list_datasources returns `count`**, so a client says how many datasources there are from the
+  server rather than by counting the list.
+
+### Changed
+
+- **A call to the removed `select_organization` tool now says what to do**: "This Agami connection is
+  out of date. Remove Agami from your apps and add it again (signing in again is not enough), then
+  start a new chat." It used to get the bare "Unknown tool", and a stale ChatGPT connection then
+  searched the web for its numbers. Logged at WARNING with the app's name and User-Agent. The tool is
+  not brought back: it kept one organization for every chat.
+- **A call refused because it named no organization (`org_required`) logs one WARNING line.**
+- **The `org_id` description says a call without it is refused** when the person can reach more
+  than one organization, and to call list_organizations first when the id is unknown. Still
+  optional in the schema, so no connector has to reconnect.
+- **The connector's instructions say any ranking, ratio, gap or difference in an answer must come
+  from a column the query computed**, not from arithmetic on the returned table.
+- **The markdown table execute_sql returns has readable headers** (`claim_count` → `Claim count`).
+  The `columns` and `rows` fields keep the raw aliases. `units.format_table` takes
+  `humanize_headers=True` for this; it is off by default, so the skill's tables are unchanged.
+- **Postgres store connections time out after 10 seconds** (`store.PG_CONNECT_TIMEOUT_S`) instead
+  of waiting on the network indefinitely. A `connect_timeout` in the URL still wins.
+
+### Fixed
+
+- **A database failure while reading the model is no longer reported as "no semantic model could be
+  resolved."** The read is retried once; if the store still fails, execute_sql refuses with the new
+  rule `store_unavailable` ("The service is busy — try again in a moment.") and the exception's class
+  is logged at WARNING, never its text. `model_unavailable` keeps its meaning: no model is deployed
+  for this datasource. A model that loads but will not rebuild, or a database never migrated, is
+  still `model_unavailable`.
+
+## [0.9.32] — 2026-12-01
+
+### Added
+
+- **The activity log records which app made each call** (#737). The hosted server now keeps the
+  name an app gives when it registers (for example "Claude" or "ChatGPT"), signs it into each access
+  token it issues, reading it from the registration every time a token is issued or refreshed, and
+  stamps it on every tool call's audit row in a new `client_app` column. Consumers read it as
+  `Principal.client`. The name is the app's own label, cleaned and capped at 100 characters, and
+  nothing grants access by it. A connection registered before this change keeps working but shows no
+  app name until the app registers again; no tool input changes, so no one has to reconnect.
+  Migration `029_oauth_client_name.sql` adds the two columns.
+  Token checks now run off the event loop: the server calls `AuthProvider.validate_token` on a
+  worker thread, from a small pool tool calls do not share, so a provider that reads a database on
+  every call delays only its own request instead of stalling the server, and slow queries cannot
+  stop a request from signing in. The port now says an implementation may block and must be
+  thread-safe. `OrgResolver.resolve_org` stays on the event loop, and its port now says so: a
+  resolver may own a connection only its opening thread can use, so it must answer from memory.
+
+### Changed
+
+- **The model explorer takes the admin console's look and its section names.** The page wears the
+  warm "Paper" palette with Geist type where it is installed, rounded buttons and white cards, and
+  its tabs move into a sidebar under the logo. Each subject area gets a page of its own there. The
+  Datasource tab is now the Overview, with the admin console's sections in its order: Subject areas,
+  What your company calls things (the glossary, still editable), Metrics across every area,
+  Questions with more than one meaning, and Storage connections. After those come your own note
+  (datasource.md, still editable) and what agami worked out from your schema. An area's page lists
+  its Tables, Metrics, the questions with more than one meaning that reach it, Entities and Joins.
+  A table's card adds Always filtered by, Columns, Defining SQL and Joins. Review, editing and
+  saving work as before.
+- **The model explorer shows the questions you declared as having more than one meaning.** Each one
+  shows when it applies, its options with the default marked, what agami does ("Asks the person
+  first" or "Answers with the default and offers the others") and the metrics, tables or columns
+  it concerns. The list is read-only. When none are declared, one quiet line says so.
+
+## [0.9.31] — 2026-12-01
+
+### Changed
+
 - **The model explorer shows metrics, joins and the review queue as tables.** Metrics, Joins and
   Review list one row per item, with sortable columns, two-line text and a ▸ that opens the item's
   full card under its row. A new Area filter sits beside the Status filter. Rows can be ticked, and
@@ -29,11 +288,35 @@ below corresponds to one such version.
 
 ### Added
 
+- **Each tool call can name its organization, on a multi-tenant server.** A resolver that offers
+  `resolve_call_org` (the new optional `ports.CallOrgResolver`) makes every tool, except those marked
+  `org_free`, take an optional `org_id`. The server takes `org_id` out before the tool runs, asks the
+  resolver which organization the call is for, and runs that call, and only that call, as it. A call
+  the resolver cannot place is refused and does not run. The organization is named in the tool's
+  result (`call_organization`) and on its activity-log row. One connection can carry several
+  conversations about different organizations at once, so the organization has to come with each
+  call and not from anything the server remembers between calls. The single-tenant server, the
+  default, is unchanged: no new input and no new result field.
+  A refused call is logged under `ports.UNPLACED_ORG_ID`, which is reserved: no tenant may use that
+  id. Such a resolver needs an in-process executor; `create_app` refuses one with `executor=None`.
 - **A Cross datasource tab in the model explorer.** It lists the organization's joins between this
   datasource and another one, read from `organization.yaml`. They are shown but not changed from the
   page.
 
 ### Fixed
+
+- **A rounded or cast metric keeps its sign-off on the receipt.** A figure written as
+  `ROUND(<metric>::numeric, 3)` or `CAST(<metric> AS DECIMAL(10, 4))` was reported as computed
+  differently, so the answer lost the fact that a person signed the metric off. Rounding to a
+  constant number of places, parentheses, and a cast that keeps the value are now looked through,
+  nested in any order, for a plain metric and for an average (or other aggregate) of one per group.
+  A cast keeps the value when it is to double precision, or to a decimal with a scale of at least 1
+  (a bare `::numeric` counts on PostgreSQL only: elsewhere it can mean scale 0). Arithmetic, other
+  functions, integer, text or single-precision casts, `TRY_CAST`, and a ROUND that truncates, picks a
+  rounding mode or takes its places from another expression still do not credit the metric; those
+  three ROUND forms used to. Neither does rounding or a cast on each group's number before it is
+  aggregated again, which moves the result (it used to, for ROUND). A wrapped binding that does not
+  fit no longer hides the plain metric inside it.
 
 - **Personal-data counts no longer claim more than is known.** `/agami-model` said "<n> columns look
   like personal data", adding columns flagged as personal data to ones only suspected from their

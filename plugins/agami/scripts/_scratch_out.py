@@ -195,7 +195,8 @@ def read_scratch_text(path: str) -> str:
 
 def save(path: Path, text: str) -> None:
     """Write `text` to `path` in one step: a fresh temp file beside it, then a rename, so a link
-    planted at the name is replaced and never written through."""
+    planted at the name is replaced and never written through. The temp file is created 0600 on
+    POSIX, so the file is readable only by its owner: the rendered pages rely on that."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:

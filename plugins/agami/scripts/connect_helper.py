@@ -57,6 +57,7 @@ from types import ModuleType
 from typing import Any, TextIO
 
 from _agami_lib import ensure_importable  # noqa: E402
+from _page_fill import fill  # noqa: E402
 
 ensure_importable()
 import agami_paths  # noqa: E402
@@ -422,13 +423,16 @@ def target_rows(fields: dict | None) -> str:
 def render_page(profile: str, state: str, fields: dict | None = None) -> str:
     """The helper's one page, with the logo inlined and nothing loaded from anywhere else."""
     store = _STORE_NAMES.get(platform.system(), "the OS credential store")
-    return (
-        _PAGE.read_text(encoding="utf-8")
-        .replace("{{LOGO}}", _LOGO.read_text(encoding="utf-8"))
-        .replace("{{STORE}}", html.escape(store))
-        .replace("{{PROFILE}}", html.escape(profile))
-        .replace("{{TARGET}}", target_rows(fields))
-        .replace("{{STATE}}", state)
+    # One pass, so a profile or a target value that names a placeholder stays text.
+    return fill(
+        _PAGE.read_text(encoding="utf-8"),
+        {
+            "LOGO": _LOGO.read_text(encoding="utf-8"),
+            "STORE": html.escape(store),
+            "PROFILE": html.escape(profile),
+            "TARGET": target_rows(fields),
+            "STATE": state,
+        },
     )
 
 

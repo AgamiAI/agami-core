@@ -26,6 +26,8 @@ Drivers (install only what you need):
     pip install snowflake-connector-python  # Snowflake
     pip install google-cloud-bigquery       # BigQuery
     # SQLite uses the stdlib `sqlite3` module — no install needed.
+    # Each driver is also an agami-core extra named for its database type (`agami-core[postgres]`);
+    # under uvx, which has no pip, pass it with `--with` instead (see `_driver_install_hint`).
 
 Exit codes:
     0  — success, CSV on stdout
@@ -79,6 +81,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator
@@ -101,6 +104,7 @@ from guardrail import (
     RULE_ENGINE_MISMATCH,
     RULE_MODEL_UNAVAILABLE,
     RULE_RESOURCE_LIMIT,
+    RULE_STORE_UNAVAILABLE,
     Envelope,
     Failure,
     FailureKind,
@@ -944,11 +948,49 @@ def _require(creds: dict[str, str], *fields: str) -> None:
         )
 
 
+# --- Driver install hint ---------------------------------------------------------------------------
+#
+# A missing driver is an operator fix, and the right fix depends on how this interpreter was built.
+# `uvx` (and every MCP registry client that launches through it) builds a throwaway environment in
+# uv's cache from its `--with` list on each launch: it has no pip, and anything put into it by hand
+# is gone on the next launch. So the only instruction that works there is the launch command's own.
+
+_UV_CACHE_BUCKET = re.compile(r"^archive-v\d+$")
+
+
+def _made_by_uv(prefix: Path) -> bool:
+    """True when `pyvenv.cfg` records that uv created this environment (uv writes `uv = <version>`)."""
+    try:
+        lines = (prefix / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return any(line.partition("=")[0].strip() == "uv" for line in lines)
+
+
+def _driver_install_hint(package: str, extra: str, prefix: str | None = None) -> str:
+    """The sentence that tells an operator how to add `package` (agami-core's `extra`) HERE."""
+    root = Path(prefix if prefix is not None else sys.prefix)
+    if _made_by_uv(root):
+        if any(_UV_CACHE_BUCKET.match(part) for part in root.parts):
+            return (
+                f"This server runs in an environment uvx rebuilds on every launch, so add "
+                f"`--with {package}` to the uvx command that starts it, or launch it with "
+                f'`--with "agami-core[model,{extra}]"`.'
+            )
+        # A uv project or tool environment persists, but ships without pip.
+        return f'Run: uv pip install --python "{sys.executable}" {package}'
+    return f"Run: pip install {package}"
+
+
+def _driver_missing(module: str, package: str, extra: str) -> ExecutorError:
+    return ExecutorError(f"{module} not installed. {_driver_install_hint(package, extra)}", code=3)
+
+
 def _run_postgres(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import psycopg2  # type: ignore
     except ImportError:
-        raise ExecutorError("psycopg2 not installed. Run: pip install psycopg2-binary", code=3)
+        raise _driver_missing("psycopg2", "psycopg2-binary", "postgres")
     _require(creds, "host", "port", "user", "password", "database")
     key = ("postgres", creds["host"], creds["port"], creds["user"], creds["database"], creds.get("sslmode", "prefer"))
     try:
@@ -1043,7 +1085,7 @@ def _run_mysql(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import pymysql  # type: ignore
     except ImportError:
-        raise ExecutorError("pymysql not installed. Run: pip install pymysql", code=3)
+        raise _driver_missing("pymysql", "pymysql", "mysql")
     _require(creds, "host", "port", "user", "password", "database")
     try:
         conn = pymysql.connect(
@@ -1098,11 +1140,7 @@ def _run_snowflake(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import snowflake.connector  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "snowflake-connector-python not installed. "
-            "Run: pip install snowflake-connector-python",
-            code=3,
-        )
+        raise _driver_missing("snowflake-connector-python", "snowflake-connector-python", "snowflake")
     _require(creds, "account", "user")
     if not (creds.get("password") or creds.get("authenticator")):
         raise ExecutorError(
@@ -1183,11 +1221,7 @@ def _run_bigquery(creds: dict[str, str], sql: str) -> ExecResult:
         from google.cloud import bigquery  # type: ignore
         from google.oauth2 import service_account  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "google-cloud-bigquery not installed. "
-            "Run: pip install google-cloud-bigquery",
-            code=3,
-        )
+        raise _driver_missing("google-cloud-bigquery", "google-cloud-bigquery", "bigquery")
 
     _require(creds, "project")
     project = creds["project"]
@@ -1357,7 +1391,7 @@ def _run_sqlserver(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import pymssql  # type: ignore
     except ImportError:
-        raise ExecutorError("pymssql not installed. Run: pip install pymssql", code=3)
+        raise _driver_missing("pymssql", "pymssql", "sqlserver")
     _require(creds, "host", "user", "password")
     try:
         conn = pymssql.connect(
@@ -1402,7 +1436,7 @@ def _run_oracle(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import oracledb  # type: ignore
     except ImportError:
-        raise ExecutorError("python-oracledb not installed. Run: pip install oracledb", code=3)
+        raise _driver_missing("python-oracledb", "oracledb", "oracle")
     _require(creds, "user", "password")
     dsn = creds.get("dsn") or creds.get("url")
     if not dsn:
@@ -1445,10 +1479,7 @@ def _run_databricks(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         from databricks import sql as dbsql  # type: ignore
     except ImportError:
-        raise ExecutorError(
-            "databricks-sql-connector not installed. Run: pip install databricks-sql-connector",
-            code=3,
-        )
+        raise _driver_missing("databricks-sql-connector", "databricks-sql-connector", "databricks")
     _require(creds, "host", "http_path", "token")
     try:
         conn = dbsql.connect(
@@ -1490,7 +1521,7 @@ def _run_trino(creds: dict[str, str], sql: str) -> ExecResult:
     try:
         import trino  # type: ignore
     except ImportError:
-        raise ExecutorError("trino not installed. Run: pip install trino", code=3)
+        raise _driver_missing("trino", "trino", "trino")
     _require(creds, "host", "user")
     try:
         auth = None
@@ -1530,15 +1561,24 @@ def _run_trino(creds: dict[str, str], sql: str) -> ExecResult:
     return result
 
 
+# Option names as DuckDB's configuration reference spells them. An older DuckDB that lacks one
+# refuses the connect, which surfaces as "DuckDB open failed" rather than a connection left open.
+_DUCKDB_LOCKED_CONFIG = {"enable_external_access": False, "lock_configuration": True}
+
+
 def _run_duckdb(creds: dict[str, str], sql: str) -> ExecResult:
     """Tier-3 path for DuckDB using the duckdb python module (file or in-memory)."""
     try:
         import duckdb  # type: ignore
     except ImportError:
-        raise ExecutorError("duckdb not installed. Run: pip install duckdb", code=3)
+        raise _driver_missing("duckdb", "duckdb", "duckdb")
     path = creds.get("path") or creds.get("database") or ":memory:"
     try:
-        conn = duckdb.connect(path, read_only=True)
+        # DuckDB reads files and URLs from SQL (`read_csv('/any/path')`, `FROM 'https://…'`), and
+        # `read_only=True` only stops writes to the database file. With external access off, the
+        # one file DuckDB opens is the database named here. Locking the configuration stops a
+        # statement turning a setting back on with SET, so the gate does not rest on the guard alone.
+        conn = duckdb.connect(path, read_only=True, config=_DUCKDB_LOCKED_CONFIG)
     except Exception as e:
         raise ExecutorError(f"DuckDB open failed: {e}", code=4)
     timeout_s = _resolve_timeout_s()
@@ -1828,6 +1868,10 @@ _last_outcome: ContextVar[tuple[str, str | None, str | None, int | None] | None]
 # `execute_guarded` and by the enumeration sentinel, and widening the contract of the safety pass to
 # carry a value only the receipt wants is a worse trade than this carrier.
 _guard_model: ContextVar[Any | None] = ContextVar("_guard_model", default=None)
+
+# Set by `_resolve_guard_model` when the model store failed and nothing else supplied a model; read
+# by `_model_safety` right after, which clears it first. See `_resolve_guard_model`.
+_guard_store_failed: ContextVar[bool] = ContextVar("_guard_store_failed", default=False)
 
 # The shape `_model_safety` read off THIS call's parsed statement — "aggregate", "listing", or None
 # when there was no tree to read. Carried for exactly one consumer: the result-bound refusal, which
@@ -2602,6 +2646,71 @@ def _search_path_statement(schemas: list[str]) -> str:
     return "SET LOCAL search_path TO " + ", ".join(path)
 
 
+# How long to wait before the one retry of a model read the store failed. Long enough for a burst
+# that filled the database's connection slots to drain a little, short against a person's wait.
+_STORE_RETRY_DELAY_S = 0.25
+
+
+def _is_store_error(exc: BaseException) -> bool:
+    """Whether `exc` is the database failing (connect refused, slots full, connection dropped), as
+    opposed to a model that loaded and was bad or a database never migrated. Only the first is worth
+    a retry, and only the first is "busy, try again" rather than "no usable model".
+
+    The operational classes only: a missing table is a deployment that was never set up, and calling
+    that busy would have it retried forever. SQLite reports both under one class, so its message
+    decides — read here, never logged.
+
+    A wrong password or unknown database also arrives as a Postgres `OperationalError` and is
+    reported busy. psycopg2 gives a failed connect no error code to tell them apart, and the old
+    answer, "no model deployed", was no more right; the class in the WARNING line says which."""
+    import sqlite3
+
+    if isinstance(exc, sqlite3.OperationalError):
+        return not str(exc).startswith("no such")
+    try:
+        import psycopg2
+    except Exception:
+        return False
+    return isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+
+
+def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
+    """(the model the store holds or None, whether the store itself failed), after one retry.
+
+    Raises only for a failure that is not the store's — the caller degrades that to disk as before."""
+    from model_store import load_datasource as _load_db
+    from store import Store
+    from tools import _current_org_id
+
+    for attempt in (1, 2):
+        try:
+            store = Store.from_env()
+            if store is None:
+                return None, False
+            try:
+                # Scoped to the REQUEST's org, exactly as `tools._load_org` does. Letting this
+                # default to 'local' looked right while `model_deploy._default_org()` was also
+                # `AGAMI_ORG_ID or "local"`, but F14/F15 moved the write side onto the deployment's
+                # resolved id — so rows land under that id and a 'local' read finds nothing. On a
+                # multi-tenant server it finds nothing for EVERY tenant, and the fail-closed rule
+                # below then refuses every query. `_default_org`'s own docstring states the contract
+                # this restores: the write and read org "MUST agree".
+                return _load_db(store, profile, org_id=_current_org_id()), False
+            finally:
+                store.close()
+        except Exception as exc:
+            if not _is_store_error(exc):
+                raise
+            # The class only: the message of a driver error can carry the DSN. On `_RAW_LOG`, which
+            # the CLI child silences, so the single-JSON-object contract on its stderr holds.
+            _RAW_LOG.warning(
+                "model store read failed (attempt %d of 2): %s", attempt, type(exc).__name__
+            )
+            if attempt == 1:
+                time.sleep(_STORE_RETRY_DELAY_S)
+    return None, True
+
+
 def _resolve_guard_model(profile: str):
     """Resolve the semantic model for the safety pass, mirroring `tools._load_org` (ACE-051): from
     the DB when one is configured (hosted — the `/artifacts` disk mount may be absent), else the
@@ -2609,37 +2718,36 @@ def _resolve_guard_model(profile: str):
 
     The DB import is lazy AND env-guarded on purpose: the local executor runs from a stdlib-lean
     mirror that does not ship `store`/`model_store`, so we only reach for them when a DB is set.
-    Any DB-load failure degrades to disk rather than crashing the executor."""
+    Any DB-load failure degrades to disk rather than crashing the executor.
+
+    When it returns None because the store failed (twice) and disk had nothing either, it sets
+    `_guard_store_failed`, so `_model_safety` can tell "the database is down" (`store_unavailable`,
+    try again) from "no model is deployed" (`model_unavailable`) — a distinction a bare None erased,
+    so a connection burst read as a missing model (launch review I2). A flag rather than a second
+    return value because the return value is what tests and callers already substitute."""
+    org, store_failed = _resolve_guard_model_checked(profile)
+    if org is None and store_failed:
+        _guard_store_failed.set(True)
+    return org
+
+
+def _resolve_guard_model_checked(profile: str) -> tuple[Any | None, bool]:
     from semantic_model import loader as L
 
-    # Any load failure below degrades to the next source (DB → disk → None), silently: a freeform
-    # error line here would (a) leak DB connection details from the exception and (b) precede the
-    # JSON refusal `_model_safety` emits when both sources are absent on hosted, breaking the
-    # single-JSON-object contract callers parse. The observable signal is the fail-closed refusal
-    # itself, not a diagnostic line.
+    # Any load failure below degrades to the next source (DB → disk → None). Nothing freeform is
+    # logged: the exception's text could leak DB connection details, and a line on `_LOG` would
+    # precede the JSON refusal a CLI child emits, breaking the single-JSON-object contract callers
+    # parse. A store failure logs its exception CLASS on `_RAW_LOG`, which the child silences.
+    store_failed = False
     if _hosted():
         try:
-            from model_store import load_datasource as _load_db
-            from store import Store
-            from tools import _current_org_id
-
-            store = Store.from_env()
-            if store is not None:
-                try:
-                    # Scoped to the REQUEST's org, exactly as `tools._load_org` does. Letting this
-                    # default to 'local' looked right while `model_deploy._default_org()` was also
-                    # `AGAMI_ORG_ID or "local"`, but F14/F15 moved the write side onto the deployment's
-                    # resolved id — so rows land under that id and a 'local' read finds nothing. On a
-                    # multi-tenant server it finds nothing for EVERY tenant, and the fail-closed rule
-                    # below then refuses every query. `_default_org`'s own docstring states the contract
-                    # this restores: the write and read org "MUST agree".
-                    org = _load_db(store, profile, org_id=_current_org_id())
-                finally:
-                    store.close()
-                if org is not None:
-                    return org
-        except Exception:
-            pass  # DB unreachable/misconfigured -> fall through to disk
+            org, store_failed = _load_guard_model_from_store(profile)
+            if org is not None:
+                return org, False
+        except Exception as exc:
+            # Not the database: a stored model that would not rebuild, a missing module. The class
+            # alone, for the same reason as above.
+            _RAW_LOG.warning("model store read failed: %s", type(exc).__name__)
 
     root = _disk_model_root(profile)
     if root is not None:
@@ -2653,17 +2761,18 @@ def _resolve_guard_model(profile: str):
         with _MODEL_MEMO_LOCK:
             hit = _MODEL_MEMO.get(key)
         if hit is not None:
-            return hit
+            return hit, False
         try:
             org = L.load_datasource(root)
         except Exception:
-            return None  # unparseable/absent on disk -> None (hosted then fails closed)
+            # unparseable/absent on disk -> None (hosted then fails closed)
+            return None, store_failed
         with _MODEL_MEMO_LOCK:
             if len(_MODEL_MEMO) >= _MODEL_MEMO_SIZE:
                 _MODEL_MEMO.clear()
             _MODEL_MEMO[key] = org
-        return org
-    return None
+        return org, False
+    return None, store_failed
 
 
 # The resolved model per (profile, root, token); see `_resolve_guard_model`. Small on purpose: one
@@ -2890,11 +2999,22 @@ def _model_safety(sql: str, profile: str, area: str | None, *,
         # window to close a hole that is not open.
         return sql, None  # local: no model declared -> no-op
 
+    _guard_store_failed.set(False)
     org = _resolve_guard_model(profile)
+    store_failed = _guard_store_failed.get()
     # Published for the receipt builder before any gate can refuse, so a refusal's receipt is built
     # against the same model the gate that fired read. See `_guard_model`.
     _guard_model.set(org)
     if org is None:
+        if _hosted() and store_failed:
+            # The database failed twice, which says nothing about whether a model is deployed, so
+            # `model_unavailable`'s "build or deploy a model" would send the reader the wrong way.
+            return sql, refuse(
+                RULE_STORE_UNAVAILABLE,
+                detail="The service is busy — try again in a moment.",
+                remediation="Retry the same call in a moment; if it keeps failing, tell the user "
+                            "the service is busy.",
+            )
         if _hosted():
             # Fail closed: a served query with no resolvable model must be refused, never run with
             # the fan/chasm/scope/PII guards silently off. `remediation` is authored here for the
@@ -3275,7 +3395,7 @@ def _execute_bounded(
 
     **The mechanism is a worker thread, because this layer holds nothing it can cancel.** An
     arbitrary ``Executor`` exposes one method and no connection, so the only thing this code owns is
-    its own WAIT — it starts the call on a daemon thread and joins with the budget.
+    its own WAIT — it starts the call on a daemon thread and waits, for the budget, for it to return.
 
     **The cost is an abandoned worker, and it is real.** On expiry the thread is still inside the
     driver call, and it stays there: nothing here cancels it, and it may hold a database connection
@@ -3328,6 +3448,14 @@ def _execute_bounded(
             # one at which saying no still prevents anything.
             raise _ExecutorSaturated(_EXECUTOR_SATURATED)
 
+    # Set by the worker the moment the executor has returned or raised, BEFORE it contends for
+    # `_abandoned_lock`. The caller decides abandonment from this, never from a flag written under
+    # the lock: a worker that finished the work but is still waiting for the lock would otherwise
+    # read as unfinished whenever the caller reached the lock first, and a call that had in fact
+    # returned would be refused. `worker.is_alive()` has the same hole, since a worker parked at
+    # the lock is still alive.
+    returned = threading.Event()
+
     def call() -> None:
         global _abandoned_workers
         try:
@@ -3335,29 +3463,24 @@ def _execute_bounded(
         except BaseException as exc:
             outcome["error"] = exc
         finally:
-            # `finished` and the slot release are set under the same lock the abandonment takes, so
-            # the SLOT ACCOUNTING cannot double-count: a worker that finishes in the sliver between
-            # the join timing out and the lock being taken decrements the slot the caller just took.
-            #
-            # The OUTCOME is not decided that cleanly, and the difference is a known defect — see
-            # issue #177. Whichever thread reaches this lock first decides: if the caller wins it
-            # reads `finished` unset and raises, so a call whose work had in fact completed is
-            # refused. It fails closed, and the built-in path is shielded by the per-statement
-            # watchdog firing a full skew earlier, so it is reachable only through an injected
-            # executor returning in that same instant. The repair is to signal the end of the WORK
-            # separately from this accounting, so the flag the caller reads cannot be delayed by
-            # lock contention. Do not "fix" it with `worker.is_alive()`: a worker parked here in
-            # its `finally` is still alive, and reads as abandoned in exactly the losing ordering.
+            returned.set()
+            # The slot is released under the same lock the caller takes to claim it, and the
+            # caller reads `returned` under that lock too, so there are exactly two orderings: the
+            # caller sees `returned` set and claims no slot (and `abandoned` stays unset here), or
+            # it sees it unset, claims the slot and marks `abandoned`, which this worker then
+            # reads and releases. Never both, never neither.
             with _abandoned_lock:
                 if outcome.get("abandoned"):
                     _abandoned_workers -= 1
-                outcome["finished"] = True
 
     worker = threading.Thread(target=call, name="agami-bounded-execute", daemon=True)
     worker.start()
-    worker.join(timeout_s + _OUTER_BOUND_SKEW_S)
+    returned.wait(timeout_s + _OUTER_BOUND_SKEW_S)
     with _abandoned_lock:
-        abandoned = not outcome.get("finished")
+        # Re-read under the lock rather than trusting `wait`'s return value: a worker that returns
+        # between the wait expiring and this line has its result used rather than discarded. A
+        # worker that returns after this line was genuinely still running at the bound.
+        abandoned = not returned.is_set()
         if abandoned:
             _abandoned_workers += 1
             outcome["abandoned"] = True

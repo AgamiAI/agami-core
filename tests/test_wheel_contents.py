@@ -54,8 +54,8 @@ build = pytest.importorskip("build", reason="the test dependencies include `buil
 
 
 @pytest.fixture(scope="session")
-def wheel_names(tmp_path_factory: pytest.TempPathFactory) -> frozenset[str]:
-    """Every path inside a freshly built wheel.
+def wheel_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A freshly built wheel.
 
     **Built from a COPY of the package, not from the tree.** setuptools writes `build/` and
     `*.egg-info/` beside the sources, so two builds of one tree at the same moment overwrite each
@@ -85,8 +85,28 @@ def wheel_names(tmp_path_factory: pytest.TempPathFactory) -> frozenset[str]:
     )
     built = sorted(out.glob("*.whl"))
     assert len(built) == 1, f"expected one wheel, built {[p.name for p in built]}"
-    with zipfile.ZipFile(built[0]) as wheel:
+    return built[0]
+
+
+@pytest.fixture(scope="session")
+def wheel_names(wheel_path: Path) -> frozenset[str]:
+    """Every path inside the built wheel."""
+    with zipfile.ZipFile(wheel_path) as wheel:
         return frozenset(wheel.namelist())
+
+
+def test_the_wheel_installs_the_agami_core_command(wheel_path: Path) -> None:
+    """The MCP registry listings launch `agami-core`, so the wheel must declare it.
+
+    Read from the wheel's own `entry_points.txt`, which is what an installer turns into a command:
+    a `[project.scripts]` table that setuptools stopped reading would leave the source tree looking
+    right and every registry install without the command.
+    """
+    with zipfile.ZipFile(wheel_path) as wheel:
+        (name,) = [n for n in wheel.namelist() if n.endswith(".dist-info/entry_points.txt")]
+        entry_points = wheel.read(name).decode()
+    section = entry_points.split("[console_scripts]", 1)[1].split("\n[", 1)[0]
+    assert "agami-core = mcp_harness:main" in section.splitlines(), entry_points
 
 
 @pytest.mark.parametrize("path,why", sorted(REQUIRED.items()))

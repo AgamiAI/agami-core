@@ -61,14 +61,94 @@
   <title>{{REPORT_TITLE}} — agami</title>
   <style>
 {{THEME_CSS}}
+    /* Paper: the warm ground, ink and hairlines the agami admin console's model explorer wears.
+       Restated here rather than in theme.css, so the other pages that share that palette keep
+       theirs. The names are the shared ones, so every rule below re-resolves without knowing.
+       Geist leads each font stack and the system face follows: the page opens from a file, with no
+       network to fetch a font from, so it reads in the system face wherever Geist isn't installed. */
+    :root {
+      --page: #f8f7f4;
+      --sidebar: #f1efea;
+      --sidebar-line: #e6e2da;
+      --nav-active: #e4e0d7;
+      --bg: #ffffff;
+      --bg-elev: #ffffff;
+      --fg: #1f1e1c;
+      --ink-2: #45433f;
+      --muted: #6b6862;
+      --border: #d9d5cc;
+      --line-soft: #e2ded6;
+      --accent: #1f4fb8;
+      --accent-hover: #163b8c;
+      --primary: #1f1e1c;
+      --primary-hover: #45433f;
+      --on-fill: #ffffff;
+      --row-zebra: rgba(31, 30, 28, 0.035);
+      --code-bg: #f3f1ec;
+      --th-bg: #f3f1ec;
+      --ok-bg: #edf5f0;
+      --ok-fg: #2f7d4f;
+      --ok-border: #b9d9c5;
+      --bad-bg: #f9edee;
+      --bad-fg: #a1384c;
+      --bad-border: #e3bcc4;
+      --warn-bg: #fbf4e8;
+      --warn-fg: #5c3d0c;
+      --warn-line: #eedfc4;
+      --hi-bg: #f5e3a3;
+      --info-bg: #f3f1ec;
+      --info-border: #e2ded6;
+      --font-sans: "Geist Variable", Geist, ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+        Helvetica, Arial, sans-serif;
+      --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo,
+        Consolas, monospace;
+      --sidebar-w: 248px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #1b1a18;
+        --sidebar: #211f1d;
+        --sidebar-line: #2e2c28;
+        --nav-active: #34312c;
+        --bg: #262420;
+        --bg-elev: #262420;
+        --fg: #ece9e2;
+        --ink-2: #cfcac0;
+        --muted: #a8a299;
+        --border: #3b3833;
+        --line-soft: #312e2a;
+        --accent: #9db2f2;
+        --accent-hover: #bccaf6;
+        --primary: #ece9e2;
+        --primary-hover: #cfcac0;
+        --on-fill: #1b1a18;
+        --row-zebra: rgba(255, 255, 255, 0.03);
+        --code-bg: #2e2b27;
+        --th-bg: #2b2925;
+        --ok-bg: #1d2b22;
+        --ok-fg: #8fcca6;
+        --ok-border: #2f4a39;
+        --bad-bg: #33201f;
+        --bad-fg: #f0a7b2;
+        --bad-border: #5a3236;
+        --warn-bg: #30271a;
+        --warn-fg: #ecc98a;
+        --warn-line: #4a3c25;
+        --hi-bg: #5c4a16;
+        --info-bg: #2b2925;
+        --info-border: #3b3833;
+      }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px 32px 110px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: var(--bg);
+      padding: 0;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      background: var(--page);
       color: var(--fg);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
     .wrap { max-width: 1380px; margin: 0 auto; }
 
@@ -141,8 +221,8 @@
       background: var(--code-bg); color: var(--muted);
       padding: 1px 7px; border-radius: 999px; min-width: 18px; text-align: center;
     }
-    .tab-bar button.active .tab-count { background: var(--accent); color: #fff; }
-    .tab-bar button.tab-queued.has-queued .tab-count { background: var(--accent); color: #fff; }
+    .tab-bar button.active .tab-count { background: var(--accent); color: var(--on-fill); }
+    .tab-bar button.tab-queued.has-queued .tab-count { background: var(--accent); color: var(--on-fill); }
 
     /* Status sub-filter chips */
     .filter-chips {
@@ -187,7 +267,7 @@
     }
     .info-banner strong { font-weight: 600; }
     .info-banner code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+      font-family: var(--font-mono); font-size: 12px; }
 
     /* Table card */
     .table-card {
@@ -201,7 +281,7 @@
     .table-card.queued-exclude { border-color: var(--bad-border); background: var(--bad-bg); }
     .table-card.queued-include { border-color: var(--ok-border); background: var(--ok-bg); }
     .table-card.queued-approve { border-color: var(--ok-border); box-shadow: inset 3px 0 0 var(--ok-fg); }
-    .card-actions button.queued-approve { background: var(--ok-fg); color: white; border-color: var(--ok-fg); }
+    .card-actions button.queued-approve { background: var(--ok-fg); color: var(--on-fill); border-color: var(--ok-fg); }
     .table-header {
       display: flex; align-items: center; gap: 12px;
       padding: 14px 18px; cursor: pointer; user-select: none;
@@ -211,7 +291,7 @@
     .table-toggle { font-size: 10px; color: var(--muted); transition: transform 120ms ease; }
     .table-toggle.collapsed { transform: rotate(-90deg); }
     .table-name {
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 15px; font-weight: 600;
     }
     .table-name .schema-prefix { color: var(--muted); font-weight: 400; }
@@ -238,10 +318,10 @@
     }
     .table-actions select.move-select.queued { border-color: var(--accent); color: var(--accent); }
     .table-actions button.action-exclude.queued, .card-actions button.queued-exclude {
-      background: var(--bad-fg); color: white; border-color: var(--bad-fg);
+      background: var(--bad-fg); color: var(--on-fill); border-color: var(--bad-fg);
     }
     .table-actions button.action-include.queued, .card-actions button.queued-include {
-      background: var(--ok-fg); color: white; border-color: var(--ok-fg);
+      background: var(--ok-fg); color: var(--on-fill); border-color: var(--ok-fg);
     }
     .card-actions { display: flex; gap: 8px; padding: 10px 18px 14px; flex-wrap: wrap; align-items: center; }
     .card-actions button.queued-edit { border-color: var(--accent); color: var(--accent); }
@@ -252,7 +332,7 @@
     .card-actions button.btn-edit-prominent {
       background: var(--bg); color: var(--accent); border: 1px solid var(--accent); font-weight: 600;
     }
-    .card-actions button.btn-edit-prominent:hover { background: var(--accent); color: #fff; }
+    .card-actions button.btn-edit-prominent:hover { background: var(--accent); color: var(--on-fill); }
 
     .table-body { border-top: 1px solid var(--border); padding: 0; }
     .table-body.collapsed { display: none; }
@@ -265,7 +345,7 @@
     .mini-chip {
       font-size: 11px; padding: 2px 8px; border-radius: 6px;
       background: var(--code-bg); color: var(--muted);
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
     }
 
     /* Field rows — description now wraps (no ellipsis truncation) */
@@ -308,7 +388,7 @@
     .org-term-input.term-key { flex: 0 0 170px; }
     .glossary-add { display: flex; align-items: center; gap: 8px; padding: 12px 18px; }
     .field-name {
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 13px; font-weight: 500; word-break: break-word;
       display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
     }
@@ -328,7 +408,7 @@
     .field-type {
       font-size: 11px; color: var(--muted);
       background: var(--code-bg); padding: 2px 8px; border-radius: 4px;
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       text-align: center; justify-self: start; max-width: 92px;
     }
     .field-desc { font-size: 13px; color: var(--fg); word-break: break-word; }
@@ -341,8 +421,8 @@
       color: var(--muted); border: 1px solid var(--border);
     }
     .field-actions button:hover { color: var(--accent); border-color: var(--accent); }
-    .field-actions button.queued-exclude { background: var(--bad-fg); color: white; border-color: var(--bad-fg); }
-    .field-actions button.queued-include { background: var(--ok-fg); color: white; border-color: var(--ok-fg); }
+    .field-actions button.queued-exclude { background: var(--bad-fg); color: var(--on-fill); border-color: var(--bad-fg); }
+    .field-actions button.queued-include { background: var(--ok-fg); color: var(--on-fill); border-color: var(--ok-fg); }
     .field-actions button.queued-edit { border-color: var(--accent); color: var(--accent); }
     .field-actions button.btn-propagate {
       background: transparent; color: var(--accent); border: 1px dashed var(--accent); white-space: nowrap;
@@ -389,14 +469,14 @@
     .edit-form textarea, .edit-form input, .edit-form select, .add-form textarea, .add-form input, .add-form select {
       width: calc(100% - 36px); margin: 4px 18px; padding: 6px 8px; border-radius: 5px;
       border: 1px solid var(--border); background: var(--bg); color: var(--fg);
-      font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font: 13px var(--font-mono);
     }
     .edit-form select, .add-form select { font-family: inherit; }
     .btn-sm {
       font: inherit; font-size: 11px; padding: 5px 12px; border-radius: 5px; cursor: pointer;
       margin: 8px 18px; background: var(--bg); color: var(--muted); border: 1px solid var(--border);
     }
-    .btn-sm.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn-sm.primary { background: var(--accent); color: var(--on-fill); border-color: var(--accent); }
     .btn-sm.primary:hover { background: var(--accent-hover); }
     .btn-sm.bulk-reject { color: var(--bad-fg); border-color: var(--bad-border); }
     .kind-subhead .btn-sm + .btn-sm { margin-left: 6px; }
@@ -405,14 +485,14 @@
     .card-actions button.add-metric-open, .card-actions button.add-metric-go,
     .add-metric-open, .add-metric-go {
       font: inherit; font-size: 14px; font-weight: 600; padding: 10px 22px; margin: 8px 18px;
-      background: var(--accent); color: #fff; border: 1px solid var(--accent);
+      background: var(--accent); color: var(--on-fill); border: 1px solid var(--accent);
       border-radius: 7px; cursor: pointer;
     }
     .card-actions button.add-metric-open:hover, .card-actions button.add-metric-go:hover,
-    .add-metric-open:hover, .add-metric-go:hover { background: var(--accent-hover); color: #fff; border-color: var(--accent-hover); }
+    .add-metric-open:hover, .add-metric-go:hover { background: var(--accent-hover); color: var(--on-fill); border-color: var(--accent-hover); }
 
     pre.code-block {
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 13px;
+      font-family: var(--font-mono); font-size: 13px;
       background: var(--code-bg); padding: 8px 18px; margin: 4px 18px 8px;
       border-radius: 4px; white-space: pre-wrap; word-break: break-word;
     }
@@ -432,7 +512,7 @@
     .org-rendered li { margin: 2px 0; }
     .org-rendered code {
       background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px;
+      font-family: var(--font-mono); font-size: 12.5px;
     }
     .org-rendered strong { font-weight: 600; }
     /* Rich-text editor for datasource.md (edit the formatted text, no Markdown symbols) */
@@ -475,9 +555,9 @@
     }
     .q-kind.exclude { background: var(--bad-bg); color: var(--bad-fg); }
     .q-kind.include { background: var(--ok-bg); color: var(--ok-fg); }
-    .q-kind.approve { background: var(--ok-fg); color: #fff; }
+    .q-kind.approve { background: var(--ok-fg); color: var(--on-fill); }
     .q-kind.edit, .q-kind.add, .q-kind.move { background: var(--info-bg); color: var(--accent); border: 1px solid var(--info-border); }
-    .queue-item .q-label { flex: 1; word-break: break-word; font-family: ui-monospace, monospace; font-size: 12.5px; }
+    .queue-item .q-label { flex: 1; word-break: break-word; font-family: var(--font-mono); font-size: 12.5px; }
     .queue-item .q-undo {
       font: inherit; font-size: 11px; padding: 3px 10px; border-radius: 5px; cursor: pointer;
       background: var(--bg); color: var(--muted); border: 1px solid var(--border);
@@ -505,7 +585,7 @@
       cursor: pointer; background: var(--bg);
       color: var(--fg); border: 1px solid var(--border);
     }
-    .sticky-footer button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    .sticky-footer button.primary { background: var(--accent); color: var(--on-fill); border-color: var(--accent); }
     .sticky-footer button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
     .sticky-footer button.primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
     .footer-validate { font-size: 12px; color: var(--muted); }
@@ -541,7 +621,7 @@
       font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
       background: var(--code-bg); color: var(--muted); min-width: 18px; text-align: center;
     }
-    .subtab-bar button.active .subtab-count { background: var(--accent); color: #fff; }
+    .subtab-bar button.active .subtab-count { background: var(--accent); color: var(--on-fill); }
     /* second-layer kind pills sit just under the sub-tab bar — smaller + tighter so the
        hierarchy reads (sub-tab = which pile state, kind-bar = which kind within it) */
     .subtab-bar.kind-bar { margin: -8px 0 16px; gap: 6px; }
@@ -576,13 +656,16 @@
     .next-steps .ns-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
     .next-steps .ns-body { font-size: 13px; color: var(--fg); }
     .next-steps .ns-body code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+      font-family: var(--font-mono); font-size: 12px; }
 
     /* Confidence chips (used in the legend + on cards) */
     .conf-chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; cursor: help; }
     /* Confidence is how agami came by an item, not a decision: every level is the same neutral grey,
        because green on this page means only that a person approved it. */
     .conf-proposed, .conf-inferred, .conf-confirmed { background: var(--code-bg); color: var(--muted); border: 1px solid var(--border); }
+    /* On a row a person has already decided, the level is history: drawn without its fill, so the
+       rows still waiting for a decision are the ones that stand out. */
+    .conf-chip.conf-settled { background: transparent; border-color: transparent; padding-left: 0; font-weight: 500; }
 
     /* Modal */
     .modal {
@@ -601,7 +684,7 @@
     .modal-card textarea {
       width: 100%; min-height: 200px; box-sizing: border-box;
       font: inherit; font-size: 13px;
-      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-family: var(--font-mono);
       background: var(--code-bg); color: var(--fg);
       border: 1px solid var(--border); border-radius: 6px; padding: 12px; resize: vertical;
     }
@@ -612,7 +695,7 @@
       cursor: pointer; background: var(--bg);
       color: var(--fg); border: 1px solid var(--border);
     }
-    .modal-card .modal-actions button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    .modal-card .modal-actions button.primary { background: var(--accent); color: var(--on-fill); border-color: var(--accent); }
     .modal-card .modal-actions .modal-status { margin-left: auto; font-size: 12px; color: var(--muted); }
     /* Spreadsheet tables (Metrics, Joins, Cross datasource, Review): one row per item, the full card
        opens under its row. Long text clamps to two lines; "more" shows only where text was cut. */
@@ -642,7 +725,12 @@
     table.grid tr.group-row > td { background: var(--bg-elev); padding: 2px 10px; }
     table.grid tr.group-row .kind-subhead { margin: 6px 0 4px; border-bottom: none; padding-bottom: 0; }
     table.grid tr.detail-row > td { padding: 4px 14px 14px 44px; }
-    table.grid tr.detail-row .table-card { margin: 0; }
+    /* The open card is held to the visible box, not the table: on a table wider than the window it
+       would otherwise run off the right edge with its text cut. */
+    .grid-wrap { container-type: inline-size; }
+    table.grid tr.detail-row .table-card { margin: 0; position: sticky; left: 44px; max-width: calc(100cqw - 60px); }
+    /* A group's header, and its Approve / Reject buttons, likewise stay within the visible box. */
+    table.grid tr.group-row > td > * { position: sticky; left: 10px; max-width: calc(100cqw - 20px); }
     table.grid .card-actions { padding: 0; gap: 6px; }
     table.grid .card-actions button { padding: 4px 9px; }
     table.grid .card-actions .moot-note { font-size: 11.5px; }
@@ -652,8 +740,11 @@
     .row-exp:hover, .row-exp.open { color: var(--accent); border-color: var(--accent); }
     .row-select { vertical-align: middle; cursor: pointer; margin: 0; }
     .cell-clip { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-    .cell-code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; font-weight: 500; }
+    .cell-code { font-family: var(--font-mono); font-size: 12.5px; font-weight: 500; }
     .cell-name { font-weight: 600; }
+    .cell-area { word-break: normal; overflow-wrap: break-word; }
+    /* Review's "Why it's here" is read aloud: it wraps in full between words, and the row grows. */
+    .cell-full { white-space: normal; word-break: normal; overflow-wrap: break-word; }
     .cell-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
     .cell-empty { color: var(--muted); }
     .more-link { display: none; font: inherit; font-size: 12px; color: var(--accent); background: none;
@@ -661,7 +752,7 @@
     .more-link.shown { display: inline; }
     .kind-tag { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 7px; border-radius: 4px;
       background: var(--code-bg); color: var(--fg); }
-    .ds-tag { display: inline-block; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    .ds-tag { display: inline-block; font-family: var(--font-sans);
       font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); background: var(--info-bg);
       border: 1px solid var(--info-border); border-radius: 4px; padding: 0 5px; margin-right: 5px; }
     .st-ok { color: var(--ok-fg); font-weight: 600; font-size: 12px; white-space: nowrap; }
@@ -700,22 +791,197 @@
     .approval-strip .ap-part { color: var(--fg); }
     .approval-strip .ap-part .ap-tick { color: var(--ok-fg); font-weight: 700; }
     .approval-strip .ap-sep { color: var(--muted); }
+
+    /* =====================================================================
+       Paper layout: a sidebar with the logo and the navigation, the content on the warm ground.
+       Restated after the rules above on purpose, so these win at equal specificity.
+       ===================================================================== */
+    .app { display: flex; align-items: flex-start; min-height: 100vh; }
+    .sidebar {
+      position: sticky; top: 0; flex: 0 0 var(--sidebar-w); width: var(--sidebar-w);
+      height: 100vh; overflow-y: auto; background: var(--sidebar);
+      border-right: 1px solid var(--sidebar-line); padding: 18px 12px 24px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .sidebar .logo { padding: 2px 8px 0; }
+    .sidebar .logo svg { height: 24px; }
+    .sidebar-model { padding: 0 8px; }
+    .sidebar-model .sm-name { font-size: 14px; font-weight: 600; color: var(--fg); word-break: break-word; }
+    .sidebar-model .sm-sub { font-size: 12px; color: var(--muted); }
+    .sidebar-foot { margin-top: auto; padding: 8px 8px 0; font-size: 12px; color: var(--muted); }
+    .sidebar-foot code { font-family: var(--font-mono); font-size: 11.5px; }
+    main.wrap { flex: 1 1 auto; min-width: 0; max-width: 1380px; margin: 0; padding: 22px 36px 120px; }
+
+    /* The navigation: the tab buttons as a list, the open one on the active fill. */
+    .sidebar .tab-bar { display: flex; flex-direction: column; align-items: stretch; gap: 1px; margin: 0; flex-wrap: nowrap; }
+    .sidebar .tab-bar .nav-label {
+      margin: 14px 8px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted);
+    }
+    .sidebar .tab-bar button {
+      font: inherit; font-size: 13.5px; font-weight: 450; text-align: left;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      width: 100%; padding: 6px 8px; border: none; border-radius: 8px;
+      background: transparent; color: var(--ink-2); cursor: pointer;
+    }
+    /* Hover only darkens the text, as the admin console's sidebar does. The fill belongs to the open
+       entry alone: with both using it, scrolling slid the sidebar under a resting pointer and two
+       entries looked current at once. */
+    .sidebar .tab-bar button:hover { color: var(--fg); background: transparent; }
+    .sidebar .tab-bar button.active, .sidebar .tab-bar button.active:hover { color: var(--fg); font-weight: 600; background: var(--nav-active); border-bottom: none; }
+    .sidebar .tab-bar button .nav-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* An entry with nothing behind it stays reachable but reads quiet, like an empty section's line. */
+    .sidebar .tab-bar button.nav-empty:not(.active) { color: var(--muted); }
+    .sidebar .tab-bar button .tab-count {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 500; min-width: 0;
+      background: transparent; color: var(--muted); padding: 0;
+    }
+    .sidebar .tab-bar button.active .tab-count { background: transparent; color: var(--muted); }
+    .sidebar .tab-bar button .tab-count.alert, .sidebar .tab-bar button.active .tab-count.alert {
+      background: #b42318; color: #fff; padding: 0 7px; border-radius: 999px; font-weight: 600;
+    }
+    .sidebar .tab-bar button.tab-queued.has-queued .tab-count {
+      background: var(--primary); color: var(--on-fill); padding: 0 7px; border-radius: 999px;
+    }
+    .sidebar .tab-bar button.nav-area { font-size: 13px; padding-left: 14px; }
+
+    header.dashboard-header { margin-bottom: 4px; }
+    h1.dashboard-title { text-align: left; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+    .meta { margin-bottom: 10px; }
+    .meta code { font-family: var(--font-mono); }
+    .model-badge { font-weight: 500; }
+    .approval-strip { margin: 0 0 14px; }
+    .toolbar { background: var(--page); border-bottom: 1px solid var(--line-soft); padding-bottom: 6px; }
+    .search-input { border-radius: 999px; padding: 9px 16px; font-size: 14px; background: var(--bg); }
+    .search-input:focus { outline: 2px solid var(--fg); outline-offset: -1px; border-color: var(--fg); }
+
+    /* Cards, tables and code on the warm ground: white cards, hairlines, quiet code panels. */
+    .table-card { border-color: var(--line-soft); border-radius: 12px; box-shadow: 0 1px 2px rgba(31, 30, 28, 0.04); }
+    .table-name { font-size: 14px; }
+    .schema-header { font-size: 11px; letter-spacing: 0.08em; }
+    .info-banner { background: var(--bg); border-color: var(--line-soft); color: var(--ink-2); border-radius: 12px; }
+    .info-banner strong { color: var(--fg); }
+    .grid-wrap { border-color: var(--line-soft); border-radius: 12px; }
+    table.grid th { background: var(--th-bg); color: var(--muted); font-weight: 600; }
+    table.grid th.col-actions { background: var(--th-bg); }
+    table.grid td { border-bottom-color: var(--line-soft); }
+    pre.code-block { background: var(--code-bg); border: 1px solid var(--line-soft); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; }
+    .mini-chip, .field-type { border-radius: 999px; }
+
+    /* Pills: every button and chip is fully rounded, as in the admin console. */
+    .btn-sm, .table-actions button, .card-actions button, .field-actions button, .sticky-footer button,
+    .filter-chips button, .subtab-bar button, .select-bar button, .modal-card .modal-actions button,
+    .queue-item .q-undo, .area-filter select, .table-actions select.move-select,
+    .card-actions button.add-metric-open, .card-actions button.add-metric-go, .add-metric-open, .add-metric-go {
+      border-radius: 999px;
+    }
+    .table-actions button, .card-actions button, .field-actions button, .btn-sm, .select-bar button {
+      border-color: var(--border); color: var(--ink-2);
+    }
+    .filter-chips button.active, .subtab-bar button.active {
+      color: var(--fg); border-color: var(--fg); background: var(--bg);
+    }
+    .subtab-bar button.active .subtab-count { background: var(--primary); color: var(--on-fill); }
+    /* The primary action is ink, not blue: blue is kept for links and the focus ring. */
+    .btn-sm.primary, .sticky-footer button.primary, .modal-card .modal-actions button.primary,
+    .card-actions button.add-metric-open, .card-actions button.add-metric-go, .add-metric-open, .add-metric-go {
+      background: var(--primary); border-color: var(--primary); color: var(--on-fill);
+    }
+    .btn-sm.primary:hover, .sticky-footer button.primary:not(:disabled):hover,
+    .card-actions button.add-metric-open:hover, .card-actions button.add-metric-go:hover,
+    .add-metric-open:hover, .add-metric-go:hover {
+      background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-fill);
+    }
+    .card-actions button.add-metric-open, .add-metric-open { font-size: 13px; padding: 8px 18px; margin: 4px 0; }
+    .card-actions button.btn-edit-prominent { color: var(--fg); border-color: var(--fg); background: var(--bg); }
+    .card-actions button.btn-edit-prominent:hover { background: var(--primary); color: var(--on-fill); }
+    .sticky-footer { left: var(--sidebar-w); background: var(--page); border-top-color: var(--line-soft); box-shadow: none; padding: 12px 36px; }
+
+    /* Overview and area pages: the admin explorer's sections, each a titled white card. */
+    .pp-head { background: var(--bg); border: 1px solid var(--line-soft); border-radius: 12px; padding: 20px 22px; margin: 0 0 16px; }
+    .pp-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+    .pp-head .pp-desc { margin: 4px 0 0; color: var(--ink-2); max-width: 75ch; }
+    .pp-stats { display: flex; flex-wrap: wrap; gap: 10px 36px; margin-top: 16px; }
+    .pp-stat .pp-stat-label { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+    .pp-stat .pp-stat-value { font-family: var(--font-mono); font-size: 22px; font-weight: 500; font-variant-numeric: tabular-nums; }
+    .pp-stat .pp-stat-value.pp-stat-text { font-family: var(--font-sans); font-size: 15px; font-weight: 500; line-height: 33px; }
+    .pp-section { background: var(--bg); border: 1px solid var(--line-soft); border-radius: 12px; padding: 16px 22px 18px; margin: 0 0 16px; }
+    .pp-section > h2 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+    .pp-section > h2 .pp-count { font-family: var(--font-mono); font-size: 12px; font-weight: 500; color: var(--muted); }
+    .pp-section > .pp-hint { margin: -4px 0 10px; font-size: 13px; color: var(--muted); max-width: 80ch; }
+    .pp-section > .table-card { box-shadow: none; margin: 0; border: none; }
+    .pp-section > .table-card .org-rendered, .pp-section > .table-card .card-actions { padding-left: 0; padding-right: 0; }
+    .pp-list { list-style: none; margin: 0; padding: 0; }
+    .pp-list > li { padding: 10px 0; border-top: 1px solid var(--line-soft); }
+    .pp-list > li:first-child { border-top: none; padding-top: 2px; }
+    .pp-name { font-weight: 600; color: var(--fg); }
+    button.pp-name { font: inherit; font-weight: 600; background: none; border: none; padding: 0; cursor: pointer; color: var(--fg); text-align: left; }
+    button.pp-name:hover { color: var(--accent); text-decoration: underline; }
+    .pp-aside { margin-left: 8px; font-size: 13px; color: var(--muted); }
+    .pp-text { margin: 2px 0 0; color: var(--ink-2); max-width: 80ch; }
+    .pp-code { margin-top: 6px; font-family: var(--font-mono); font-size: 12.5px; background: var(--code-bg);
+      border: 1px solid var(--line-soft); border-radius: 8px; padding: 6px 10px; white-space: pre-wrap; word-break: break-word; }
+    .pp-empty { margin: 0; color: var(--muted); font-size: 13px; }
+    .pp-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pp-chip { display: inline-flex; gap: 6px; align-items: baseline; padding: 4px 12px; border-radius: 999px;
+      border: 1px solid var(--line-soft); background: var(--page); font-size: 13px; }
+    .pp-chip b { font-weight: 600; }
+    .pp-chip span { color: var(--ink-2); }
+    .pp-more { font: inherit; font-size: 13px; color: var(--accent); background: none; border: none; padding: 0; cursor: pointer; margin-top: 8px; }
+    .pp-more:hover { text-decoration: underline; }
+    /* Questions with more than one meaning */
+    .amb-when { margin: 2px 0 8px; color: var(--ink-2); max-width: 80ch; }
+    .amb-options { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+    .amb-option { display: flex; align-items: baseline; gap: 8px; font-size: 13.5px; }
+    .amb-option::before { content: ""; flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--border); transform: translateY(-2px); }
+    .amb-option.is-default::before { background: var(--fg); }
+    .amb-default { margin-left: 8px; font-size: 11px; font-weight: 600; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--ink-2); background: var(--page); }
+    .amb-how { font-size: 12.5px; color: var(--muted); margin-top: 1px; }
+    .amb-ties { margin-top: 8px; }
+    .amb-ties .pp-chip { font-size: 12px; padding: 2px 10px; }
+    .pp-pill { float: right; font-size: 11px; font-weight: 600; padding: 1px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--ink-2); }
+    .amb-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); }
+    .amb-meta b { font-weight: 600; color: var(--ink-2); }
+    /* A table's own sections, under its card's header */
+    .tbl-section { padding: 10px 18px 4px; }
+    .tbl-section-title { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0 0 6px; }
+    .tbl-section .pp-code { margin-top: 0; margin-bottom: 4px; }
+    .tbl-section .pp-list > li { padding: 6px 0; font-size: 13px; }
+
+    /* A narrow window: the sidebar becomes a band across the top. */
+    @media (max-width: 900px) {
+      .app { display: block; }
+      .sidebar { position: static; width: auto; height: auto; flex-direction: column; gap: 8px; border-right: none; border-bottom: 1px solid var(--sidebar-line); }
+      .sidebar .tab-bar { flex-direction: row; flex-wrap: wrap; gap: 4px; }
+      .sidebar .tab-bar button { width: auto; }
+      .sidebar .tab-bar .nav-label { width: 100%; margin: 6px 8px 0; }
+      .sidebar-foot { margin-top: 0; padding-top: 0; }
+      main.wrap { padding: 16px 16px 140px; }
+      .sticky-footer { left: 0; padding: 12px 16px; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="app">
+  <!-- The sidebar holds the logo and the page's navigation, the way the admin console's does. The
+       nav buttons are the same tab buttons the page always had (#tab-bar), drawn as a list. -->
+  <aside class="sidebar" aria-label="Model explorer">
+    <div class="logo">
+      <a href="https://agami.ai" target="_blank" rel="noopener">
+        <span class="logo-light-mode">{{AGAMI_LOGO_DARK_TEXT}}</span>
+        <span class="logo-dark-mode">{{AGAMI_LOGO_LIGHT_TEXT}}</span>
+      </a>
+    </div>
+    <div class="sidebar-model" id="sidebar-model"></div>
+    <nav class="tab-bar" id="tab-bar" aria-label="Sections"></nav>
+    <div class="sidebar-foot">Profile <code>{{PROFILE}}</code></div>
+  </aside>
+  <main class="wrap">
     <header class="dashboard-header">
-      <div class="logo">
-        <a href="https://agami.ai" target="_blank" rel="noopener">
-          <span class="logo-light-mode">{{AGAMI_LOGO_DARK_TEXT}}</span>
-          <span class="logo-dark-mode">{{AGAMI_LOGO_LIGHT_TEXT}}</span>
-        </a>
-      </div>
       <h1 class="dashboard-title">{{REPORT_TITLE}}</h1>
     </header>
     <div class="meta">
       <span>Generated <span id="generated-at">{{GENERATED_AT}}</span></span>
-      <span>· profile <code>{{PROFILE}}</code></span>
       <span>· <span id="totals-meta"></span></span>
       <span class="model-badge" id="model-badge">✓ Model valid</span>
     </div>
@@ -727,7 +993,6 @@
           placeholder="Search the current tab…" autocomplete="off" />
         <span class="search-counts" id="search-counts"></span>
       </div>
-      <div class="tab-bar" id="tab-bar"></div>
       <!-- Joins-tab only: split the list by In-schema / Cross-schema, above the Status filter. -->
       <div class="subtab-bar join-type-bar" id="join-type-bar" style="display:none"></div>
       <div class="filter-chips" id="filter-chips">
@@ -742,6 +1007,7 @@
     </div>
 
     <div id="tab-content"></div>
+  </main>
   </div>
 
   <div class="sticky-footer">
@@ -779,6 +1045,10 @@
     const manifest = {{MANIFEST_JSON}};
     const STORAGE_TYPE = manifest.storage_type || '';
     const AREAS = (manifest.schemas || []).map(s => s.name);
+    // A subject area as a person reads it: `sales_and_returns` → "sales and returns", so it wraps
+    // between words instead of mid-word. Display only — the stored name still goes in every queued op,
+    // and an element showing the label carries the stored name as its title.
+    function areaLabel(name) { return String(name || '').replace(/_+/g, ' ').trim(); }
     const ALL_TABLES = [];
     const TABLE_AREA = {};   // table name -> its subject area, so a new metric's area can be inferred
     (manifest.schemas || []).forEach(s => (s.tables || []).forEach(t => { ALL_TABLES.push(t.name); TABLE_AREA[t.name] = s.name; }));
@@ -870,10 +1140,11 @@
       proposed:  'Proposed: an AI suggestion (like a metric definition) that no one has confirmed yet. Read it carefully before you trust it.',
     };
 
-    // Review leads: it is where decisions wait. Queued stays last — it is the outbox, not a part of the model.
+    // The tabs and their labels. The sidebar draws them in NAV_GROUPS' order below, not this one.
+    // Queued stays last there — it is the outbox, not a part of the model.
     const TABS = [
       { id: 'review',       label: 'Review' },
-      { id: 'datasource',   label: 'Datasource' },
+      { id: 'datasource',   label: 'Overview' },
       { id: 'tables',       label: 'Tables' },
       { id: 'pii',          label: 'PII' },
       { id: 'metrics',      label: 'Metrics' },
@@ -884,6 +1155,17 @@
       { id: 'queued',       label: 'Queued' },
     ];
     if (!TABS.some(t => t.id === activeTab)) activeTab = 'datasource';  // ignore a retired initial tab (e.g. 'areas')
+    // The sidebar's grouping of the same tabs, in the admin console's order: the overview first, the
+    // parts of the model, then each subject area (its own page, activeTab 'area'), and the outbox last.
+    const NAV_GROUPS = [
+      { label: '', ids: ['datasource', 'review'] },
+      // 'ambiguities' is not a tab: it opens the overview at its "Questions with more than one meaning".
+      { label: 'Model', ids: ['tables', 'metrics', 'entities', 'joins', 'pii', 'examples', 'cross_datasource', 'ambiguities'] },
+      { label: 'Subject areas', areas: true },
+      { label: '', ids: ['queued'] },
+    ];
+    let activeArea = null;   // the subject area whose page is open (activeTab 'area')
+    let navSection = null;   // 'ambiguities' while the overview was opened at that section from the sidebar
     // Tabs that show entity cards filterable by status (search + All/Active/Excluded/Unreviewed)
     const FILTERABLE_TABS = new Set(['tables', 'metrics', 'entities', 'joins', 'cross_datasource', 'examples']);
     // Tabs whose rows can be narrowed to one subject area (the Area select beside Status)
@@ -986,7 +1268,7 @@
         // 18px horizontal padding insets the width:100% textarea to the card's content column
         const wrap = el('div', { style: 'padding:0 18px;margin:4px 0 8px;' });
         const ta = el('textarea', { id: 'active-inline-ta', rows: '3', class: 'inline-edit-ta',
-          style: 'font-family:ui-monospace,Menlo,Consolas,monospace;' });
+          style: 'font-family:var(--font-mono);' });
         ta.value = shown;
         const save = () => {
           const v = ta.value;
@@ -1396,17 +1678,20 @@
         if (more && more.classList.contains('more-link') && c.scrollHeight > c.clientHeight + 1) more.classList.add('shown');
       });
     }
-    function confChip(it) {
-      return el('span', { class: 'conf-chip conf-' + it.confidence + ' tip', text: it.confidence,
+    function confChip(it, settled) {
+      return el('span', { class: 'conf-chip conf-' + it.confidence + ' tip' + (settled ? ' conf-settled' : ''), text: it.confidence,
         'data-tip': CONF_MEANING[it.confidence] || ('confidence: ' + it.confidence) });
     }
-    // In a table row, confidence shows only while an item waits for a decision: once a person has
-    // approved it, the approval is what the row says (the open card still shows how agami came by it).
+    // Every row says how agami came by it. A row still waiting for a decision carries the full chip; on
+    // a decided row the level is drawn quietly, because the status beside it is what the row says now.
+    // (Showing it only while waiting left the column empty on a model where everything was approved.)
     function awaitsDecision(it) { return !it.excluded && ['unreviewed', 'stale'].includes(it.review_state || 'unreviewed'); }
     function confCell(it) {
-      if (!it.confidence || !awaitsDecision(it)) return null;
-      return confChip(it);
+      if (!it.confidence) return null;
+      return confChip(it, !awaitsDecision(it));
     }
+    // Waiting rows first, each pile in the order proposed → inferred → confirmed.
+    function confSort(it) { return (awaitsDecision(it) ? 0 : 10) + (CONF_ORDER[it.confidence] ?? 9); }
     // The approval tag: "✓ Approved" with who and when; a sign-off agami made itself (a declared key)
     // reads "Approved automatically"; anything else keeps its state badge. Queued actions and edits
     // waiting to be sent show under it, so the row says what will change.
@@ -1429,14 +1714,20 @@
         const b = stateBadge(it.review_state || 'unreviewed', false);
         if (b) d.appendChild(b);
       }
+      const extra = statusExtras(it);
+      if (extra) d.appendChild(extra);
+      return d;
+    }
+    // What the status adds beyond the state: unused, needs sign-off, a queued action, an edit. Review's
+    // open piles have no Status column (every row there is waiting), so it shows these under the name.
+    function statusExtras(it) {
       const extra = el('div', { class: 'st-extra' });
       if (it.rule !== undefined && mootReason(it)) extra.appendChild(el('span', { class: 'table-state-badge moot-badge', text: 'unused', title: "Won't be used — " + mootReason(it) }));
       if (it.rule === 1 && ['unreviewed', 'stale'].includes(effReviewState(it)) && !mootReason(it)) extra.appendChild(el('span', { class: 'table-state-badge', style: 'background:var(--info-bg);color:var(--accent);border-color:var(--info-border);', text: 'needs sign-off' }));
       const q = queuedAction(it.qname);
       if (q) extra.appendChild(el('span', { class: 'mini-chip', text: { approve: '✓ approve queued', exclude: '✗ reject queued', include: '↻ include queued' }[q] || q + ' queued' }));
       if (edits[it.qname]) extra.appendChild(el('span', { class: 'mini-chip', text: '✎ edited' }));
-      if (extra.children.length) d.appendChild(extra);
-      return d;
+      return extra.children.length ? extra : null;
     }
     function rowStateClass(it) {
       const q = queuedAction(it.qname);
@@ -1493,18 +1784,25 @@
       if (show && !READ_ONLY) slot.appendChild(selectBar());
     }
     // opts: { id, cols:[{key,label,width,sort,cell}], items, groups:[{head, items, closed}] | null,
-    //         selectable, card(it) }. Sorting a column shows the rows flat; with no sort, the groups.
+    //         sortWithinGroups, selectable, card(it) }. Sorting a column shows the rows flat; with no
+    //         sort, the groups. `sortWithinGroups` keeps the groups and sorts inside each: Review's
+    //         headers carry each kind's bulk Approve / Reject, which a flat list would drop.
     function renderGrid(root, opts) {
       const selectable = !!opts.selectable && !READ_ONLY;
+      const groups = opts.groups && opts.sortWithinGroups
+        ? opts.groups.map(g => ({ ...g, items: sortItems(opts.id, g.items, opts.cols) || g.items }))
+        : opts.groups;
       // What is drawn: a folded group's rows are not, so neither a tick nor a bulk button reaches them.
-      const flat = sortItems(opts.id, opts.items, opts.cols);
-      const drawn = flat || (opts.groups ? opts.groups.filter(g => !g.closed).flatMap(g => g.items) : opts.items);
+      const flat = opts.sortWithinGroups ? null : sortItems(opts.id, opts.items, opts.cols);
+      const drawn = flat || (groups ? groups.filter(g => !g.closed).flatMap(g => g.items) : opts.items);
       if (selectable) gridShown = drawn.slice();
-      const ncols = opts.cols.length + 1;
+      // A read-only page has no Actions column at all. Hiding it with CSS was not enough: a fixed-layout
+      // table still gave the hidden column its share, and the rest stopped short of the card's edge.
+      const shownCols = opts.cols.filter(c => !(READ_ONLY && c.cls === 'col-actions'));
+      const ncols = shownCols.length + 1;
       const wrap = el('div', { class: 'grid-wrap' });
       // Every column has a floor (`width`, or `min` for a column that takes the spare room), and the
-      // table is never narrower than their sum. A hidden Actions column (read-only) takes no room.
-      const shownCols = opts.cols.filter(c => !(READ_ONLY && c.cls === 'col-actions'));
+      // table is never narrower than their sum.
       const floor = (selectable ? 66 : 42) + shownCols.reduce((n, c) => n + (c.width || c.min || 160), 0);
       const table = el('table', { class: 'grid', 'data-grid': opts.id, style: 'min-width:' + floor + 'px;' });
       const thead = el('thead');
@@ -1520,7 +1818,7 @@
       }
       hr.appendChild(lead);
       const s = gridSort[opts.id];
-      opts.cols.forEach(c => {
+      shownCols.forEach(c => {
         const sorted = s && s.col === c.key;
         // a native button, so sorting works from the keyboard; the heading says which way it is sorted
         const th = el('th', { class: (c.sort ? 'sortable' : '') + (sorted ? ' sorted' : '') + (c.cls ? ' ' + c.cls : ''),
@@ -1536,7 +1834,7 @@
       const tbody = el('tbody');
       const emit = it => {
         const open = rowIsOpen(it);
-        const tr = el('tr', { class: 'row' + rowStateClass(it) + (open ? ' open' : ''), 'data-qname': it.qname });
+        const tr = el('tr', { class: 'row' + rowStateClass(it) + (open ? ' open' : ''), 'data-qname': it.qname, 'data-kind': it._kind || false });
         const td0 = el('td');
         td0.appendChild(el('button', { type: 'button', class: 'row-exp' + (open ? ' open' : ''),
           'aria-label': open ? 'Close the full card' : 'Open the full card', 'aria-expanded': open ? 'true' : 'false',
@@ -1547,7 +1845,7 @@
             onclick: () => { if (selected.has(rowKey(it))) selected.delete(rowKey(it)); else selected.add(rowKey(it)); renderBody(); } }));
         }
         tr.appendChild(td0);
-        opts.cols.forEach(c => {
+        shownCols.forEach(c => {
           const td = el('td', { class: c.cls || false });
           const v = c.cell(it);
           if (v !== null && v !== undefined) td.appendChild(typeof v === 'string' ? document.createTextNode(v) : v);
@@ -1563,7 +1861,7 @@
         }
       };
       if (flat) flat.forEach(emit);
-      else if (opts.groups) opts.groups.forEach(g => {
+      else if (groups) groups.forEach(g => {
         const gr = el('tr', { class: 'group-row' });
         const td = el('td', { colspan: String(ncols) });
         td.appendChild(g.head);
@@ -1576,6 +1874,7 @@
       wrap.appendChild(table);
       root.appendChild(wrap);
     }
+    function areaCell(it) { return it.area ? el('span', { class: 'cell-area', title: it.area, text: areaLabel(it.area) }) : '—'; }
     function passesArea(it) {
       return areaFilter === 'all' || it.area === areaFilter || it.to_subject_area === areaFilter;
     }
@@ -1604,8 +1903,8 @@
           if (r.on) d.appendChild(el('span', { class: 'cell-sub cell-clip', text: 'ON ' + r.on, title: r.on }));
           return d; } },
         { key: 'card', label: 'Cardinality', width: 108, sort: r => r.cardinality || '', cell: r => (r.cardinality || '—').replace(/_/g, ' ') },
-        { key: 'desc', label: 'Description', min: 240, sort: r => r.description || '', cell: r => clipCell(r.description, r) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: r => awaitsDecision(r) ? (CONF_ORDER[r.confidence] ?? 9) : 9, cell: confCell },
+        { key: 'desc', label: 'Description', min: 220, sort: r => r.description || '', cell: r => clipCell(r.description, r) },
+        { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         { key: 'status', label: 'Status', width: 190, cls: 'col-status', sort: statusSort, cell: statusCell },
         actionsCol(() => 'relationship'),
       ];
@@ -1799,13 +2098,20 @@
       if (dtext) { const at = aiDescTag(table.description_source); if (at) dsc.appendChild(at); }
       body.appendChild(dsc);
 
-      if ((table.grain || []).length || (table.unique_keys || []).length || (table.caveats || []).length || (table.default_filters || []).length) {
+      if ((table.grain || []).length || (table.unique_keys || []).length || (table.caveats || []).length) {
         const chips = el('div', { class: 'table-chips' });
-        (table.grain || []).forEach(g => chips.appendChild(el('span', { class: 'mini-chip', text: 'grain: ' + g })));
+        (table.grain || []).forEach(g => chips.appendChild(el('span', { class: 'mini-chip', text: 'one row per ' + g })));
         (table.unique_keys || []).forEach(k => chips.appendChild(el('span', { class: 'mini-chip', text: 'unique: ' + k.join(', ') })));
-        (table.default_filters || []).forEach(d => chips.appendChild(el('span', { class: 'mini-chip', text: 'declared filter: ' + d })));
         body.appendChild(chips);
         if ((table.caveats || []).length) body.appendChild(el('div', { class: 'field-hint', text: '⚠ ' + table.caveats.join(' · ') }));
+      }
+      // The admin explorer's table sections: Always filtered by, Columns, Defining SQL, Joins.
+      if ((table.default_filters || []).length) {
+        const fs = tableSection('Always filtered by');
+        fs.appendChild(el('div', { class: 'field-hint', style: 'padding:0 0 6px;',
+          text: 'What a row must satisfy to count. agami writes these into a query when the question needs them, and every answer says which it used.' }));
+        table.default_filters.forEach(d => fs.appendChild(el('div', { class: 'pp-code', text: d })));
+        body.appendChild(fs);
       }
 
       const tEdit = el('div', { class: 'card-actions' });
@@ -1818,9 +2124,40 @@
           hint: 'Conditions that say what this table MEANS — which rows count as real. They are NOT added to your queries automatically; agami reads them when it writes SQL and puts in the ones the question needs. Every answer then reports which of them the query it ran actually used, so you can see when one was left out. Write one SQL condition per line and use {alias} where the table name goes. For example: "{alias}.deleted_at IS NULL" keeps only rows that are not deleted · "{alias}.is_test = false" skips test rows.' },
       ]));
 
+      body.appendChild(tableSection('Columns'));
       renderFieldsGrouped(body, table);
+      if (table.defining_sql) {
+        const ds = tableSection('Defining SQL');
+        ds.appendChild(el('div', { class: 'pp-code', text: table.defining_sql }));
+        body.appendChild(ds);
+      }
+      const joins = tableJoins(table);
+      if (joins.length) {
+        const js = tableSection('Joins');
+        const ul = el('ul', { class: 'pp-list' });
+        joins.forEach(r => ul.appendChild(joinItem(r)));
+        js.appendChild(ul);
+        body.appendChild(js);
+      }
       card.appendChild(body);
       return card;
+    }
+    function tableSection(title) {
+      return el('div', { class: 'tbl-section' }, el('div', { class: 'tbl-section-title', text: title }));
+    }
+    // The joins this table takes part in, inside its area and to another one. A join declared in an
+    // area that only references this table (a shared dimension defined elsewhere) counts too: the
+    // card is drawn only under the defining area, so it is the one place that join can show.
+    function definesTable(area, name) {
+      const s = (manifest.schemas || []).find(x => x.name === area);
+      return !!s && (s.tables || []).some(t => t.name === name);
+    }
+    function tableJoins(table) {
+      const sameArea = (area, name) => name === table.name && (area === table.area || !definesTable(area, name));
+      const here = r => r.from_subject_area !== undefined
+        ? (r.from_table === table.name && r.from_subject_area === table.area) || (r.to_table === table.name && r.to_subject_area === table.area)
+        : sameArea(r.area, r.from_table) || sameArea(r.area, r.to_table);
+      return [...(manifest.relationships || []), ...(manifest.cross_relationships || [])].filter(r => !r.excluded && here(r));
     }
 
     // "Move to area": queues a move op; the engine carries the table's joins, and the metrics and
@@ -2325,11 +2662,11 @@
       return [
         { key: 'name', label: 'Metric', width: 210, sort: m => m.name, cell: m => {
           const d = el('div'); d.appendChild(el('span', { class: 'cell-name' }, highlight(m.name, searchQ)));
-          const chip = confCell(m);
-          if (chip) { d.appendChild(document.createTextNode(' ')); d.appendChild(chip); }
+          // No Confidence column here: the chip beside the name flags only a metric still waiting.
+          if (m.confidence && awaitsDecision(m)) { d.appendChild(document.createTextNode(' ')); d.appendChild(confChip(m)); }
           if ((m.other_names || []).length) d.appendChild(el('span', { class: 'cell-sub', text: 'also: ' + m.other_names.join(', ') }));
           return d; } },
-        { key: 'area', label: 'Area', width: 130, sort: m => m.area, cell: m => m.area || '—' },
+        { key: 'area', label: 'Area', width: 130, sort: m => m.area, cell: areaCell },
         { key: 'unit', label: 'Unit', width: 64, sort: m => m.unit || '', cell: m => m.unit || '—' },
         { key: 'def', label: 'Definition', min: 220, sort: m => m.description || '', cell: m => clipCell(m.description, m) },
         { key: 'calc', label: 'Calculation', min: 220, sort: m => m.calculation || '', cell: m => clipCell(m.calculation, m) },
@@ -2340,7 +2677,7 @@
     function renderMetricsGrouped(root) {
       // `_kind` as reviewAll stamps it, so a bulk op from this tab names its kind.
       const all = (manifest.metrics || []).filter(m =>
-        (!searchQ || `${m.name} ${m.calculation} ${m.description} ${(m.other_names || []).join(' ')} ${m.area}`.toLowerCase().includes(searchQ))
+        (!searchQ || `${m.name} ${m.calculation} ${m.description} ${(m.other_names || []).join(' ')} ${m.area} ${areaLabel(m.area)}`.toLowerCase().includes(searchQ))
         && passesFilter(m, 'metric') && passesArea(m)).map(m => ({ ...m, _kind: 'metric' }));
       setSearchCounts(`${all.length} of ${(manifest.metrics || []).length} metric${(manifest.metrics || []).length === 1 ? '' : 's'} shown`);
       if (!all.length) {
@@ -2501,7 +2838,7 @@
         { key: 'to', label: 'To', width: 240, sort: x => x.to_datasource + xdsEnd(x, 'to').text, cell: x => xdsEndCell(x, 'to') },
         { key: 'card', label: 'Cardinality', width: 108, sort: x => x.cardinality || '', cell: x => (x.cardinality || '—').replace(/_/g, ' ') },
         { key: 'desc', label: 'Description', min: 240, sort: x => x.description || '', cell: x => clipCell(x.description, x) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: x => awaitsDecision(x) ? (CONF_ORDER[x.confidence] ?? 9) : 9, cell: confCell },
+        { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         { key: 'status', label: 'Status', width: 190, cls: 'col-status', sort: statusSort, cell: statusCell },
       ];
       const sec = el('div', { class: 'schema-section' });
@@ -2887,10 +3224,15 @@
       if (s) return s.head + ': ' + s.lines.join('; ');
       return it.description || it.calculation || '';
     }
-    function reviewCols() {
+    // Review's table fits a 1280px window (958px for the table) with nothing under the sticky Actions:
+    // "Why it's here" is what a reviewer reads, so it wraps in full rather than scrolling under them.
+    // To make the room: no Kind column (each kind's rows sit under its own header, and a sort orders
+    // the rows within each header), and a Status column only on the decided piles, where it says who decided
+    // and confidence is history. On the open piles every row is waiting, so status adds only its chips,
+    // shown under the name.
+    function reviewCols(decided) {
       return [
-        { key: 'kind', label: 'Kind', width: 84, sort: it => KIND_LABEL[it._kind] || '', cell: it => el('span', { class: 'kind-tag', text: KIND_LABEL[it._kind] || it._kind }) },
-        { key: 'item', label: 'Item', width: 300, sort: it => it._kind === 'relationship' ? joinLabel(it) : it.name, cell: it => {
+        { key: 'item', label: 'Item', width: decided ? 210 : 240, sort: it => it._kind === 'relationship' ? joinLabel(it) : it.name, cell: it => {
           const d = el('div');
           if (it._kind === 'relationship') {
             d.appendChild(el('span', { class: 'cell-code' }, highlight(joinLabel(it), searchQ)));
@@ -2899,11 +3241,15 @@
             d.appendChild(el('span', { class: 'cell-name' }, highlight(it.name + (it.plural ? ' / ' + it.plural : ''), searchQ)));
             if ((it.other_names || []).length) d.appendChild(el('span', { class: 'cell-sub', text: 'also: ' + it.other_names.join(', ') }));
           }
+          if (!decided) { const x = statusExtras(it); if (x) d.appendChild(x); }
           return d; } },
-        { key: 'area', label: 'Area', width: 130, sort: it => it.area || '', cell: it => it.area || '—' },
-        { key: 'why', label: "Why it's here", min: 240, sort: reviewWhy, cell: it => clipCell(reviewWhy(it), it) },
-        { key: 'conf', label: 'Confidence', width: 104, sort: it => awaitsDecision(it) ? (CONF_ORDER[it.confidence] ?? 9) : 9, cell: confCell },
-        { key: 'status', label: 'Status', width: 170, cls: 'col-status', sort: statusSort, cell: statusCell },
+        { key: 'area', label: 'Area', width: 110, sort: it => it.area || '', cell: areaCell },
+        { key: 'why', label: "Why it's here", min: 200, sort: reviewWhy, cell: it => {
+          const t = reviewWhy(it);
+          if (!t.trim()) return el('span', { class: 'cell-empty', text: '—' });
+          const d = el('div', { class: 'cell-full' }); d.appendChild(highlight(t, searchQ)); return d; } },
+        decided ? { key: 'status', label: 'Status', width: 150, cls: 'col-status', sort: statusSort, cell: statusCell }
+                : { key: 'conf', label: 'Confidence', width: 116, sort: confSort, cell: confCell },
         actionsCol(it => it._kind),
       ];
     }
@@ -3020,14 +3366,15 @@
       // so approving metrics can't silently approve the joins too (that was the footgun).
       if (g.hint) sec.appendChild(el('div', { class: 'field-hint', style: 'padding:0 0 8px;', text: g.hint }));
 
-      // Metrics, entities and joins share one table, told apart by its Kind column; each kind keeps
-      // its sub-header with its own "✓ Approve N / ✕ Reject N" above the table.
+      // Metrics, entities and joins share one table, one column set. Each kind's rows sit under its own
+      // sub-header, a group row in the table carrying that kind's "✓ Approve N / ✕ Reject N"; the
+      // headers stacked above the table read as if every row belonged to the last one.
       const tabled = shown.filter(kg => !kg.special);
-      tabled.forEach(kg => sec.appendChild(kindSubhead(kg.label, kg.items, g.bulk)));
       const rows = tabled.flatMap(kg => kg.items);
       // Ticks only on the piles that offer bulk decisions (not Approved / Rejected), and "select every
       // row" only while one kind is shown: approving metrics must never approve the joins too.
-      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(), items: rows, groups: null, selectable: g.bulk,
+      if (rows.length) renderGrid(sec, { id: 'review', cols: reviewCols(!g.bulk), items: rows, selectable: g.bulk, sortWithinGroups: true,
+                                         groups: tabled.map(kg => ({ head: kindSubhead(kg.label, kg.items, g.bulk), items: kg.items })),
                                          selectAll: tabled.length === 1, card: it => reviewCard(it, true) });
       else gridShown = [];
       if (kindRow && rows.length && g.bulk && !READ_ONLY) kindRow.appendChild(selectBar());
@@ -3326,78 +3673,284 @@
       })(rootEl);
       return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
     }
+    // ---- Overview + subject-area pages: the admin explorer's sections, read-only ----
+    // Each section is a titled card, named and ordered as the admin console's model explorer names
+    // them. A section with nothing in it is left out rather than drawn empty, except the ones that say
+    // so in a quiet line (an empty "Questions with more than one meaning" is worth knowing).
+    function ppSection(title, count, hint) {
+      const sec = el('section', { class: 'pp-section' });
+      const h = el('h2', {}, title);
+      if (count !== null && count !== undefined) h.appendChild(el('span', { class: 'pp-count', text: String(count) }));
+      sec.appendChild(h);
+      if (hint) sec.appendChild(el('p', { class: 'pp-hint', text: hint }));
+      return sec;
+    }
+    function ppStat(label, value) {
+      return el('div', { class: 'pp-stat' },
+        // A count reads in mono, so totals line up; a value that is words reads in the page's own face.
+        el('div', { class: 'pp-stat-label', text: label }),
+        el('div', { class: typeof value === 'number' ? 'pp-stat-value' : 'pp-stat-value pp-stat-text', text: String(value) }));
+    }
+    function ppHead(title, desc, stats) {
+      const head = el('div', { class: 'pp-head' });
+      head.appendChild(el('h2', { text: title }));
+      if (desc) head.appendChild(el('p', { class: 'pp-desc', text: desc }));
+      const row = el('div', { class: 'pp-stats' });
+      stats.forEach(([l, v]) => row.appendChild(ppStat(l, v)));
+      head.appendChild(row);
+      return head;
+    }
+    const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    function ppHit(q, ...parts) { return !q || parts.join(' ').toLowerCase().includes(q); }
+    const plainCount = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+    const CARDINALITY_WORDS = { many_to_one: 'many to one', one_to_many: 'one to many', one_to_one: 'one to one', many_to_many: 'many to many' };
+    function openArea(name) { navTo('area', name); }
+    function openTable(area, name) {
+      const qname = area + '.' + name;
+      activeTab = 'tables'; activeArea = null; selected.clear();
+      // A status filter chosen earlier on the Tables tab could hide the very table asked for.
+      activeFilter = 'all';
+      document.querySelectorAll('#filter-chips button').forEach(b =>
+        b.classList.toggle('active', b.getAttribute('data-filter') === 'all'));
+      expandedTables.add(qname);
+      // Search by the qualified name, not the bare one, so 'order' does not bring up every table
+      // with an order_id column; then bring the card itself into view.
+      searchQ = qname.toLowerCase(); document.getElementById('search').value = qname;
+      renderAll();
+      const card = Array.from(document.querySelectorAll('.table-card')).find(c => c.getAttribute('data-qname') === qname);
+      if (card && card.scrollIntoView) {
+        card.scrollIntoView({ block: 'start' });
+        // the search bar sticks to the top of the window and would sit over the card's header
+        const bar = document.querySelector('.toolbar');
+        if (bar) window.scrollBy(0, -bar.getBoundingClientRect().height - 8);
+      }
+    }
+    function liveMetrics(area) {
+      return (manifest.metrics || []).filter(m => !m.excluded && (area === undefined || m.area === area));
+    }
+    // One metric, as the admin explorer lists it: name, unit, other names, what it is, and its SQL.
+    function metricItem(m) {
+      const li = el('li');
+      li.appendChild(el('span', { class: 'pp-name', text: m.name }));
+      if (m.unit) li.appendChild(el('span', { class: 'pp-aside', text: m.unit }));
+      if ((m.other_names || []).length) li.appendChild(el('span', { class: 'pp-aside', text: 'also called ' + m.other_names.join(', ') }));
+      const rs = effReviewState(m);
+      if (rs === 'unreviewed' || rs === 'stale') li.appendChild(el('span', { class: 'pp-aside', text: '· waiting for sign-off' }));
+      if (m.description) li.appendChild(el('p', { class: 'pp-text', text: m.description }));
+      if (m.calculation && m.calculation !== m.description) li.appendChild(el('p', { class: 'pp-text', text: m.calculation }));
+      const b = m.bindings || {};
+      const sql = b[STORAGE_TYPE] || b[Object.keys(b)[0]] || '';
+      if (sql) li.appendChild(el('div', { class: 'pp-code', text: sql }));
+      return li;
+    }
+    function joinLabel(r) {
+      const fromT = r.from_subject_area && r.from_subject_area !== r.to_subject_area ? r.from_subject_area + ' · ' + r.from_table : r.from_table;
+      const toT = r.from_subject_area && r.from_subject_area !== r.to_subject_area ? r.to_subject_area + ' · ' + r.to_table : r.to_table;
+      return fromT + ' → ' + toT;
+    }
+    function joinCondition(r) {
+      if (r.on) return r.on;
+      if (r.from_column && r.to_column) return `${r.from_table}.${r.from_column} = ${r.to_table}.${r.to_column}`;
+      return '';
+    }
+    function joinItem(r) {
+      const li = el('li');
+      li.appendChild(el('span', { class: 'pp-name', text: joinLabel(r) }));
+      if (CARDINALITY_WORDS[r.cardinality]) li.appendChild(el('span', { class: 'pp-aside', text: CARDINALITY_WORDS[r.cardinality] }));
+      const rs = effReviewState(r);
+      if (rs === 'unreviewed' || rs === 'stale') li.appendChild(el('span', { class: 'pp-aside', text: '· waiting for sign-off' }));
+      if (r.description) li.appendChild(el('p', { class: 'pp-text', text: r.description }));
+      const cond = joinCondition(r);
+      if (cond) li.appendChild(el('div', { class: 'pp-code', text: cond }));
+      return li;
+    }
+
+    // "Questions with more than one meaning": the datasource's declared ambiguities, read-only, drawn
+    // as the admin console draws them. What the agent does is said in the person's words. On the
+    // overview each option's guidance shows under it; an area page lists them compactly, without it,
+    // and only the ones that apply there (the renderer works that out by core's own rule).
+    const AMBIGUITY_BEHAVIOUR = {
+      ask: 'Asks the person first',
+      answer_and_offer: 'Answers with the default and offers the others',
+    };
+    const AMBIGUITY_TIES = [['metrics', 'Metrics'], ['tables', 'Tables'], ['columns', 'Columns'], ['column_groups', 'Column groups']];
+    function renderAmbiguities(root, q, area) {
+      const all = (manifest.ambiguities || []).filter(a => area === undefined || (a.areas || []).includes(area));
+      if (area !== undefined && !all.length) return 0;   // an area page leaves the section out
+      const shown = all.filter(a => ppHit(q, a.name, a.when, (a.options || []).map(o => o.label + ' ' + (o.how || '')).join(' '),
+        ...AMBIGUITY_TIES.map(([k]) => (a[k] || []).join(' '))));
+      if (q && !shown.length) return 0;
+      const sec = ppSection('Questions with more than one meaning', all.length);
+      sec.setAttribute('data-section', 'ambiguities');
+      if (!all.length) {
+        sec.appendChild(el('p', { class: 'pp-empty', text: 'None declared yet.' }));
+        root.appendChild(sec);
+        return 0;
+      }
+      const ul = el('ul', { class: 'pp-list' });
+      shown.forEach(a => {
+        const li = el('li', { class: 'amb' });
+        li.appendChild(el('div', { class: 'pp-name', text: a.name }));
+        if (a.when) li.appendChild(el('p', { class: 'amb-when', text: a.when }));
+        const opts = el('ul', { class: 'amb-options' });
+        (a.options || []).forEach(o => {
+          const oi = el('li', { class: 'amb-option' + (o.default ? ' is-default' : '') });
+          const body = el('div', { class: 'amb-option-body' });
+          const line = el('div', {}, el('span', { text: o.label }));
+          if (o.default) line.appendChild(el('span', { class: 'amb-default', text: 'Default' }));
+          body.appendChild(line);
+          if (area === undefined && o.how) body.appendChild(el('div', { class: 'amb-how', text: o.how }));
+          oi.appendChild(body);
+          opts.appendChild(oi);
+        });
+        li.appendChild(opts);
+        const meta = el('div', { class: 'amb-meta' });
+        meta.appendChild(el('span', {}, el('b', { text: 'What agami does: ' }), AMBIGUITY_BEHAVIOUR[a.behaviour] || AMBIGUITY_BEHAVIOUR.ask));
+        li.appendChild(meta);
+        const ties = AMBIGUITY_TIES.filter(([k]) => (a[k] || []).length);
+        const chips = el('div', { class: 'pp-chips amb-ties' });
+        if (!ties.length) chips.appendChild(el('span', { class: 'pp-chip' }, el('span', { text: 'Any question on this datasource' })));
+        ties.forEach(([k, label]) => chips.appendChild(el('span', { class: 'pp-chip' }, el('b', { text: label }), el('span', { text: a[k].join(', ') }))));
+        li.appendChild(chips);
+        ul.appendChild(li);
+      });
+      sec.appendChild(ul);
+      root.appendChild(sec);
+      return shown.length;
+    }
+
     function renderDatasourceTab(root) {
-      const md = dsEdit !== null ? dsEdit : (manifest.datasource_md || '');
-      root.appendChild(el('div', { class: 'info-banner', html:
-        '<strong>What is this?</strong> This note tells agami about <em>your</em> business — what the company or product is, ' +
-        'what your words mean, and how your numbers are defined (for example, what counts as an "active customer"). ' +
-        'agami reads it with every question, so answers use your own words and definitions. ' +
-        'Edit it here, or in the file <code>datasource.md</code> inside your agami folder.' }));
-      if (searchQ && !md.toLowerCase().includes(searchQ)) {
-        root.appendChild(el('div', { class: 'empty-state', text: `datasource.md doesn't match "${searchQ}".` }));
-        setSearchCounts('');
-        return;
+      const q = searchQ;
+      const areas = manifest.subject_areas || [];
+      const t = manifest.totals || {};
+      let shown = 0;
+      if (!q) {
+        // The admin console's figures, those a local model has: no release number or recorded time
+        // here, and a fiscal year only once a person has stated it.
+        const figures = [['Subject areas', areas.length], ['Tables', t.tables || 0], ['Subject-area metrics', liveMetrics().length]];
+        const fy = manifest.fiscal_year_start_month;
+        if (fy) figures.push(['Fiscal year', fy === 1 ? 'Calendar year' : 'Starts in ' + MONTHS[fy - 1]]);
+        const head = ppHead(manifest.datasource_name || manifest.profile || '', manifest.description || '', figures);
+        if (READ_ONLY) head.insertBefore(el('span', { class: 'pp-pill', text: 'Read-only' }), head.children[0]);
+        root.appendChild(head);
       }
-      const card = el('div', { class: 'table-card' });
-      const ORG = '__org__';
-      if (editOpen.has(ORG)) {
-        const wrap = el('div', { class: 'edit-form', style: 'border-top:none;' });
-        if (dsRaw) {
-          // Power-user escape hatch: edit the raw Markdown directly.
-          wrap.appendChild(labelLine('datasource.md (raw Markdown)'));
-          const ta = textarea(md, 22); ta.style.minHeight = '360px'; wrap.appendChild(ta);
-          const bar = el('div', { class: 'card-actions' });
-          bar.appendChild(btnSm('Save', () => { dsEdit = ta.value; editOpen.delete(ORG); renderAll(); }, 'primary'));
-          bar.appendChild(btnSm('Cancel', () => { editOpen.delete(ORG); renderAll(); }));
-          bar.appendChild(btnSm('↩ Back to rich text', () => { dsEdit = ta.value; dsRaw = false; renderAll(); }));
-          wrap.appendChild(bar);
-        } else {
-          // Rich-text editor: edit the formatted text directly — no Markdown symbols.
-          wrap.appendChild(labelLine('Edit datasource.md'));
-          wrap.appendChild(el('div', { class: 'field-hint', style: 'padding:0 0 8px;',
-            text: 'Type like a normal document. Use the buttons for a section heading, bold, or a bullet list. agami saves it for you.' }));
-          const tb = el('div', { class: 'rt-toolbar' });
-          const ed = el('div', { class: 'org-rendered rt-editor', contenteditable: 'true', html: renderMarkdown(md) });
-          const cmd = (c, v) => { ed.focus(); try { document.execCommand(c, false, v || null); } catch (e) {} };
-          tb.appendChild(btnSm('Heading', () => cmd('formatBlock', 'h2')));
-          tb.appendChild(btnSm('Normal text', () => cmd('formatBlock', 'p')));
-          tb.appendChild(btnSm('B', () => cmd('bold')));
-          tb.appendChild(btnSm('• List', () => cmd('insertUnorderedList')));
-          wrap.appendChild(tb);
-          wrap.appendChild(ed);
-          const bar = el('div', { class: 'card-actions' });
-          bar.appendChild(btnSm('Save', () => { dsEdit = htmlToMarkdown(ed); editOpen.delete(ORG); renderAll(); }, 'primary'));
-          bar.appendChild(btnSm('Cancel', () => { editOpen.delete(ORG); renderAll(); }));
-          bar.appendChild(btnSm('⚙ Edit raw Markdown', () => { dsEdit = htmlToMarkdown(ed); dsRaw = true; renderAll(); }));
-          wrap.appendChild(bar);
+
+      // Subject areas
+      const areasShown = areas.filter(a => ppHit(q, a.name, areaLabel(a.name), a.description || '', (a.tables || []).join(' ')));
+      if (areasShown.length) {
+        const sec = ppSection('Subject areas', areas.length);
+        const ul = el('ul', { class: 'pp-list' });
+        areasShown.forEach(a => {
+          const li = el('li');
+          li.appendChild(el('button', { type: 'button', class: 'pp-name', title: a.name, onclick: () => openArea(a.name) }, areaLabel(a.name)));
+          li.appendChild(el('span', { class: 'pp-aside', text: plainCount(a.table_count, 'table', 'tables') + ' · ' + plainCount(a.metric_count, 'metric', 'metrics') }));
+          if (a.description) li.appendChild(el('p', { class: 'pp-text', text: a.description }));
+          ul.appendChild(li);
+        });
+        sec.appendChild(ul);
+        root.appendChild(sec);
+        shown += areasShown.length;
+      }
+
+      // What your company calls things (the curated glossary; editable, written back with set-terminology)
+      shown += renderGlossaryEditor(root, q);
+
+      // Metrics across every area
+      const metrics = liveMetrics().filter(m => ppHit(q, m.name, m.description || '', m.calculation || '', (m.other_names || []).join(' ')));
+      if (metrics.length) {
+        const LIMIT = 12;
+        const sec = ppSection('Metrics across every area', liveMetrics().length);
+        const ul = el('ul', { class: 'pp-list' });
+        metrics.slice(0, q ? metrics.length : LIMIT).forEach(m => ul.appendChild(metricItem(m)));
+        sec.appendChild(ul);
+        if (!q && metrics.length > LIMIT) {
+          sec.appendChild(el('button', { type: 'button', class: 'pp-more', onclick: () => navTo('metrics') },
+            `See all ${metrics.length} on the Metrics page`));
         }
-        card.appendChild(wrap);
-      } else {
-        card.appendChild(el('div', { class: 'org-rendered', html: renderMarkdown(md) }));
-        const a = el('div', { class: 'card-actions' });
-        a.appendChild(el('button', { type: 'button', class: dsEdit !== null ? 'queued-edit' : '',
-          onclick: () => { editOpen.add(ORG); renderAll(); } }, dsEdit !== null ? '✎ Edited (queued) — edit again' : 'Edit datasource.md'));
-        card.appendChild(a);
+        root.appendChild(sec);
+        shown += metrics.length;
       }
-      root.appendChild(card);
+
+      // Questions with more than one meaning
+      shown += renderAmbiguities(root, q);
+
+      // Storage connections
+      const conns = (manifest.storage_connections || []).filter(c => ppHit(q, c.name, c.storage_type));
+      if (conns.length) {
+        const sec = ppSection('Storage connections', (manifest.storage_connections || []).length);
+        const row = el('div', { class: 'pp-chips' });
+        conns.forEach(c => row.appendChild(el('span', { class: 'pp-chip' }, el('b', { text: c.name }), el('span', { text: c.storage_type || '' }))));
+        sec.appendChild(row);
+        root.appendChild(sec);
+        shown += conns.length;
+      }
+
+      // About this datasource: datasource.md, the person's own note (editable; the skill writes it back).
+      const md = dsEdit !== null ? dsEdit : (manifest.datasource_md || '');
+      if (!q || md.toLowerCase().includes(q)) {
+        shown += 1;
+        const sec = ppSection('About this datasource', null,
+          'Your own note about the business: what it is, what your words mean, how your numbers are defined. ' +
+          'agami reads it with every question. It is the file datasource.md in your agami folder.');
+        const card = el('div', { class: 'table-card' });
+        const ORG = '__org__';
+        if (editOpen.has(ORG)) {
+          const wrap = el('div', { class: 'edit-form', style: 'border-top:none;' });
+          if (dsRaw) {
+            // Power-user escape hatch: edit the raw Markdown directly.
+            wrap.appendChild(labelLine('datasource.md (raw Markdown)'));
+            const ta = textarea(md, 22); ta.style.minHeight = '360px'; wrap.appendChild(ta);
+            const bar = el('div', { class: 'card-actions' });
+            bar.appendChild(btnSm('Save', () => { dsEdit = ta.value; editOpen.delete(ORG); renderAll(); }, 'primary'));
+            bar.appendChild(btnSm('Cancel', () => { editOpen.delete(ORG); renderAll(); }));
+            bar.appendChild(btnSm('↩ Back to rich text', () => { dsEdit = ta.value; dsRaw = false; renderAll(); }));
+            wrap.appendChild(bar);
+          } else {
+            // Rich-text editor: edit the formatted text directly — no Markdown symbols.
+            wrap.appendChild(labelLine('Edit datasource.md'));
+            wrap.appendChild(el('div', { class: 'field-hint', style: 'padding:0 0 8px;',
+              text: 'Type like a normal document. Use the buttons for a section heading, bold, or a bullet list. agami saves it for you.' }));
+            const tb = el('div', { class: 'rt-toolbar' });
+            const ed = el('div', { class: 'org-rendered rt-editor', contenteditable: 'true', html: renderMarkdown(md) });
+            const cmd = (c, v) => { ed.focus(); try { document.execCommand(c, false, v || null); } catch (e) {} };
+            tb.appendChild(btnSm('Heading', () => cmd('formatBlock', 'h2')));
+            tb.appendChild(btnSm('Normal text', () => cmd('formatBlock', 'p')));
+            tb.appendChild(btnSm('B', () => cmd('bold')));
+            tb.appendChild(btnSm('• List', () => cmd('insertUnorderedList')));
+            wrap.appendChild(tb);
+            wrap.appendChild(ed);
+            const bar = el('div', { class: 'card-actions' });
+            bar.appendChild(btnSm('Save', () => { dsEdit = htmlToMarkdown(ed); editOpen.delete(ORG); renderAll(); }, 'primary'));
+            bar.appendChild(btnSm('Cancel', () => { editOpen.delete(ORG); renderAll(); }));
+            bar.appendChild(btnSm('⚙ Edit raw Markdown', () => { dsEdit = htmlToMarkdown(ed); dsRaw = true; renderAll(); }));
+            wrap.appendChild(bar);
+          }
+          card.appendChild(wrap);
+        } else {
+          card.appendChild(el('div', { class: 'org-rendered', html: renderMarkdown(md) }));
+          const a = el('div', { class: 'card-actions' });
+          a.appendChild(el('button', { type: 'button', class: dsEdit !== null ? 'queued-edit' : '',
+            onclick: () => { editOpen.add(ORG); renderAll(); } }, dsEdit !== null ? '✎ Edited (queued) — edit again' : 'Edit datasource.md'));
+          card.appendChild(a);
+        }
+        sec.appendChild(card);
+        root.appendChild(sec);
+      }
 
       // Read-only model-derived summary — SEPARATE from the editable narrative above, so the
       // auto facts (subject areas, conventions, decoded glossary) can never be edited into the
       // file. It recomputes from the model; nothing here to clobber.
       const derived = (manifest.derived_context_md || '').trim();
-      if (derived && (!searchQ || derived.toLowerCase().includes(searchQ))) {
+      if (derived && (!q || derived.toLowerCase().includes(q))) {
+        shown += 1;
+        const sec = ppSection('What agami worked out from your schema', null,
+          'Read-only. Recomputed from the model each time it changes: change the model, not this.');
         const dcard = el('div', { class: 'table-card' });
-        dcard.appendChild(el('div', { class: 'info-banner', html:
-          '<strong>From your schema (read-only).</strong> agami derives this — subject areas, conventions, and decoded terminology. ' +
-          'It updates as your model changes; edit the model, not this.' }));
         dcard.appendChild(el('div', { class: 'org-rendered', html: renderMarkdown(derived) }));
-        root.appendChild(dcard);
+        sec.appendChild(dcard);
+        root.appendChild(sec);
       }
-
-      // Editable glossary (curated key_terminology) — a structured field, so it gets a
-      // structured editor (add / correct / remove a term), NOT free text. Changes queue and
-      // are written back via `set-terminology`. The derived facts above stay read-only.
-      root.appendChild(renderGlossaryEditor());
+      if (q && !shown) root.appendChild(el('div', { class: 'empty-state', text: `Nothing on the overview matches "${searchQ}".` }));
       setSearchCounts('');
     }
 
@@ -3408,18 +3961,21 @@
       termEdits = t;
       renderAll();
     }
-    function renderGlossaryEditor() {
-      const card = el('div', { class: 'table-card' });
-      card.appendChild(el('div', { class: 'info-banner', html:
-        '<strong>Glossary' + (termEdits !== null ? ' (edited — queued)' : '') + '.</strong> ' +
-        'Short definitions of terms, acronyms, and codes specific to this database, so agami uses them correctly. ' +
-        (SAVES ? 'Add or correct them here; changes apply when you save.' : 'Add or correct them here; changes apply when you paste the block back into Claude.') }));
+    // The curated glossary as a structured editor (add / correct / remove a term), not free text.
+    // Changes queue and are written back via `set-terminology`. Returns how many terms it showed.
+    function renderGlossaryEditor(root, q) {
       const terms = curTerms();
       const keys = Object.keys(terms).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+      const shownKeys = keys.filter(k => ppHit(q, k, terms[k]));
+      if (q && !shownKeys.length) return 0;
+      const sec = ppSection('What your company calls things' + (termEdits !== null ? ' (edited, queued)' : ''), keys.length,
+        'Short definitions of your terms, acronyms and codes, so agami uses them the way you do. ' +
+        (SAVES ? 'Add or correct them here; changes apply when you save.' : 'Add or correct them here; changes apply when you paste the block back into Claude.'));
+      const card = el('div', { class: 'table-card' });
       if (!keys.length) {
-        card.appendChild(el('div', { class: 'field-hint', style: 'padding:8px 18px;', text: 'No terms yet — add one below.' }));
+        card.appendChild(el('p', { class: 'pp-empty', text: 'No terms yet. Add one below.' }));
       }
-      keys.forEach(term => {
+      shownKeys.forEach(term => {
         const row = el('div', { class: 'glossary-row' });
         row.appendChild(el('div', { class: 'glossary-term', text: term }));
         row.appendChild(el('input', { type: 'text', value: terms[term], class: 'org-term-input',
@@ -3433,10 +3989,78 @@
       addRow.appendChild(ti); addRow.appendChild(di);
       addRow.appendChild(btnSm('Add term', () => {
         const k = ti.value.trim(), v = di.value.trim();
-        if (k && v) mutateTerms(t => { t[k] = v; });
+        if (!k || !v) return;
+        // An active search would filter the new term straight out of the redraw; clear it so it shows.
+        if (searchQ) { searchQ = ''; document.getElementById('search').value = ''; }
+        mutateTerms(t => { t[k] = v; });
       }, 'primary'));
       card.appendChild(addRow);
-      return card;
+      sec.appendChild(card);
+      root.appendChild(sec);
+      return Math.max(shownKeys.length, 1);
+    }
+
+    // A subject area's own page, as the admin explorer draws one: Tables, Metrics, Entities, Joins.
+    function renderAreaView(root) {
+      const a = (manifest.subject_areas || []).find(x => x.name === activeArea);
+      if (!a) { root.appendChild(el('div', { class: 'empty-state', text: 'That subject area is not in this model.' })); setSearchCounts(''); return; }
+      const q = searchQ;
+      const schema = (manifest.schemas || []).find(x => x.name === a.name) || { tables: [] };
+      const tables = (schema.tables || []).filter(tb => ppHit(q, tb.name, tb.description || ''));
+      const metrics = liveMetrics(a.name).filter(m => ppHit(q, m.name, m.description || '', m.calculation || '', (m.other_names || []).join(' ')));
+      const entities = (manifest.entities || []).filter(e => !e.excluded && e.area === a.name
+        && ppHit(q, e.name, e.description || '', (e.other_names || []).join(' ')));
+      const joins = [...(manifest.relationships || []).filter(r => r.area === a.name),
+                     ...(manifest.cross_relationships || []).filter(r => r.from_subject_area === a.name || r.to_subject_area === a.name)]
+        .filter(r => !r.excluded && ppHit(q, r.from_table, r.to_table, r.description || ''));
+      if (!q) {
+        // Counted from the lists drawn below (no search is active here), so a rejected entity or
+        // join, and a join to another area, are counted the way the list shows them.
+        const head = ppHead(areaLabel(a.name), a.description || '', [
+          ['Tables', a.table_count], ['Metrics', liveMetrics(a.name).length], ['Entities', entities.length], ['Joins', joins.length],
+        ]);
+        if (a.default_time_window) head.appendChild(el('p', { class: 'pp-desc', text: 'Questions here default to ' + a.default_time_window }));
+        root.appendChild(head);
+      }
+      const tsec = ppSection('Tables', (schema.tables || []).length);
+      const tul = el('ul', { class: 'pp-list' });
+      tables.forEach(tb => {
+        const li = el('li');
+        li.appendChild(el('button', { type: 'button', class: 'pp-name', title: 'Open this table', onclick: () => openTable(a.name, tb.name) }, tb.name));
+        const n = (tb.fields || []).length;
+        li.appendChild(el('span', { class: 'pp-aside', text: plainCount(n, 'column', 'columns') + (typeof tb.row_count === 'number' ? ' · ' + fmtCount(tb.row_count) + ' rows' : '') }));
+        if (effExcluded(tb)) li.appendChild(el('span', { class: 'pp-aside', text: '· hidden from queries' }));
+        if (tb.description) li.appendChild(el('p', { class: 'pp-text', text: tb.description }));
+        tul.appendChild(li);
+      });
+      if (!tables.length) tsec.appendChild(el('p', { class: 'pp-empty', text: q ? 'No table matches the search.' : 'No tables.' }));
+      else tsec.appendChild(tul);
+      root.appendChild(tsec);
+      if (metrics.length) {
+        const sec = ppSection('Metrics', metrics.length);
+        const ul = el('ul', { class: 'pp-list' }); metrics.forEach(m => ul.appendChild(metricItem(m)));
+        sec.appendChild(ul); root.appendChild(sec);
+      }
+      const ambShown = renderAmbiguities(root, q, a.name);
+      if (entities.length) {
+        const sec = ppSection('Entities', entities.length);
+        const ul = el('ul', { class: 'pp-list' });
+        entities.forEach(e => {
+          const li = el('li');
+          li.appendChild(el('span', { class: 'pp-name', text: e.name }));
+          if ((e.other_names || []).length) li.appendChild(el('span', { class: 'pp-aside', text: 'also called ' + e.other_names.join(', ') }));
+          if (e.description) li.appendChild(el('p', { class: 'pp-text', text: e.description }));
+          if ((e.maps_to || []).length) li.appendChild(el('p', { class: 'pp-text', text: 'Identified by ' + e.maps_to.join(', ') }));
+          ul.appendChild(li);
+        });
+        sec.appendChild(ul); root.appendChild(sec);
+      }
+      if (joins.length) {
+        const sec = ppSection('Joins', joins.length);
+        const ul = el('ul', { class: 'pp-list' }); joins.forEach(r => ul.appendChild(joinItem(r)));
+        sec.appendChild(ul); root.appendChild(sec);
+      }
+      setSearchCounts(q ? `${tables.length + metrics.length + ambShown + entities.length + joins.length} shown` : '');
     }
 
     // =====================================================================
@@ -3603,30 +4227,88 @@
         case 'cross_datasource': return XDS.length;
         case 'examples': return (manifest.examples || []).length + newExamples.length;
         case 'queued':   return totalQueued();
+        case 'ambiguities': return (manifest.ambiguities || []).length;
         default:         return null;
       }
     }
+    // A part of the model with nothing in it: its sidebar entry stays, drawn quiet. Review, PII and
+    // Queued count what waits on a person, so their 0 is news, never emptiness.
+    const EMPTY_WHEN_ZERO = new Set(['tables', 'metrics', 'entities', 'joins', 'examples', 'cross_datasource', 'ambiguities']);
+    function navTo(tab, area) {
+      activeTab = tab; activeArea = area || null; navSection = null;
+      document.getElementById('search').value = ''; searchQ = ''; selected.clear(); renderAll();
+    }
+    // The sidebar's "Ambiguous questions": the overview, scrolled to that section, and that entry the
+    // current one (not Overview), so the sidebar still marks exactly one place.
+    function openAmbiguities() {
+      navTo('datasource');
+      navSection = 'ambiguities';
+      renderTabBar();
+      const sec = typeof document.querySelector === 'function' && document.querySelector('[data-section="ambiguities"]');
+      if (sec && sec.scrollIntoView) {
+        sec.scrollIntoView({ block: 'start' });
+        const bar = document.querySelector('.toolbar');
+        if (bar) window.scrollBy(0, -bar.getBoundingClientRect().height - 8);
+      }
+    }
+    // Which sidebar entry is the open place: one id, or 'area:<name>'. Every entry compares against
+    // this one value, so two can never be current together.
+    function currentNavKey() {
+      if (activeTab === 'area') return 'area:' + activeArea;
+      if (activeTab === 'datasource' && navSection === 'ambiguities') return 'ambiguities';
+      return activeTab;
+    }
     function renderTabBar() {
       const bar = document.getElementById('tab-bar');
+      // The bar is rebuilt on every render, which drops keyboard focus to the page; put it back on the
+      // open entry so a keyboard user carries on from where they were in the sidebar.
+      const hadFocus = !!(document.activeElement && bar.contains && bar.contains(document.activeElement));
       bar.innerHTML = '';
-      TABS.forEach(t => {
-        const cnt = tabCount(t.id);
-        const b = el('button', {
-          type: 'button',
-          class: (t.id === activeTab ? 'active ' : '') + (t.id === 'queued' ? 'tab-queued' + (totalQueued() ? ' has-queued' : '') : ''),
-          onclick: () => { activeTab = t.id; document.getElementById('search').value = ''; searchQ = ''; selected.clear(); renderAll(); },
-        }, t.label);
-        // Review's count is red while anything waits on it, a grey 0 when nothing does.
-        if (cnt !== null) b.appendChild(el('span', { class: 'tab-count' + (t.id === 'review' && cnt > 0 ? ' alert' : ''), text: String(cnt) }));
-        bar.appendChild(b);
+      const byId = {}; TABS.forEach(t => { byId[t.id] = t; });
+      byId.ambiguities = { id: 'ambiguities', label: 'Ambiguous questions', title: 'Questions with more than one meaning' };
+      const cur = currentNavKey();
+      NAV_GROUPS.forEach(g => {
+        if (g.areas && !(manifest.subject_areas || []).length) return;
+        if (g.label) bar.appendChild(el('div', { class: 'nav-label', text: g.label }));
+        if (g.areas) {
+          (manifest.subject_areas || []).forEach(a => {
+            const here = cur === 'area:' + a.name;
+            const b = el('button', { type: 'button', title: a.name,
+              class: 'nav-area' + (here ? ' active' : ''),
+              'aria-current': here ? 'page' : null,
+              onclick: () => navTo('area', a.name) });
+            b.appendChild(el('span', { class: 'nav-text', text: areaLabel(a.name) }));
+            b.appendChild(el('span', { class: 'tab-count', text: String(a.table_count) }));
+            bar.appendChild(b);
+          });
+          return;
+        }
+        g.ids.forEach(id => {
+          const t = byId[id];
+          if (!t) return;
+          const cnt = tabCount(t.id);
+          const here = cur === t.id;
+          const b = el('button', {
+            type: 'button',
+            class: (here ? 'active ' : '') + (t.id === 'queued' ? 'tab-queued' + (totalQueued() ? ' has-queued' : '') : '')
+              + (EMPTY_WHEN_ZERO.has(t.id) && cnt === 0 ? ' nav-empty' : ''),
+            'aria-current': here ? 'page' : null,
+            title: t.title || false,
+            onclick: () => t.id === 'ambiguities' ? openAmbiguities() : navTo(t.id),
+          }, t.label);
+          // Review's count is red while anything waits on it, a grey 0 when nothing does.
+          if (cnt !== null) b.appendChild(el('span', { class: 'tab-count' + (t.id === 'review' && cnt > 0 ? ' alert' : ''), text: String(cnt) }));
+          bar.appendChild(b);
+        });
       });
+      if (hadFocus) { const cur = bar.querySelector('[aria-current="page"]'); if (cur) cur.focus(); }
       // status filter only relevant on entity tabs
       document.getElementById('filter-chips').style.display = FILTERABLE_TABS.has(activeTab) ? 'flex' : 'none';
       document.getElementById('area-filter').style.display = AREA_TABS.has(activeTab) && AREAS.length > 1 ? 'inline-flex' : 'none';
       // the In-schema/Cross-schema bar is Joins-tab only; renderJoinsTab decides whether to show it
       if (activeTab !== 'joins') document.getElementById('join-type-bar').style.display = 'none';
       // search placeholder per tab
-      const ph = { datasource: 'Search datasource.md…', review: 'Search the review queue…',
+      const ph = { datasource: 'Search the overview…', area: 'Search this subject area…', review: 'Search the review queue…',
                    areas: 'Search subject areas…',
                    tables: 'Search tables, fields, descriptions…',
                    metrics: 'Search metrics…', entities: 'Search entities…', joins: 'Search joins…',
@@ -3648,6 +4330,11 @@
       if (joins) parts.push(plural(joins, 'join'));
       if (t.entities) parts.push(plural(t.entities, 'entity').replace('entitys', 'entities'));
       document.getElementById('totals-meta').textContent = parts.join(' · ');
+      const sm = document.getElementById('sidebar-model');
+      sm.innerHTML = '';
+      sm.appendChild(el('div', { class: 'sm-name', text: manifest.datasource_name || manifest.profile || '' }));
+      const types = [...new Set((manifest.storage_connections || []).map(c => c.storage_type).filter(Boolean))];
+      if (types.length) sm.appendChild(el('div', { class: 'sm-sub', text: types.join(', ') }));
       const badge = document.getElementById('model-badge');
       renderApprovalStrip();
       if (t.validated === false) { badge.textContent = '⚠ Model has errors'; badge.style.background = 'var(--bad-bg)'; badge.style.color = 'var(--bad-fg)'; badge.style.borderColor = 'var(--bad-border)'; }
@@ -3866,7 +4553,7 @@
     (function wireAreaFilter() {
       const sel = document.getElementById('area-select');
       sel.appendChild(el('option', { value: 'all' }, 'All areas'));
-      AREAS.forEach(a => sel.appendChild(el('option', { value: a }, a)));
+      AREAS.forEach(a => sel.appendChild(el('option', { value: a }, areaLabel(a))));
       sel.value = areaFilter;
       sel.addEventListener('change', () => {
         areaFilter = sel.value; selected.clear();
@@ -3921,6 +4608,7 @@
       gridShown = [];
       switch (activeTab) {
         case 'datasource': renderDatasourceTab(root); break;
+        case 'area': renderAreaView(root); break;
         case 'review': renderReviewTab(root); break;
         case 'areas': renderAreasTab(root); break;
         case 'tables': renderTablesTab(root); break;

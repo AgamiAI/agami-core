@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agami-core"
-version = "0.9.30"
+version = "0.10.0"
 description = "agami-core — governed semantic model, the shared MCP TOOLS harness, and the unified local query executor."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,11 @@ authors = [{ name = "Agami AI", email = "skills@agami.ai" }]
 # runs SQL with only a DB driver). The model deps live in the [model] extra so the
 # Python-driver tier stays lean; `sm` / the server install [model].
 dependencies = []
+
+# The stdio MCP server as a command, for MCP registries (registry.modelcontextprotocol.io,
+# Smithery) that launch a server from its package. `python -m mcp_harness` keeps working.
+[project.scripts]
+agami-core = "mcp_harness:main"
 
 [project.urls]
 Homepage = "https://agami.ai"
@@ -38,11 +43,29 @@ model = [
   # receipt's output-column positions; capped until the receipt handles that.
   "sqlglot>=20,<30.26",
 ]
+# One extra per database driver the executor loads, named for the database type. A launcher that
+# builds its environment from a package spec (`uvx --with "agami-core[model,postgres]" agami-core`,
+# an MCP registry client, the MCPB bundle) has no other way to get a driver in, since it cannot run
+# `pip install` into an environment it rebuilds on every launch. Keep these in step with the
+# `_run_<type>` functions in execute_sql.py; tests/test_registry_manifests.py checks the names.
+postgres = ["psycopg2-binary>=2.9"]
+redshift = ["psycopg2-binary>=2.9"]          # Redshift speaks the Postgres wire protocol
+mysql = ["pymysql>=1"]
+snowflake = ["snowflake-connector-python>=3"]
+bigquery = ["google-cloud-bigquery>=3"]
+duckdb = ["duckdb>=1"]
+sqlserver = ["pymssql>=2.2"]
+oracle = ["oracledb>=2"]
+databricks = ["databricks-sql-connector>=3"]
+trino = ["trino>=0.320"]
+# SQLite is the stdlib `sqlite3` module. The empty extra lets a launcher name it like the others.
+sqlite = []
 # The HTTP MCP transport (mcp_http): the official MCP SDK + an ASGI server. Kept out of the base
 # install so the local executor/skill stay stdlib-lean — only a hosted deployment installs it.
 server = [
-  "mcp>=1.7,<2",        # floored: 1.7 is the first release with mcp.types.ToolAnnotations (tools/list
-                        #   advertises it); capped: 2.0 dropped Server.list_tools, which build_server() registers on
+  "mcp>=1.10,<2",       # floored: 1.10 is the first release whose call_tool takes validate_input (and
+                        #   that depends on jsonschema), which build_server() turns off to run the same check
+                        #   itself; capped: 2.0 dropped Server.list_tools, which build_server() registers on
   "anyio>=4",           # async_offload.run_blocking offloads blocking work off the loop (ACE-048)
   "uvicorn>=0.30",
   "psycopg2-binary>=2.9",
