@@ -112,6 +112,51 @@ def test_server_json_description_fits_the_registry_cap():
     assert len(_server_json()["description"]) <= 100
 
 
+# The hosted Agami Public Data server: a second listing in the same `ai.agami/` namespace, published by
+# hand from release-mcp-registry.yml. It is remote-only, so it names no package and keeps its own version.
+PUBLIC_DATA = REPO_ROOT / "registry" / "public-data.server.json"
+PUBLIC_DATA_URL = "https://public.agami.ai/mcp"
+# The top-level keys the 2025-12-11 server.json schema defines (it allows no others to mean anything).
+SERVER_JSON_KEYS = set(
+    "$schema _meta name title description version websiteUrl repository icons packages remotes".split()
+)
+
+
+def _public_data() -> dict:
+    return json.loads(PUBLIC_DATA.read_text())
+
+
+def test_public_data_manifest_is_a_remote_only_listing():
+    server = _public_data()
+    assert set(server) <= SERVER_JSON_KEYS, set(server) - SERVER_JSON_KEYS
+    assert server["$schema"] == _server_json()["$schema"]
+    assert server["name"] == "ai.agami/public-data"
+    assert server["name"].split("/")[0] == REGISTRY_NAME.split("/")[0], "same DNS-proven namespace"
+    assert server["title"] == "Agami Public Data"
+    assert 1 <= len(server["description"]) <= 100
+    assert re.fullmatch(r"\d+\.\d+\.\d+", server["version"]), server["version"]
+    assert server["websiteUrl"] == "https://public.agami.ai"
+    assert server["remotes"] == [{"type": "streamable-http", "url": PUBLIC_DATA_URL}]
+    # No package, so the registry runs no package-ownership check and no release bumps it. No
+    # repository either: the hosted server's own code is not this repo, so pointing there would mislead.
+    assert "packages" not in server and "repository" not in server
+
+
+def test_public_data_manifest_names_only_the_public_url():
+    urls = re.findall(r"https?://[^\s\"]+", PUBLIC_DATA.read_text())
+    schema = "https://static.modelcontextprotocol.io/schemas/"
+    others = [u for u in urls if not u.startswith(schema)]
+    assert others and all(u.split("/")[2] == "public.agami.ai" for u in others), others
+
+
+@pytest.mark.parametrize("path", ["server.json", "registry/public-data.server.json"])
+def test_listing_states_the_bird_result_as_claimed(path):
+    # The claim is #2 on BIRD LiveSQLBench's Large set, and nothing stronger.
+    description = json.loads((REPO_ROOT / path).read_text())["description"]
+    assert "#2 on BIRD LiveSQLBench Large" in description, description
+    assert not re.search(r"#1\b|verified| of \d+", description, re.I), description
+
+
 def test_every_driver_the_executor_names_is_an_extra():
     # A driver_missing message names the extra to launch with, so it has to exist.
     source = (PACKAGE / "src" / "execute_sql.py").read_text()

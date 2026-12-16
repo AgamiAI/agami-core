@@ -31,6 +31,11 @@ below corresponds to one such version.
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
   secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
+- **Agami Public Data has its own entry on the official MCP registry** as `ai.agami/public-data`.
+  It lists the hosted server at `https://public.agami.ai/mcp`, which answers questions over public
+  datasets, starting with US education data. `registry/public-data.server.json` holds the entry: a
+  remote URL only, no package, and its own version. The registry workflow publishes it when run by
+  hand from main with `manifest: public-data`; a release still publishes only `server.json`.
 - **`llms-install.md` walks an AI agent through installing the MCP server** from the repo alone:
   the `uvx` command for each database's driver extra, the config for Cline, VS Code and other MCP
   clients, the credentials file, the bundled sample as a zero-setup first run, a first-run check
@@ -41,6 +46,10 @@ below corresponds to one such version.
 - **The privacy page names `/agami-reconcile` beside `/agami-eval`** as the two commands that start
   the `claude` CLI as a child process, and says that a reconcile run with `--via mcp` gives that
   child agami's four MCP tools, `execute_sql` included, with no permission prompt.
+
+- **The MCP registry descriptions state the BIRD result.** `server.json` now reads "Governed SQL for
+  AI agents. #2 on BIRD LiveSQLBench Large. Read-only, with a receipt. Runs locally." The Public Data
+  entry says it is built on agami-core and gives the same result.
 
 - **The README states agami-core's BIRD LiveSQLBench Large result** in plain words (#2 on the Large set,
   with the date, model and cost) and shows the Glama score and mcpservers.org listing badges.
