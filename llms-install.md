@@ -11,8 +11,15 @@ user's database with the credentials stored on that machine.
 
 ## What the server needs
 
-The server reads two things from the user's **artifacts folder**, which is `~/agami-artifacts` by
-default (`AGAMI_ARTIFACTS_DIR` overrides it):
+The server reads two things from the user's **artifacts folder**. It finds that folder in this
+order:
+
+1. `AGAMI_ARTIFACTS_DIR`, when set.
+2. The folder named in the pointer file `~/.config/agami/path`. The agami plugin writes this file,
+   so anyone who has used the plugin probably has one.
+3. `~/agami-artifacts`.
+
+The folder holds:
 
 | Path | What it is |
 |---|---|
@@ -67,8 +74,9 @@ Notes:
 - To serve databases of two types from one server, list both extras:
   `agami-core[model,postgres,snowflake]`.
 - To pin a release, add it inside the quotes: `"agami-core[model,postgres]==0.10.0"`.
-- If the credentials file stores passwords in the OS keychain (`password = keyring:agami/<profile>`),
-  add the `keyring` extra too: `agami-core[model,postgres,keyring]`.
+- On macOS and Windows, the credentials file may store passwords in the OS keychain
+  (`password = keyring:agami/<profile>`). Then add the `keyring` extra too:
+  `agami-core[model,postgres,keyring]`. Linux setups keep the password in the file.
 - The server speaks JSON-RPC on stdin and stdout and waits for a client. Run by hand, it prints
   `[agami-mcp] starting (version …)` to stderr and then waits. That's expected; stop it with Ctrl+C.
 
@@ -150,7 +158,7 @@ All are optional.
 | Variable | What it does | Default |
 |---|---|---|
 | `AGAMI_PROFILE` | The profile (database) the tools use when a call doesn't name one. | The profile the agami plugin last used, else `default` |
-| `AGAMI_ARTIFACTS_DIR` | The artifacts folder. Use an absolute path. | `~/agami-artifacts` |
+| `AGAMI_ARTIFACTS_DIR` | The artifacts folder. Use an absolute path. | The folder in `~/.config/agami/path`, else `~/agami-artifacts` |
 | `AGAMI_SQL_MAX_ROWS` | The most rows one `execute_sql` call returns. | `1000` |
 | `AGAMI_SQL_TIMEOUT_S` | Per-statement timeout, in seconds. | `30` |
 
@@ -172,15 +180,19 @@ not in the PyPI package, so fetch them first. These commands are for macOS and L
 
 ```bash
 # 1. Fetch the repository (any folder works; this one is temporary).
-git clone --depth 1 https://github.com/AgamiAI/agami-core.git /tmp/agami-core-src
+[ -d /tmp/agami-core-src ] || git clone --depth 1 https://github.com/AgamiAI/agami-core.git /tmp/agami-core-src
 
-# 2. Make the private folder and build the sample database from its SQL seed.
-ART="$HOME/agami-artifacts"
+# 2. Find the artifacts folder the server will read (same order as the server uses),
+#    make its private folder, and build the sample database from its SQL seed.
+if [ -n "$AGAMI_ARTIFACTS_DIR" ]; then ART="$AGAMI_ARTIFACTS_DIR"
+elif [ -s "$HOME/.config/agami/path" ]; then ART="$(head -n 1 "$HOME/.config/agami/path")"
+else ART="$HOME/agami-artifacts"; fi
 mkdir -p "$ART/local/samples" && chmod 700 "$ART/local"
 python3 /tmp/agami-core-src/plugins/agami/samples/store/build_sample.py --out "$ART/local/samples/store.db"
 
-# 3. Add the sample's credentials section and lock the file down.
-printf '\n[agami-example]\ntype = sqlite\npath = %s\n' "$ART/local/samples/store.db" >> "$ART/local/credentials"
+# 3. Add the sample's credentials section (only once) and lock the file down.
+grep -q '^\[agami-example\]' "$ART/local/credentials" 2>/dev/null ||
+  printf '\n[agami-example]\ntype = sqlite\npath = %s\n' "$ART/local/samples/store.db" >> "$ART/local/credentials"
 chmod 600 "$ART/local/credentials"
 
 # 4. Copy in the ready-made model, then give it an id and a version stamp.
@@ -193,8 +205,8 @@ uvx --from "agami-core[model]" python -m semantic_model.cli validate "$ART/agami
 
 The last command ends with `0 error(s), 0 warning(s)` when the model is ready. Use the `sqlite`
 extra and `AGAMI_PROFILE=agami-example`, as in the configs above. If `python3` isn't on `PATH`, run
-the `build_sample.py` line with `uvx python` in place of `python3`. On Windows, run the same steps in PowerShell with Windows paths,
-and skip both `chmod` commands.
+the `build_sample.py` line with `uvx python` in place of `python3`. On Windows, run the same steps
+in PowerShell with Windows paths, and skip both `chmod` commands. The block is safe to run again.
 
 ### 4b. The user's own database
 
@@ -254,12 +266,12 @@ Then build the semantic model. There are two ways:
   no descriptions or signed-off metrics:
 
   ```bash
-  uvx --from "agami-core[model,postgres]" python -m semantic_model.cli introspect --profile sales --db-type postgres --artifacts "$HOME/agami-artifacts"
+  uvx --from "agami-core[model,postgres]" python -m semantic_model.cli introspect --profile sales --db-type postgres --artifacts "$ART"
   ```
 
-  Use the same driver extra as the server. `--db-type` takes one of `postgres`, `mysql`,
-  `snowflake`, `bigquery`, `redshift`, `sqlite`, `sqlserver`, `databricks`, `trino`, `oracle`,
-  `duckdb`, `supabase`. On a large schema, add `--tables schema.table …` to limit what it reads.
+  Set `ART` to the artifacts folder first, the same way step 4a does. Use the same driver extra as
+  the server. `--db-type` takes one of `postgres`, `mysql`, `snowflake`, `bigquery`, `redshift`,
+  `sqlite`, `sqlserver`, `databricks`, `trino`, `oracle`, `duckdb`, `supabase`. On a large schema, add `--tables schema.table …` to limit what it reads.
 
 ## 5. First-run check
 
@@ -286,12 +298,13 @@ For the user's own database, use their profile name and a table from step 2's re
 | Symptom | Fix |
 |---|---|
 | `execute_sql` fails with `"kind": "driver_missing"` | The server was started without the extra for that database. The message names the fix, for example: add `--with duckdb`, or launch with `--with "agami-core[model,duckdb]"`. Put the right extra in the `args` from step 3 and restart the server. |
+| `get_datasource_schema` returns `driver_missing` naming "semantic model deps", or `execute_sql` is refused with rule `model_unavailable` | The `model` extra is missing from `--with`. Use `agami-core[model,<extra>]` and restart the server. The `pip install` the message suggests doesn't apply under uvx, which rebuilds its environment on each launch. |
 | `uvx: command not found`, or the client says it can't start `uvx` | Install uv (step 1). GUI apps often start servers with a short `PATH`, so set `"command"` to the absolute path that `which uvx` (macOS, Linux) or `where uvx` (Windows) prints. |
-| `list_datasources` returns `"datasources": []` | No credentials file was found. Check that `<artifacts_dir>/local/credentials` exists, and that `AGAMI_ARTIFACTS_DIR` (if set) is the absolute path of the artifacts folder, not of `local/`. |
+| `list_datasources` returns `"datasources": []` or "No profiles found" | The server read no profiles. Either it's reading a different artifacts folder (check `AGAMI_ARTIFACTS_DIR`, then `~/.config/agami/path`; the folder is the one that holds `local/`, not `local/` itself), or `<artifacts_dir>/local/credentials` is missing or can't be parsed (for example, the same `[section]` header twice, or a line that isn't `key = value`). Fix the file so each profile has one section. |
 | A datasource shows `"model_present": false` | There's no model folder for that profile. Do step 4a or 4b. |
 | `credentials must be chmod 600` | Run `chmod 600 <artifacts_dir>/local/credentials`. Windows skips this check. |
 | An `auth`, `dsn`, or `network` failure | Check the fields in the user's credentials section, that the database is reachable from this machine (VPN, firewall), and that the user can sign in with the same values outside agami. |
-| A `keyring:` password doesn't resolve | Add the `keyring` extra to the `--with` spec. |
+| A `keyring:` password doesn't resolve (macOS and Windows only) | Add the `keyring` extra to the `--with` spec. |
 | `stale_model` refusal | The model changed after the schema was read. Call `get_datasource_schema` again and use its new `model_version`. |
 | The model fails `validate` | Run `uvx --from "agami-core[model]" python -m semantic_model.cli validate <artifacts_dir>/<profile>` and fix the line it names. |
 
