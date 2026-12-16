@@ -4,17 +4,16 @@ name: Release MCP registry
 # `ai.agami/agami-core`. A dispatch with `manifest: public-data` instead publishes
 # registry/public-data.server.json as `ai.agami/public-data`, the hosted Agami Public Data server at
 # https://public.agami.ai/mcp. That listing has only a remote URL and no package, so it has no PyPI
-# gate and keeps its own version; a release never publishes it. The `ai.agami/` namespace is proven with DNS authentication: the agami.ai
-# apex carries a `v=MCPv1; k=ed25519; p=<public key>` TXT record, and this job signs a timestamp with
-# the matching private key.
+# gate and keeps its own version; a release never publishes it. The `ai.agami/` namespace is proven
+# with DNS authentication: the agami.ai apex carries a `v=MCPv1; k=ed25519; p=<public key>` TXT
+# record, and this job signs a timestamp with the matching private key.
 #
 # A separate workflow rather than a job in release-pypi.yml, because a dispatch there publishes to
-# TestPyPI. Here a dispatch from main publishes main's server.json to the real registry, which is how
-# a version already on PyPI gets listed without cutting a new release. Any other ref is refused. Either
-# way the listing only goes out once PyPI lists the exact version server.json installs: on a release
-# this job waits for release-pypi.yml's publish, on a dispatch it refuses a version PyPI doesn't have.
-#
-# Either way a hand run publishes only from main, because a listing is permanent.
+# TestPyPI. Here a dispatch from main publishes main's manifest to the real registry: server.json by
+# default, which is how a version already on PyPI gets listed without cutting a new release, or the
+# Public Data manifest. Any other ref is refused, because a listing is permanent. The agami-core
+# listing only goes out once PyPI lists the exact version server.json installs: on a release this job
+# waits for release-pypi.yml's publish, on a dispatch it refuses a version PyPI doesn't have.
 #
 # Manual prerequisite (ONE-TIME): store the Ed25519 private key as the repo secret
 # MCP_REGISTRY_PRIVATE_KEY, either as the PEM OpenSSL wrote (-----BEGIN PRIVATE KEY----- ...) or as
@@ -39,7 +38,7 @@ concurrency:
 
 jobs:
   publish-mcp-registry:
-    name: publish server.json -> MCP registry
+    name: publish to MCP registry
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -57,6 +56,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Each gate below runs on one manifest, so an unknown manifest would skip both and still publish.
+      # Fail closed on anything but the two known files.
+      - name: Check the manifest choice
+        run: |
+          case "$REGISTRY_MANIFEST" in
+            server.json|registry/public-data.server.json) echo "publishing $REGISTRY_MANIFEST" ;;
+            *) echo "::error::unknown manifest: $REGISTRY_MANIFEST"; exit 1 ;;
+          esac
+
       # Fail before the PyPI gate or any download when the key is absent or unreadable, so a missing
       # secret is a red run with a reason, never a silent pass. The key is only read, never printed.
       - name: Check the registry key is configured
@@ -71,7 +79,7 @@ jobs:
       # it (the registry checks the package README for the mcp-name marker of that exact version). On
       # a release, release-pypi.yml is publishing in parallel, so wait for it; a dispatch gets one look.
       - name: Check server.json against the release and PyPI
-        if: env.REGISTRY_MANIFEST == 'server.json'
+        if: env.REGISTRY_MANIFEST != 'registry/public-data.server.json'
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
