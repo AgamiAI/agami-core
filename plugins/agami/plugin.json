@@ -20,16 +20,5 @@
     "sql",
     "postgres",
     "snowflake"
-  ],
-  "extensions": {
-    "com.google.antigravity": {
-      "displayName": "Agami",
-      "logo": ".claude-plugin/icon.png",
-      "suggestedPrompts": [
-        "Connect the built-in sample database",
-        "Who are the top 5 customers by total spend?",
-        "Show me what in the semantic model still needs sign-off"
-      ]
-    }
-  }
+  ]
 }

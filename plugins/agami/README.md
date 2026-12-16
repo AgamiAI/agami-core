@@ -37,12 +37,8 @@ need Python 3.10 or later on your machine.
 **Claude Code in VS Code or Cursor:** type `/plugin` to open **Manage Plugins**, add the
 marketplace `AgamiAI/agami-core`, then install `agami-core` from the **Plugins** tab.
 
-**claude.ai and Cowork:** add the marketplace `AgamiAI/agami-core` under **Customize > Plugins**,
-then install `agami-core`. Claude Code is the host the skills are written and tested for.
-
-**Google Antigravity:** clone the repository and run `agy plugin install plugins/agami`. Antigravity
-reads the plugin's Agent Plugins manifest. The skills' script paths are written for Claude Code, so
-Claude Code remains the supported host.
+Claude Code is the host the skills are written and tested for. The skills need Python and a
+connection to your database on the machine they run on.
 
 Then run `/agami-connect sample` and ask "who are the top 5 customers by total spend?"
 
@@ -52,18 +48,27 @@ Step-by-step guides for each host are in
 ## What it runs and what it reaches
 
 - **Your database.** Queries run on your machine against the database you connect, with the
-  credentials you put in a local file. Statements are checked against the semantic model before
-  they run.
+  credentials you put in a local file. With the Python driver, a statement that reads a table or
+  column outside the semantic model is refused before it runs. With a database's own command-line
+  tool (such as `psql`), the same check reports what it finds but doesn't refuse or change the
+  statement.
 - **No telemetry.** agami-core makes no network calls of its own. It sends nothing to Agami.
-- **Python packages, after you agree.** The first time a skill needs them, it asks before installing
-  the `agami-core` Python package and its dependencies from PyPI (or from this GitHub repository if
-  PyPI doesn't have that version), and your database's Python driver.
+- **Python packages.** A skill asks before it first installs the `agami-core` Python package and
+  its dependencies from PyPI (or from this GitHub repository if PyPI doesn't have that version), and
+  before it installs your database's Python driver. After a plugin update, the skills reinstall the
+  matching `agami-core` version without asking again.
 - **Local pages.** Review dashboards, charts and reports are HTML files on your machine that open in
   your browser. The page that asks for a database password listens on `127.0.0.1` only.
 - **A permission hook.** In hosts that load hooks, a hook approves a short list of Agami's own
   read-only commands and its own scratch files without a prompt. It approves nothing else.
-- **Your AI client, for evals only.** `/agami-eval` starts the AI client you already have installed,
-  once per question, with no tools and no access to your files.
+- **The `claude` CLI, for evals and reconciles.** `/agami-eval` and `/agami-reconcile` start the
+  `claude` CLI you already have installed, once per question. By default it gets no tools. When
+  `/agami-reconcile` runs with `--via mcp`, it gets Agami's four MCP tools instead, including
+  `execute_sql` against your database, and runs without asking for permission. It never gets tools
+  to read or change your files.
+- **A self-hosted server, if you ask for one.** `/agami-deploy` writes a Docker Compose bundle that
+  pulls the `ghcr.io/agamiai/agami-core` image, and runs `docker compose up` when Docker is
+  available on your machine.
 
 Your AI assistant sends its model provider what it needs to write the SQL: your question, the part
 of the semantic model it works from, the SQL, and the rows it shows you. The

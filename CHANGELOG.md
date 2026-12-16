@@ -20,14 +20,13 @@ below corresponds to one such version.
   version and description as the Claude manifest. A root `marketplace.json` lists the plugin at
   `./plugins/agami` for readers that start from the repository root. No `mcp.json` ships with it:
   the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
-- **The plugin is ready to list in Claude's plugin directory and Google Antigravity's marketplace.**
-  `plugins/agami/README.md` says what the plugin does, how to install it in each host, and what it
-  runs and reaches, with links to the privacy page and to GitHub issues for support. The plugin has a
-  square icon at `.claude-plugin/icon.png`. The Claude manifest gains a display name ("Agami"), the
-  icon, keywords, and documentation, support and privacy policy links. The Agent Plugins manifest
-  gains the same keywords and, under `extensions["com.google.antigravity"]`, the display name, the
-  same icon as its logo, and three suggested prompts. Tests hold the listing fields, the icon's size
-  and the README to what each directory accepts.
+- **The plugin is ready to list in Claude's plugin directory.** `plugins/agami/README.md` says what
+  the plugin does, how to install it, and what it runs and reaches, with links to the privacy page
+  and to GitHub issues for support. The plugin has a square icon at `.claude-plugin/icon.png`. The
+  Claude manifest and the Agent Plugins manifest gain the same keywords as the marketplace entries.
+  The display name and listing links stay out of the Claude manifest: Claude Code 2.1.75 and earlier
+  refuse a manifest with keys they don't know, and would load no plugin at all. A test pins the
+  manifest's keys for that reason.
 - **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
@@ -39,6 +38,9 @@ below corresponds to one such version.
 
 ### Changed
 
+- **The privacy page names `/agami-reconcile` beside `/agami-eval`** as the two commands that start
+  the `claude` CLI as a child process, and says that a reconcile run with `--via mcp` gives that
+  child agami's four MCP tools, `execute_sql` included, with no permission prompt.
 - **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
   README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
   `marketplace.json`), the package README and the docs say "governance layer" where they said

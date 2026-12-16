@@ -135,13 +135,26 @@ def test_the_root_marketplace_carries_no_version():
 
 
 # --- directory listings ------------------------------------------------------------------------
-# Claude's plugin directory reads displayName, icon and the listing URLs from the Claude manifest,
-# and the plugin's README as the listing's description. Antigravity's marketplace needs a display
-# name, a logo, a README and an author; for an Agent Plugins manifest its own keys sit under
-# extensions["com.google.antigravity"], because the 1.0.0 schema is closed at the top level.
+# Claude's plugin directory shows the plugin folder's README as the listing's description and takes
+# its icon from `.claude-plugin/icon.png`; the display name and the listing links are entered in the
+# developer portal's own form, not in the manifest (see the closed key set below).
 
-ANTIGRAVITY = "com.google.antigravity"
 GITHUB_BLOB = "https://github.com/AgamiAI/agami-core/blob/main/"
+# The Claude manifest's top-level keys, closed. Claude Code 2.1.75 and earlier (back to at least
+# 2.0.76) reject a manifest with any key they don't know, `displayName` and `icon` included, and then
+# load no plugin at all: everyone on those versions who updated would lose every skill with no
+# error. Newer clients strip unknown keys, so only an old client shows the break. A key is added
+# here only once the oldest client we support accepts it.
+CLAUDE_MANIFEST_FIELDS = {
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+}
 
 
 def _png_size(path: Path) -> tuple[int, int]:
@@ -151,45 +164,19 @@ def _png_size(path: Path) -> tuple[int, int]:
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
-def _in_plugin(relative: str) -> Path:
-    path = (PLUGIN / relative).resolve()
-    assert path.is_relative_to(PLUGIN.resolve()), relative
-    assert path.is_file(), relative
-    return path
-
-
-def test_the_claude_manifest_carries_the_directory_listing_fields():
-    claude = _claude_manifest()
-    assert claude["displayName"].strip()
-    assert claude["author"]["name"] and claude["author"]["url"].startswith("https://")
-    for field in ("homepage", "documentationUrl", "supportUrl", "privacyPolicyUrl"):
-        assert claude[field].startswith("https://"), field
-    # The two links into this repository must land on files that exist on main.
-    for field in ("documentationUrl", "privacyPolicyUrl"):
-        assert claude[field].startswith(GITHUB_BLOB), field
-        assert (REPO_ROOT / claude[field].removeprefix(GITHUB_BLOB)).is_file(), field
+def test_the_claude_manifest_carries_only_keys_every_supported_client_accepts():
+    manifest = _claude_manifest()
+    assert set(manifest) <= CLAUDE_MANIFEST_FIELDS, set(manifest) - CLAUDE_MANIFEST_FIELDS
+    assert set(manifest["author"]) <= {"name", "email", "url"}
 
 
 def test_the_icon_is_a_square_png_the_directory_accepts():
-    # The directory takes a square PNG of 512 to 2048 px under 2 MB; SVG and WebP are refused.
-    icon = _in_plugin(_claude_manifest()["icon"])
-    assert icon.suffix == ".png" and icon.stat().st_size < 2 * 1024 * 1024
+    # `claude plugin validate` asks for a square PNG of 512 to 2048 px under 2 MB at
+    # .claude-plugin/icon.png; SVG and WebP are refused.
+    icon = PLUGIN / ".claude-plugin" / "icon.png"
+    assert icon.stat().st_size < 2 * 1024 * 1024
     width, height = _png_size(icon)
     assert width == height and 512 <= width <= 2048, (width, height)
-
-
-def test_antigravity_reads_the_same_name_and_logo_as_claude():
-    claude = _claude_manifest()
-    listing = _json(PLUGIN / "plugin.json")["extensions"][ANTIGRAVITY]
-    assert listing["displayName"] == claude["displayName"]
-    # Antigravity's rule: a brand title, with no host name in front and no "Plugin" or "MCP" after.
-    name = listing["displayName"]
-    assert not re.match(r"(?i)(antigravity|gemini|claude|cursor)\b", name)
-    assert not re.search(r"(?i)\b(plugin|mcp)$", name)
-    # One logo for both listings, so they cannot show different marks.
-    assert _in_plugin(listing["logo"]) == _in_plugin(claude["icon"])
-    prompts = listing["suggestedPrompts"]
-    assert 1 <= len(prompts) <= 3 and all(p.strip() for p in prompts)
 
 
 def test_every_manifest_and_marketplace_entry_carries_the_same_keywords():
@@ -202,8 +189,8 @@ def test_every_manifest_and_marketplace_entry_carries_the_same_keywords():
 
 
 def test_the_plugin_folder_has_a_readme_a_listing_can_show():
-    # Both directories show the plugin folder's README. Claude's counts at least 40 words outside
-    # code blocks; the plugin folder is all an installer gets, so its links are absolute.
+    # Claude's pre-submission checklist blocks a plugin folder whose README has fewer than 40 words
+    # outside code blocks. The plugin folder is all an installer gets, so its links are absolute.
     text = (PLUGIN / "README.md").read_text(encoding="utf-8")
     prose = re.sub(r"```.*?```", "", text, flags=re.S)
     assert len(prose.split()) >= 40
