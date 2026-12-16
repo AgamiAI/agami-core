@@ -207,6 +207,8 @@ switch to the **Plugins** tab and click **Install** on `agami-core`.
 
 Per-host walkthroughs: [docs/install/](docs/install/).
 
+AI agents installing the MCP server for Cline, VS Code or another MCP client: follow [llms-install.md](llms-install.md).
+
 <a id="the-trust-layer"></a>
 
 ## The governance layer

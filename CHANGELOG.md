@@ -24,6 +24,10 @@ below corresponds to one such version.
   workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
   with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
   secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
+- **`llms-install.md` walks an AI agent through installing the MCP server** from the repo alone:
+  the `uvx` command for each database's driver extra, the config for Cline, VS Code and other MCP
+  clients, the credentials file, the bundled sample as a zero-setup first run, a first-run check
+  and troubleshooting. The README's install section links to it.
 
 ### Changed
 
