@@ -41,6 +41,10 @@ below corresponds to one such version.
 - **The privacy page names `/agami-reconcile` beside `/agami-eval`** as the two commands that start
   the `claude` CLI as a child process, and says that a reconcile run with `--via mcp` gives that
   child agami's four MCP tools, `execute_sql` included, with no permission prompt.
+
+- **The README states agami-core's BIRD LiveSQLBench Large result** in plain words (#2 on the Large set,
+  with the date, model and cost) and shows the Glama score and mcpservers.org listing badges.
+
 - **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
   README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
   `marketplace.json`), the package README and the docs say "governance layer" where they said
