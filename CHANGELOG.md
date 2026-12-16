@@ -31,6 +31,9 @@ below corresponds to one such version.
 
 ### Changed
 
+- **The README states agami-core's BIRD LiveSQLBench Large result** in plain words (#2 on the Large set,
+  with the date, model and cost) and shows the Glama score and mcpservers.org listing badges.
+
 - **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
   README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
   `marketplace.json`), the package README and the docs say "governance layer" where they said

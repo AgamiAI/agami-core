@@ -11,6 +11,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-fair--code-blue.svg" alt="License: fair-code"></a>
   <a href="https://github.com/AgamiAI/agami-core/releases"><img src="https://img.shields.io/github/v/tag/AgamiAI/agami-core?label=version&sort=semver&color=blue" alt="Version"></a>
   <a href="#get-started-in-2-minutes"><img src="https://img.shields.io/badge/try%20the%20sample-no%20database%20needed-brightgreen" alt="Try the sample"></a>
+  <a href="https://livesqlbench.ai"><img src="https://img.shields.io/badge/BIRD%20LiveSQLBench%20Large-%232-gold" alt="#2 on BIRD's LiveSQLBench Large"></a>
+</p>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/AgamiAI/agami-core"><img src="https://glama.ai/mcp/servers/AgamiAI/agami-core/badges/score.svg" alt="agami-core MCP server, quality and maintenance score on Glama"></a>
+  <a href="https://mcpservers.org/servers/agamiai/agami-core"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org"></a>
 </p>
 
 
@@ -24,6 +30,8 @@
 AI guesses your business logic and gets it confidently wrong. agami-core gives Claude your team's definitions (approved joins, signed-off metrics) and shows the SQL behind each answer. Same question, same answer, every time. It builds itself from your live schema, messy or clean, and gets better with each correction. The rules live in the model, not the prompt.
 
 A hosted version is available at [agami.ai](https://agami.ai), and you can try it on public data at [public.agami.ai](https://public.agami.ai).
+
+**#2 on BIRD's LiveSQLBench Large.** [LiveSQLBench](https://livesqlbench.ai) is a public text-to-SQL benchmark from the BIRD team at the University of Hong Kong. Its Large set is built from industrial-scale databases, about 54 tables and 1,000 columns each, the kind of schema agami-core is for. agami-core 0.9.24 answered 46% of its 480 questions correctly, second on the leaderboard, running Claude Haiku 5.5 at about 22x lower cost per question than #1 (as of 16 December 2026). It's a score on hard public questions, not an accuracy figure for your own data.
 
 Real enterprise schemas have thousands of tables, mostly undocumented, with columns named `col_47` and three definitions of "revenue". That's the problem this solves.
 
