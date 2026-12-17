@@ -3,8 +3,17 @@
   "name": "ai.agami/public-data",
   "title": "Agami Public Data",
   "description": "Query public education data with governed SQL. Built on agami-core, #2 on BIRD LiveSQLBench Large.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "websiteUrl": "https://public.agami.ai",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/AgamiAI/agami-core/main/plugins/agami/.claude-plugin/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "1024x1024"
+      ]
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",
