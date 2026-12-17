@@ -145,7 +145,7 @@ def test_public_data_manifest_is_a_remote_only_listing():
 def test_public_data_manifest_names_only_the_public_url():
     urls = re.findall(r"https?://[^\s\"]+", PUBLIC_DATA.read_text())
     schema = "https://static.modelcontextprotocol.io/schemas/"
-    others = [u for u in urls if not u.startswith(schema)]
+    others = [u for u in urls if not u.startswith(schema) and u != ICON_URL]
     assert others and all(u.split("/")[2] == "public.agami.ai" for u in others), others
 
 
@@ -155,6 +155,56 @@ def test_listing_states_the_bird_result_as_claimed(path):
     description = json.loads((REPO_ROOT / path).read_text())["description"]
     assert "#2 on BIRD LiveSQLBench Large" in description, description
     assert not re.search(r"#1\b|verified| of \d+", description, re.I), description
+
+
+# The icon both listings show. Directories that mirror the registry (mcptry, Serverdex, PulseMCP)
+# draw it beside the name. It is the plugin's own icon, served from main, so the URL holds as long
+# as the file stays where it is; the tests below fail if it moves.
+ICON_PATH = "plugins/agami/.claude-plugin/icon.png"
+ICON_URL = f"https://raw.githubusercontent.com/AgamiAI/agami-core/main/{ICON_PATH}"
+ICONS = [{"src": ICON_URL, "mimeType": "image/png", "sizes": ["1024x1024"]}]
+MANIFESTS = ["server.json", "registry/public-data.server.json"]
+
+# The Icon definition from the registry's 2025-12-11 server.json schema, as of registry v1.8.20
+# (internal/validators/schemas/2025-12-11.json), descriptions dropped. A copy rather than a fetch:
+# the tests make no network calls.
+ICON_SCHEMA = {
+    "type": "object",
+    "required": ["src"],
+    "properties": {
+        "src": {"type": "string", "format": "uri", "maxLength": 255},
+        "mimeType": {
+            "type": "string",
+            "enum": ["image/png", "image/jpeg", "image/jpg", "image/svg+xml", "image/webp"],
+        },
+        "sizes": {"type": "array", "items": {"type": "string", "pattern": r"^(\d+x\d+|any)$"}},
+        "theme": {"type": "string", "enum": ["light", "dark"]},
+    },
+}
+
+
+@pytest.mark.parametrize("path", MANIFESTS)
+def test_listing_carries_the_agami_icon(path):
+    assert json.loads((REPO_ROOT / path).read_text())["icons"] == ICONS
+
+
+@pytest.mark.parametrize("path", MANIFESTS)
+def test_listing_icons_pass_the_registry_checks(path):
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = {"type": "array", "items": ICON_SCHEMA}
+    icons = json.loads((REPO_ROOT / path).read_text())["icons"]
+    jsonschema.validate(icons, schema, format_checker=jsonschema.FormatChecker())
+    for icon in icons:
+        # The registry's own validator also refuses a relative src and any scheme but https.
+        assert icon["src"].startswith("https://"), icon["src"]
+
+
+def test_icon_url_points_at_the_png_in_this_repo():
+    icon = REPO_ROOT / ICON_PATH
+    data = icon.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "the listing says image/png"
+    width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    assert [f"{width}x{height}"] == ICONS[0]["sizes"]
 
 
 def test_every_driver_the_executor_names_is_an_extra():

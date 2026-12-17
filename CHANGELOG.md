@@ -50,6 +50,12 @@ below corresponds to one such version.
 - **The MCP registry descriptions state the BIRD result.** `server.json` now reads "Governed SQL for
   AI agents. #2 on BIRD LiveSQLBench Large. Read-only, with a receipt. Runs locally." The Public Data
   entry says it is built on agami-core and gives the same result.
+- **Both MCP registry entries show the Agami logo.** `server.json` and
+  `registry/public-data.server.json` gain an `icons` entry pointing at the plugin's 1024x1024 PNG
+  on main, so directories that mirror the registry can draw it beside the name. The Public Data
+  entry moves to version 1.0.1 so it can be published again with the icon. It still names no
+  repository. Tests hold both entries to the same icon, check it against the registry's icon
+  schema, and fail if the PNG moves.
 
 - **The README states agami-core's BIRD LiveSQLBench Large result** in plain words (#2 on the Large set,
   with the date, model and cost) and shows the Glama score and mcpservers.org listing badges.

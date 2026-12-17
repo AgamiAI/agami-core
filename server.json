@@ -9,6 +9,15 @@
     "url": "https://github.com/AgamiAI/agami-core",
     "source": "github"
   },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/AgamiAI/agami-core/main/plugins/agami/.claude-plugin/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "1024x1024"
+      ]
+    }
+  ],
   "packages": [
     {
       "registryType": "pypi",
