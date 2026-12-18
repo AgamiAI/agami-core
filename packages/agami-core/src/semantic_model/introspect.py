@@ -1260,6 +1260,11 @@ def _merge_table(old: Table, fresh: Table, *, keys_read: bool = True,
             if f.type != c.type:
                 change["retyped"].append(f"{c.name}: {c.type} -> {f.type}")
                 c = _retyped(c, f, change)
+            if keys_read and f.collation != c.collation:
+                # The database's, as the type is: nobody curates a collation, the engine enforces it.
+                change.setdefault("collation", []).append(
+                    f"{c.name}: {c.collation or 'default'} -> {f.collation or 'default'}")
+                c = c.model_copy(update={"collation": f.collation})
         cols.append(c)
     added = [f for f in fresh.columns if f.name.lower() not in old_names]
     cols.extend(added)
@@ -1850,8 +1855,14 @@ def _build_table(
         unique_keys = []
         if keys_unread is not None and cols:
             keys_unread.add((schema, table))
+    # Read with the keys because a key is only as good as the comparison it was enforced under, and
+    # an unread collation is kept from the last run the same way an unread key is.
+    collations = _column_collations(dialect, runner, schema, table)
+    if collations is None and keys_unread is not None and cols:
+        keys_unread.add((schema, table))
     pk_set = set(grain)
     for c in cols:
+        c.collation = (collations or {}).get(c.name.lower())
         c.primary_key = c.name in pk_set
         # column-intrinsic aggregation class (additive / averageable / dimension / unknown).
         # Keys are dimensions; the rest is a name+type heuristic the curator can refine.
@@ -4295,6 +4306,33 @@ def _nocase_columns(create_sql: str) -> set[str]:
             for k in (con.kind for con in cd.constraints)
             if isinstance(k, exp.CollateColumnConstraint) and k.this is not None
             and k.this.name.upper() == "NOCASE"}
+
+
+def _column_collations(dialect: D.Dialect, runner: Runner, schema: Optional[str],
+                       table: str) -> Optional[dict[str, str]]:
+    """Lowercased column name -> the collation it declares, for each column declaring one other than
+    the default `BINARY`; None when the table's DDL couldn't be read, so its collations are unknown."""
+    sql = dialect.sql_create_table(schema, table)
+    if not sql:
+        return {}
+    rows = _try(runner, sql)
+    if rows is None:
+        return None
+    ddl = next((str(r.get("ddl")) for r in rows if r.get("ddl")), "")
+    if not ddl:
+        return {}
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import ErrorLevel
+
+    try:
+        tree = sqlglot.parse_one(ddl, dialect=dialect.name.lower(), error_level=ErrorLevel.RAISE)
+    except Exception:
+        return None
+    return {cd.name.lower(): k.this.name for cd in tree.find_all(exp.ColumnDef)
+            for k in (con.kind for con in cd.constraints)
+            if isinstance(k, exp.CollateColumnConstraint) and k.this is not None
+            and k.this.name and k.this.name.upper() != "BINARY"}
 
 
 _ENUM_TYPE_RE = re.compile(r"^\s*enum\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)

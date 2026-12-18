@@ -2861,6 +2861,33 @@ def _one_side_facing_many(rels: list[Relationship], table: str, others: set[str]
     return hits
 
 
+def _reached_to_one(rels: list[Relationship], table: str, joined: "set[frozenset[str]]") -> set[str]:
+    """`table` and every table it reaches through joins that are each one-to-one or many-to-one in
+    the direction walked: one row of `table` meets at most one row of each, so none repeats it.
+
+    Only a join the statement wrote counts as a step (`joined`, unordered table pairs). A model edge
+    between two tables the statement reached some other way is not the join it took: walking one
+    would put a table inside the set whose real join is a fan, and the fan would go unreported. A
+    to-one join this layer could not read leaves its far table outside, where a join it can't read
+    already keeps the number from being called clean (`_downgrade_unweighed`)."""
+    reached = {table}
+    frontier = [table]
+    while frontier:
+        here = frontier.pop()
+        for r in rels:
+            ft, tt = _bare(r.from_table), _bare(r.to_table)
+            if r.relationship in ("many_to_one", "one_to_one") and ft == here:
+                there = tt
+            elif r.relationship in ("one_to_many", "one_to_one") and tt == here:
+                there = ft
+            else:
+                continue
+            if there not in reached and frozenset((here, there)) in joined:
+                reached.add(there)
+                frontier.append(there)
+    return reached
+
+
 def _many_side_facing_one(rels: list[Relationship], table: str, dim: str) -> bool:
     """Is `table` the MANY side of a join to dimension `dim` (the ONE side)?"""
     for r in rels:
@@ -2999,9 +3026,21 @@ def _weighed_statuses(sites: "list[_JoinSite]", results: "list[tuple[str, Option
                       tidx: dict[str, tuple], org: Datasource) -> list[str]:
     """Each join's status, an undeclared one reported `_KEYED_ONE_TO_ONE` when its columns are the
     whole of a key on both sides and no other join that can feed the same numbers could fan. A fan
-    further along could repeat rows through the keyed join, and following it is #595's to do."""
+    further along could repeat rows through the keyed join, and the fan detector cannot follow one
+    through it: it walks declared edges, and this join is not one.
+
+    A join whose key does not hold under the collation it is compared with (`_key_holds`) settles
+    nothing, declared or not, and reads `undetermined`: its declared cardinality was read off that
+    same key, so falling back to it would repeat the claim the collation breaks."""
     several = _names_in_several_schemas(org) if sites else set()
+    collations = _collation_index(org) if sites else {}
+    dialect = _dialect_of(org)[0] if collations else None
+    if collations:
+        results = [(UNDETERMINED, None) if status == DECLARED and match is not None
+                   and not _declared_key_holds(match, collations, dialect) else (status, match)
+                   for status, match in results]
     keyed = [status == UNDECLARED and _keyed_one_to_one(js, tidx, several)
+             and (not collations or _written_keys_hold(js, collations, dialect))
              for js, (status, _match) in zip(sites, results)]
     out = []
     for i, (js, (status, _match)) in enumerate(zip(sites, results)):
@@ -3016,6 +3055,72 @@ def _weighed_statuses(sites: "list[_JoinSite]", results: "list[tuple[str, Option
         else:
             out.append(status)
     return out
+
+
+def _collation_index(org: Datasource) -> dict[tuple[str, str], set[Optional[str]]]:
+    """(folded bare table name, lowercased column) -> the collations its columns declare, for every
+    model whose columns declare any; empty, the common case, when none does. A set, because a name
+    two schemas define is looked up by its bare name and either copy may be the one joined."""
+    seen: dict[tuple[str, str], set[Optional[str]]] = {}
+    found = False
+    for sa in org.subject_areas:
+        for t in sa.tables_defined:
+            name = _tkey(stored_identity(t.name, t.schema_name)[1])
+            for c in t.columns:
+                found = found or c.collation is not None
+                seen.setdefault((name, c.name.lower()), set()).add(
+                    c.collation.lower() if c.collation else None)
+    return seen if found else {}
+
+
+def _key_holds(key: "set[Optional[str]]", other: "set[Optional[str]]", dialect: "str | None") -> bool:
+    """Whether a key column, compared with a column of the `other` collation, still matches at most
+    one row. A key is unique only under the collation it was enforced with, and engines differ in
+    both halves: SQLite enforces a key under its column's collation and compares under the left
+    operand's, so the key holds when the other side is the default or the same collation; DuckDB
+    enforces every key bytewise and compares under any collation either side declares, so `'a'`
+    and `'A'` can both sit in a NOCASE key and both match. Anywhere else a declared collation is
+    one this layer has not established the rules of, and the key is not taken on trust."""
+    for k in key:
+        for o in other:
+            if k is None and o is None:
+                continue
+            if dialect == "sqlite" and k is not None and o in (None, k):
+                continue
+            return False
+    return True
+
+
+def _column_collations(collations: dict, table: str, column: str) -> "set[Optional[str]]":
+    # A column the model does not list compares by the default rule as far as anything here knows.
+    return collations.get((table, column.lower()), {None})
+
+
+def _declared_key_holds(rel: Relationship, collations: dict, dialect: "str | None") -> bool:
+    """Whether the key a declared join's cardinality rests on holds under the collations its columns
+    are compared with: the `to` side's for many-to-one, the `from` side's for one-to-many, both for
+    one-to-one. An `on:` this cannot reduce to column pairs is left as declared."""
+    pairs = join_column_pairs(rel, dialect)
+    ft, tt = _tkey(_bare(rel.from_table)), _tkey(_bare(rel.to_table))
+    for f, t in pairs or ():
+        fc, tc = _column_collations(collations, ft, f), _column_collations(collations, tt, t)
+        if rel.relationship in ("many_to_one", "one_to_one") and not _key_holds(tc, fc, dialect):
+            return False
+        if rel.relationship in ("one_to_many", "one_to_one") and not _key_holds(fc, tc, dialect):
+            return False
+    return True
+
+
+def _written_keys_hold(js: "_JoinSite", collations: dict, dialect: "str | None") -> bool:
+    """`_declared_key_holds` for a join the model does not declare, keyed on both sides."""
+    for pair in js.pairs:
+        if len(pair) != 2:
+            return False
+        (t1, c1), (t2, c2) = sorted(pair)
+        one, two = _column_collations(collations, t1, c1), _column_collations(collations, t2, c2)
+        if not (_key_holds(one, two, dialect) and _key_holds(two, one, dialect)):
+            return False
+    return True
 
 
 def _keyed_one_to_one(js: "_JoinSite", tidx: dict[str, tuple], several: set[str]) -> bool:
@@ -3206,6 +3311,8 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
     # agree about which aggregates exist, and deriving is how that is guaranteed rather than hoped.
     agg_sources = {t for site in sites for t in site.sources}
     attached: list[list[Finding]] = [[] for _ in sites]
+    # (one side, many side) of each edge the chasm finding below already reports, per aggregate.
+    chasm_edges: list[set[tuple[str, str]]] = [set() for _ in sites]
 
     # No aggregate means no fan or chasm trap: both are statements about the rows an aggregate is
     # computed from. An explicit cross-product with no aggregation is not one.
@@ -3233,6 +3340,7 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
                             "chasm_trap", reason=reason,
                             triggering_joins=list(joins), aggregate=site.aggregate,
                         ))
+                        chasm_edges[i] = {(shared, s) for s in many_sources}
 
         # FAN: an aggregate over a measure on the ONE side of a one-to-many in scope
         # SORTED, and that matters here in a way it did not before. `agg_sources` is a set, and
@@ -3241,18 +3349,59 @@ def _preflight_select(tree: "exp.Select", org: Datasource,
         # receipt, and which ones survive the cap — and on the forked path the child and the
         # parent build that receipt in two processes with two hash seeds. Same statement, two
         # different receipts.
+        #
+        # A fan further along counts as well (#595): `accounts` one-to-one `users`, then `users` to
+        # its many `sessions`, repeats each account once per session though no edge touching
+        # `accounts` is one-to-many. So the tables the measure reaches through to-one joins are
+        # each a one side too, and a fan from any of them to a table outside that set is reported.
+        # One inside it is not: there the row is also pinned by a to-one join, as when a
+        # snowflaked `customers -> regions` sits beside a direct `orders -> regions`.
+        joined = {tables for tables, _pairs, kind in _each_written_join(tree, tables_in_scope, columns_of)
+                  if kind not in ("SEMI", "ANTI") and len(tables) == 2}
         for measure_table in sorted(agg_sources):
             others = table_set - {measure_table}
             fan_rels = _one_side_facing_many(rels, measure_table, others)
-            if not fan_rels:
-                continue
             many_tables = {
                 _bare(r.from_table) if _bare(r.to_table) == measure_table else _bare(r.to_table)
                 for r in fan_rels
             }
+            reached = _reached_to_one(rels, measure_table, joined)
+            # (one side, many side), the one side reached from the measure, the many side outside.
+            # Only a fan join the statement wrote: the edge a direct fan reads off the model is
+            # matched to the measure's own table, a chained one could be any edge in the model.
+            chained = sorted({
+                (one, many) for one in reached - {measure_table}
+                for r in _one_side_facing_many(rels, one, table_set - reached)
+                if (many := _bare(r.from_table) if _bare(r.to_table) == one else _bare(r.to_table))
+                not in many_tables and frozenset((one, many)) in joined
+            })
+            if not many_tables and not chained:
+                continue
             measure = shown(measure_table)
             for i, site in enumerate(sites):
                 if measure_table not in site.sources:
+                    continue
+                for one, many_table in chained:
+                    # The grain rule below, per edge; and an edge the chasm finding already names
+                    # is one finding about one join, not two.
+                    if many_table in site.value_sources or (one, many_table) in chasm_edges[i]:
+                        continue
+                    risk = "fan_out_invariant" if _is_fan_immune(site.node) else "fan_trap"
+                    via = f"reaches {shown(one)!r} (one side) through to-one joins"
+                    reason = (
+                        f"fan trap: aggregating {measure!r}, which {via}, across a join to "
+                        f"{[shown(many_table)]} (many side)."
+                    ) if risk == "fan_trap" else (
+                        f"fan out: {measure!r} {via}, and the join from there to {[shown(many_table)]} "
+                        f"(many side) multiplies the rows this aggregate reads; its value is unchanged "
+                        f"by that duplication."
+                    )
+                    attached[i].append(Finding(
+                        risk, reason=reason,
+                        triggering_joins=[f"{shown(one)} (1) <- {shown(many_table)} (N)"],
+                        aggregate=site.aggregate,
+                    ))
+                if not many_tables:
                     continue
                 # PER EDGE, and that is what this loop is for. A many-side column on the value path
                 # means the value is already one row per row of THAT many side, so THAT edge's
