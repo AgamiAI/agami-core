@@ -475,8 +475,9 @@ _OAUTH_PATHS = (
 def _is_public_path(path: str) -> bool:
     """True for the surface reachable without an MCP bearer token: the OAuth discovery routes + flow
     endpoints, the static brand assets, the root landing, its favicon, `robots.txt`, and the `/admin/*`
-    pages. Discovery and static use boundary matching (they have suffix/sub-path routes, and a bare `startswith` would let
-    `/.well-known/oauth-protected-resource-x` or `/static-x` slip through); the OAuth + admin
+    pages. Discovery and static use boundary matching (they have suffix/sub-path routes, and a bare
+    `startswith` would let `/.well-known/oauth-protected-resource-x` or `/static-x` slip through);
+    the OAuth + admin
     endpoints are matched *exactly* (only those exact paths are routed), so a future
     `/oauth/token/...` or `/admin/...` route can't inherit public access by accident.
 
