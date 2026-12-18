@@ -416,7 +416,7 @@ def test_metric_name_collision_keeps_both_metrics(tmp_path, monkeypatch):
 
 
 def test_index_floor_sheds_full_metrics_and_flags_truncated(tmp_path, monkeypatch):
-    # C1/C3: when even `index` + the inline matched metrics blow the 60K budget, the full `metrics`
+    # C1/C3: when even `index` + the inline matched metrics blow the 45K budget, the full `metrics`
     # list is shed (metric_index still lists every metric) and `truncated` is set — never silent.
     metrics = [
         {"name": f"m{i}", "calculation": "c" * 500, "description": "short"} for i in range(200)

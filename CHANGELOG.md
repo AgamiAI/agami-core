@@ -149,6 +149,17 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A schema reply is sized to arrive** (#747). Some clients replace a tool result over about 50,000
+  characters with a short preview, and the model then answers without the schema it asked for.
+  `get_datasource_schema` measured its 60,000-character budget before adding the domain context, and
+  never measured a `dataset_names` reply at all. It now measures the whole reply against 45,000. An
+  overview steps down to a shorter mode as before, and an `area` call still names the area's tables
+  in the shortest one. A table reply first lists joins to tables the
+  call didn't name by table only, then replaces the column names of groups the call didn't open with
+  a count, largest first, until it fits. It then says so in `truncated` and `next_action`, with the
+  call that returns the rest. Columns sent in full, joins between the named tables, metrics,
+  ambiguities and domain rules are never shortened. A reply already under the budget is unchanged.
+
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the
   wrong type, an undeclared key, a missing required key) was refused by the MCP SDK before the call

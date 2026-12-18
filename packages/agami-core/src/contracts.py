@@ -145,8 +145,8 @@ class SubjectAreaSummary(_Contract):
     name: str
     description: str | None = None
     default_time_window: str | None = None
-    # `summary`/`full` carry the table list; `index` carries the count instead. Exactly one of
-    # these is present per mode, so both are optional here.
+    # `summary`/`full` carry the table list; `index` carries the count instead, with the tables
+    # by name alone when an `area` call was shortened to it.
     tables: list[SubjectAreaTable] = Field(default_factory=list)
     table_count: int | None = None
 
@@ -213,7 +213,8 @@ class DatasourceSchemaResult(_Contract):
     relationships: list[dict[str, Any]] | None = None
     # Joins from a requested table to one the caller didn't request (#477): one
     # `{table, from, relationship, keys: ["from_col=table_col", ...], schema?, join_type?}` per
-    # pair of tables. Absent when there are none.
+    # pair of tables. Absent when there are none. In a reply shortened to fit (`truncated`), one
+    # `{from, tables: [name, ...]}` per requested table instead (#747).
     joins_to_other_tables: list[dict[str, Any]] | None = None
     # The datasource.md narrative, derived model summary and USER_MEMORY.md preferences, as one
     # Markdown string (#477). It used to follow the JSON object as text. Absent when there is none.
