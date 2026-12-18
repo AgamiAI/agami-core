@@ -21,6 +21,7 @@ tracking table — re-running only applies new files.
 from __future__ import annotations
 
 import contextlib
+import functools
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,20 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations" / "core"
 # A fixed (non-secret) key for the Postgres session advisory lock that serializes concurrent
 # migration runs — see run_migrations. The digits spell "AGAMI" in hex; any stable bigint works.
 _MIGRATION_LOCK_KEY = 0x4147414D49
+
+
+def _migration_files(root: Path) -> list[Path]:
+    """A root's migration files in apply order. One definition, so the files `run_migrations`
+    applies and the files `unapplied_core_migrations` expects to find applied cannot drift apart."""
+    return sorted(root.glob("*.sql"))
+
+
+@functools.lru_cache(maxsize=4)
+def _shipped_migration_ids(root: Path) -> tuple[str, ...]:
+    """The ids of a root's migrations, listed once per process. This runs before every served
+    execution and the listing was half its cost; the core files ship inside the package, so they
+    cannot change under a running process. `run_migrations` lists afresh, since its roots can."""
+    return tuple(p.name for p in _migration_files(root))
 
 
 def _now_iso() -> str:
@@ -349,7 +364,7 @@ class Store:
             applied = {r["id"] for r in self.query("SELECT id FROM schema_migrations")}
             ran: list[str] = []
             for namespace, root in roots:
-                for path in sorted(root.glob("*.sql")):
+                for path in _migration_files(root):
                     mid = f"{namespace}:{path.name}" if namespace else path.name
                     if mid in applied:
                         continue
@@ -378,6 +393,27 @@ class Store:
             self.commit()
             self._session_state_held = False
         return ran
+
+    def unapplied_core_migrations(self) -> list[str]:
+        """The core migration ids `schema_migrations` does not record as applied, in order.
+
+        Read from the same tracking table and with the same ids `run_migrations` writes, so "is this
+        schema current" has one answer rather than a second tracker that could disagree with it.
+        Core only: the audit rows live in core's tables, and an overlay is the consumer's to apply.
+
+        Raises when the tracking table itself is absent — a database nothing has ever migrated. The
+        caller decides what that means; read-only, so this never creates the table to find out.
+
+        Also raises when the package ships no core migrations at all — its directory missing or
+        empty. Compared against nothing, every database with a tracking table would read as current,
+        so "cannot tell" has to raise rather than return the empty list that means "nothing missing"."""
+        shipped = _shipped_migration_ids(MIGRATIONS_DIR)
+        if not shipped:
+            raise RuntimeError(
+                f"no core migrations found at {MIGRATIONS_DIR}; cannot verify the schema"
+            )
+        applied = {r["id"] for r in self.query("SELECT id FROM schema_migrations")}
+        return [mid for mid in shipped if mid not in applied]
 
     def _run_script(self, sql: str) -> None:
         """Run a multi-statement SQL script. SQLite needs executescript; psycopg2 runs a multi-
