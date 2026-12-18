@@ -3333,7 +3333,9 @@ def _model_area_order(root: Path) -> list[str]:
 
 def _with_example_ids(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """`docs` with their `id`, the first of two equal ids kept: an id written into the file is kept,
-    else the content-derived one, as `model_store.write_examples` stores them on a served deployment."""
+    else the content-derived one, as `model_store.write_examples` first seeds them on a served
+    deployment. Locally there is no earlier seed to compare with, so an edited example keeps its
+    written id here; nothing local checks a claim on one."""
     if not docs:
         return []
     from model_store import example_id
