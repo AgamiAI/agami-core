@@ -9067,7 +9067,7 @@ def _reduced_binding_cached(text: str, dialect: "str | None") -> "tuple | None":
     grouped = _equivalent_form(base, True, big)
     # And each of the two split into (expression, own conditions) for ACE-177, off copies so the
     # full forms above stay what `_shape` and `_reduced_binding` callers compare.
-    return plain, grouped, _peeled(plain.copy()), _peeled(grouped.copy())
+    return plain, grouped, _peeled(plain.copy(), dialect), _peeled(grouped.copy(), dialect)
 
 
 def _peeled_binding(text: str, dialect: "str | None",
@@ -9716,7 +9716,105 @@ def _peel_unit(unit: "exp.Expression") -> "tuple[exp.Expression, list] | None":
     return unit, []
 
 
-def _peeled(node: "exp.Expression") -> "tuple[exp.Expression, tuple]":
+def _is_additive(node: Any) -> bool:
+    """A SUM or a non-DISTINCT COUNT: the aggregates whose value over a group is the sum of their
+    values over any split of it. A distinct count or an average is not, so a share of one is not
+    a share of its total."""
+    return isinstance(node, (exp.Sum, exp.Count)) and not isinstance(node.this, exp.Distinct) \
+        and not _has(node, exp.Window, exp.Filter, exp.Select)
+
+
+def _share_peeled(node: "exp.Expression",
+                  dialect: "str | None") -> "tuple[exp.Expression, tuple] | None":
+    """A share of a total as (its whole-result window form, the slice's conditions), or None.
+
+    A share metric declares one form, `k * A / NULLIF(SUM(A) OVER (), 0)`, while its definition
+    is as plainly met by two others (#720): the same window partitioned by a group (a share within
+    each month), and `k * A FILTER (WHERE p) / NULLIF(A, 0)` (one slice's share of each group).
+    For an additive `A` all three divide one slice's `A` by the sum of `A` over the slices of its
+    group, so they reduce to one key, and the FILTER form's `p` becomes the conditions that say
+    which slice. The partition is dropped the way a GROUP BY is never part of a key: which group
+    the total is over is the statement's choice, not the metric's.
+
+    Kept to the shapes where that holds: `A` additive (`_is_additive`), the window with no ORDER
+    BY or frame (a running total is a different number), and the FILTER form's denominator the
+    numerator's own aggregate with no condition of its own. Found under rounding, a cast or
+    parentheses, which `_lookup` then decides about. `node` is rewritten in place.
+
+    And the FILTER form only where its division is the window form's (`_share_divides_alike`): it
+    divides by `A` where the window form divides by `SUM(A)`, and on Postgres those are different
+    types.
+    """
+    share = node
+    while isinstance(share, (exp.Paren, exp.Round, exp.Cast)):
+        share = share.this
+    if not isinstance(share, exp.Div):
+        return None
+    num, den = share.this, share.expression
+    part = num
+    if isinstance(num, exp.Mul):
+        # `_equivalent_form` orders a product's operands, so the constant may be on either side.
+        if _is_numeric_literal(num.this):
+            part = num.expression
+        elif _is_numeric_literal(num.expression):
+            part = num.this
+    total = den.this if isinstance(den, exp.Nullif) and _is_int_literal(den.expression, "0") \
+        else den
+    if isinstance(total, exp.Window):
+        if not (isinstance(total.this, exp.Sum) and total.this.this == part
+                and _is_additive(part) and not total.args.get("order")
+                and not total.args.get("spec")):
+            return None
+        total.set("partition_by", [])
+        return node, ()
+    peeled = _peel_unit(part) if isinstance(part, (exp.Filter, exp.AggFunc)) else None
+    if peeled is None or not peeled[1] or not _is_additive(peeled[0]) \
+            or not _is_additive(total) or peeled[0] != total \
+            or not _share_divides_alike(num, part, dialect):
+        return None
+    agg, conds = peeled
+    window = exp.Window(this=exp.Sum(this=agg.copy()), over="OVER")
+    if total is den:
+        share.set("expression", window)
+    else:
+        den.set("this", window)
+    if part is num:
+        share.set("this", agg)
+    else:
+        part.replace(agg)
+    return node, tuple(conds)
+
+
+def _is_numeric_literal(node: Any) -> bool:
+    return isinstance(node, exp.Literal) and not node.is_string
+
+
+# Engines where a FILTER-form share and its window form divide alike whatever the scale. DuckDB's
+# `/` never truncates. SQLite truncates, but on both sides or neither: its SUM of integers is an
+# integer, so `SUM(A)` is an integer exactly when the `A`s it sums are, and so is `A`.
+_SHARE_DIVIDES_ALIKE = frozenset({"duckdb", "sqlite"})
+
+
+def _share_divides_alike(num: "exp.Expression", part: "exp.Expression",
+                         dialect: "str | None") -> bool:
+    """Whether a FILTER-form share `num / A` divides as its window form `num / SUM(A)` does.
+
+    Not on Postgres for an integer `num`: `SUM(COUNT(*))` is numeric where `COUNT(*)` is bigint, and
+    `SUM(SUM(int))` numeric where `SUM(int)` is bigint, so with one row of three in the slice
+    `100 * COUNT(*) FILTER (…) / COUNT(*)` is 33 and the window form 33.33…, and unscaled 0 against
+    0.33…. A scale written with a decimal point or an exponent (`100.0`) makes the dividend
+    non-integer on every engine, and the division a non-integer one on both sides. Anywhere else,
+    an engine not known to divide alike included, the two are not equated.
+    """
+    if dialect in _SHARE_DIVIDES_ALIKE:
+        return True
+    if part is num:
+        return False
+    scale = num.this if num.expression is part else num.expression
+    return _is_numeric_literal(scale) and any(c in scale.this for c in ".eE")
+
+
+def _peeled(node: "exp.Expression", dialect: "str | None" = None) -> "tuple[exp.Expression, tuple]":
     """A reduced expression as (expression, its own conditions), for ACE-177's comparison.
 
     Peels only when EVERY aggregate of the expression carries the same condition set: then the
@@ -9726,8 +9824,11 @@ def _peeled(node: "exp.Expression") -> "tuple[exp.Expression, tuple]":
     Under a GROUP BY the two forms differ in one way, accepted and stated: the WHERE form returns no
     row for a group with no qualifying rows, where the CASE form returns NULL for it. Every group both
     return has the same value, which is the claim the match makes. `node` is the caller's copy and is
-    rewritten in place.
+    rewritten in place. `dialect` is the engine the expression runs on (`_share_peeled`).
     """
+    share = _share_peeled(node, dialect)
+    if share is not None:
+        return share
     # Never inside a window: a FILTER there drops rows from the frame, a WHERE drops them from the
     # rows the frame is counted over, and with a ROWS frame the two give different numbers.
     if _has(node, exp.Window):
@@ -11517,24 +11618,6 @@ def _match_output_column(oc: OutputColumn, unread: bool,
         return _match_built_on(oc, flow, unread, by_binding, visible, dialect, memo,
                                by_binding_grouped, binding_shapes, tr, join_status or {},
                                second_order)
-    parts = _window_parts(flow.expr)
-    if parts is not None:
-        # A window calculation (a running total, a share of a total, a LAG) is not what any metric
-        # binding describes, so it is never matched. What it is computed OVER is compared, each
-        # aggregate on its own, exactly as a plain aggregate would be: a base that is not the
-        # metric is reported as such, and only a base that is the metric leaves the window
-        # itself as the one thing the receipt cannot compare.
-        names: list = []
-        for part in parts:
-            inner = _match_output_column(
-                OutputColumn(oc.key, part.copy(), oc.scope, flow.sel), unread, by_binding,
-                visible, dialect, memo, by_binding_grouped, binding_shapes, trace=tr,
-                join_status=join_status, second_order=second_order, peel=peel)
-            if inner.status != MATCHED:
-                return inner._replace(aggregating=True)
-            names.append(inner.match.metric.name)
-        return _ColumnMatch(UNDETERMINED, None, aggregating=True,
-                            reason=_WHY_WINDOW_CALC.format(", ".join(dict.fromkeys(names))))
     sel, expr, value = flow.sel, flow.expr, flow.value
     aggregating = bool(_own_nodes(expr, exp.AggFunc))
     missing: list = []
@@ -11552,18 +11635,44 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                          by_binding_grouped))
     found: list = []
     own_found: dict = {}
+    # A share written with FILTER has no window, but it is matched as one (`_share_peeled`) and is
+    # counted over a WHERE's rows exactly as the window form is.
+    windowed = _has(expr, exp.Window)
+    # An actual window also runs over the groups its SELECT's HAVING keeps: `HAVING p = 'paid'`
+    # makes the paid slice its whole total. Not a FILTER form's: it is complete per group before a
+    # HAVING drops any, so there, as after a window (QUALIFY, an outer WHERE), HAVING only picks rows.
+    windowed_after_having = windowed and bool(sel.args.get("having"))
     for grouped, form, index in forms:
-        key, own = _peeled(form.copy())
+        key, own = _peeled(form.copy(), dialect)
         own_found[grouped] = own
+        windowed = windowed or _has(key, exp.Window)
         for cand, depth in _lookup(key, index, dialect, peel):
             if all(cand is not f[0] for f in found):
                 found.append((cand, (cand.grouped_peeled if grouped else cand.peeled)[1], grouped,
                               depth))
+    parts = _window_parts(flow.expr)
+    if parts is not None and not found:
+        # A window calculation (a running total, a share of a total, a LAG) that no binding is
+        # written as is never matched. What it is computed OVER is compared, each
+        # aggregate on its own, exactly as a plain aggregate would be: a base that is not the
+        # metric is reported as such, and only a base that is the metric leaves the window
+        # itself as the one thing the receipt cannot compare.
+        names: list = []
+        for part in parts:
+            inner = _match_output_column(
+                OutputColumn(oc.key, part.copy(), oc.scope, flow.sel), unread, by_binding,
+                visible, dialect, memo, by_binding_grouped, binding_shapes, trace=tr,
+                join_status=join_status, second_order=second_order, peel=peel)
+            if inner.status != MATCHED:
+                return inner._replace(aggregating=True)
+            names.append(inner.match.metric.name)
+        return _ColumnMatch(UNDETERMINED, None, aggregating=True,
+                            reason=_WHY_WINDOW_CALC.format(", ".join(dict.fromkeys(names))))
     arm = tr.arm(sel)
     # What the number READS is its value with its own FILTER or CASE condition taken off: in
     # `SUM(a.x) FILTER (WHERE b.s = 'p')` the sum reads `a`, and `b` only decides which rows.
     peeled_value = _peeled(_equivalent_form(_fold_unquoted_identifiers(expr), False,
-                                            _count_kind(dialect)))[0]
+                                            _count_kind(dialect)), dialect)[0]
     read, wide = _value_reads(peeled_value, sel, tr)
     path = _path(sel, frozenset(wide), tr)
     if path.reason:
@@ -11580,7 +11689,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
                 # The column's own conditions, from a peel that keeps qualifiers, so each can be
                 # attributed to a reference and shown as the statement wrote it.
                 _, written = _peeled(_equivalent_form(_fold_unquoted_identifiers(expr),
-                                                      grouped, _count_kind(dialect)))
+                                                      grouped, _count_kind(dialect)), dialect)
                 if not written:
                     # Uniform once qualifiers were stripped, mixed with them kept: one reference's
                     # FILTER beside another's. Not one condition on the number (ACE-177).
@@ -11593,9 +11702,10 @@ def _match_output_column(oc: OutputColumn, unread: bool,
 
         # Shapes this check does not model are not settled (ACE-177 item 8): a FULL join keeps both
         # sides' rows whatever its ON says; a window's frame is counted over the rows a WHERE
-        # leaves; an outer join's ON condition restricts a number only if the rows it null-extends
+        # leaves (and an actual window over the groups a HAVING leaves); an outer join's ON condition restricts a number only if the rows it null-extends
         # add nothing to it.
-        if aggregating and (path.full or (_has(expr, exp.Window) and path.rows)
+        over_fewer = (windowed and path.rows) or windowed_after_having
+        if aggregating and (path.full or over_fewer
                             or (path.outer_used and not _ignores_null_rows(peeled_value))):
             # The value IS written as a binding, and only how its rows were joined kept it from
             # being compared. Which one, so a reader can say the figure could not be confirmed as
@@ -11606,7 +11716,7 @@ def _match_output_column(oc: OutputColumn, unread: bool,
             # Unless that one metric declares this very outer join (#42): then its null-extended
             # rows are what the metric counts, and the value is compared as any other. Never past a
             # FULL join or a window.
-            if (single is None or path.full or (_has(expr, exp.Window) and path.rows)
+            if (single is None or path.full or over_fewer
                     or not _outer_joins_declared(single, path, join_status or {})):
                 return _ColumnMatch(UNDETERMINED, None, reason=_WHY_UNMODELLED, aggregating=True,
                                     unconfirmed=single)
@@ -12042,7 +12152,8 @@ def _match_built_on(oc: OutputColumn, flow: _Flow, unread: bool, by_binding: dic
         status = UNDETERMINED if inner.status == UNDETERMINED else UNMATCHED
         return _ColumnMatch(status, None, reason=inner.reason, aggregating=True)
     read, wide = _value_reads(_peeled(_equivalent_form(_fold_unquoted_identifiers(flow.expr),
-                                                       False, _count_kind(dialect)))[0],
+                                                       False, _count_kind(dialect)),
+                                       dialect)[0],
                               flow.sel, tr)
     path = _path(flow.sel, frozenset(wide), tr, skip=id(src))
     if path.reason:
