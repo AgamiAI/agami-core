@@ -11,7 +11,8 @@ Three claims, each proven over the real composed app:
   silently doing nothing in a browser.
 
 - **Every response asks crawlers not to index it** (`X-Robots-Tag`), and `/robots.txt` is reachable
-  without a token and disallows everything, so a deployment stays out of search and AI-crawler indexes.
+  without a token and disallows everything, so a deployment stays out of search and AI-crawler indexes
+  unless the operator sets `AGAMI_SEARCH_INDEXING`, which drops the header and opens the pages.
 
 Also: a route that set its own, stricter CSP keeps it, and the admin sign-in shows no password form
 when a password could never sign the admin in.
@@ -77,6 +78,7 @@ def _env(tmp_path, monkeypatch, base: str, *, admin_password: str | None = ADMIN
     monkeypatch.setenv("AGAMI_DB_URL", db_url)
     monkeypatch.setenv("AGAMI_SIGNING_SECRET", SECRET)
     monkeypatch.setenv("AGAMI_ADMIN_USERNAME", ADMIN_USER)
+    monkeypatch.delenv("AGAMI_SEARCH_INDEXING", raising=False)
     if admin_password is None:
         monkeypatch.delenv("AGAMI_ADMIN_PASSWORD", raising=False)
     else:
@@ -180,18 +182,59 @@ def test_the_browser_landing_for_the_mcp_endpoint_is_not_indexed(https_client):
     assert "noindex" in r.headers["x-robots-tag"]
 
 
-@pytest.mark.parametrize("path", HTML_PAGES)
-def test_every_page_carries_a_robots_meta_tag(https_client, path):
-    r = https_client.get(path, follow_redirects=False)
-    assert '<meta name="robots" content="noindex, nofollow">' in r.text
-
-
 def test_robots_txt_is_public_and_disallows_everything(https_client):
     # A 4xx here would read to a crawler as "no restrictions" (RFC 9309), so it must answer 200.
     r = https_client.get("/robots.txt")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/plain")
     assert r.text.splitlines() == ["User-agent: *", "Disallow: /"]
+
+
+@pytest.fixture
+def indexable_client(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch, BASE)
+    monkeypatch.setenv("AGAMI_SEARCH_INDEXING", "true")
+    return TestClient(mcp_http.build_app(), base_url=BASE)
+
+
+@pytest.mark.parametrize("method,path", ROUTE_CLASSES)
+def test_an_indexable_deployment_sends_no_robots_header(indexable_client, method, path):
+    r = _send(indexable_client, method, path)
+    assert "x-robots-tag" not in r.headers
+    # Opting in to indexing relaxes nothing else.
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["strict-transport-security"] == security_headers.HSTS
+
+
+def test_an_indexable_deployment_opens_its_pages_but_not_its_endpoints(indexable_client):
+    r = indexable_client.get("/robots.txt")
+    assert r.status_code == 200
+    lines = r.text.splitlines()
+    assert lines[0] == "User-agent: *"
+    assert "Disallow: /" not in lines
+    assert {"Disallow: /mcp", "Disallow: /oauth/", "Disallow: /admin"} <= set(lines)
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", " on "])
+def test_search_indexing_accepts_the_usual_truthy_spellings(monkeypatch, value):
+    monkeypatch.setenv("AGAMI_SEARCH_INDEXING", value)
+    assert mcp_http.search_indexing_allowed() is True
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false", "no", "off", "public"])
+def test_search_indexing_is_off_unless_clearly_turned_on(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("AGAMI_SEARCH_INDEXING", raising=False)
+    else:
+        monkeypatch.setenv("AGAMI_SEARCH_INDEXING", value)
+    assert mcp_http.search_indexing_allowed() is False
+
+
+def test_the_layer_alone_defaults_to_not_indexable():
+    layer = security_headers.SecurityHeaders(None, https=False)
+    assert (b"x-robots-tag", security_headers.ROBOTS.encode()) in layer._with_defaults([])
+    open_layer = security_headers.SecurityHeaders(None, https=False, indexable=True)
+    assert all(name != b"x-robots-tag" for name, _ in open_layer._with_defaults([]))
 
 
 def test_the_page_policy_keeps_scripts_strict_and_leaves_form_targets_open():

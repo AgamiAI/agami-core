@@ -14,11 +14,12 @@ below corresponds to one such version.
 
 ### Added
 
-- **A deployed server asks search engines and AI crawlers to stay out.** Every response carries
-  `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`, every page a
-  `<meta name="robots">` tag, and `/robots.txt` is served without a token and disallows every path
-  (gated, its 401 would have read to crawlers as "no restrictions"). It is a request that
-  well-behaved crawlers honour, not access control; the bearer gate is unchanged.
+- **A deployed server asks search engines and AI crawlers to stay out, unless told otherwise.** Every
+  response carries `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`, and
+  `/robots.txt` is served without a token and disallows every path (gated, its 401 would have read to
+  crawlers as "no restrictions"). A deployment meant to be found sets `AGAMI_SEARCH_INDEXING=true`:
+  the header goes, and `/robots.txt` keeps crawlers out of only `/mcp`, `/oauth/` and `/admin`. It is
+  a request that well-behaved crawlers honour, not access control; the bearer gate is unchanged.
 - **The plugin follows the Agent Plugins standard**, so hosts and plugin directories other than
   Claude Code can find it. `plugins/agami/plugin.json` is its Agent Plugins 1.0.0 manifest, and
   `plugins/agami/.plugin/plugin.json` the earlier Open Plugins one; both carry the same name,
