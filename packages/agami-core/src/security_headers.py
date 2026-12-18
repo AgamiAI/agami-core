@@ -14,6 +14,11 @@ What it adds, and to what:
   HSTS for `localhost` refuses plain http to every local server on that name for a year.
 - **`X-Content-Type-Options: nosniff` and `Referrer-Policy` on every response.** Neither changes what
   a correct client does, and both are cheaper to apply everywhere than to reason about per route.
+- **`X-Robots-Tag: noindex, ...` on every response.** A deployment is a private server for one
+  organisation, and its landing page names the connector URL. Search engines and AI crawlers that
+  honour the tag leave every response out of their index, their caches and their snippets. A header
+  rather than only a `<meta>` tag because the JSON discovery documents and the 401s have no `<head>`
+  to carry one. It is a request to well-behaved crawlers, not access control: the bearer gate is that.
 - **`Content-Security-Policy` and `X-Frame-Options` on every HTML page.** The OAuth sign-in, the admin
   sign-in and the admin console are all pages whose clicks grant something; framed by someone else's
   page, those clicks can be steered. Keyed on the content type rather than a list of paths so a page
@@ -84,10 +89,14 @@ PAGE_CSP = (
     "object-src 'none'"
 )
 
+#: Keep every response out of search and AI-crawler indexes, caches and snippets.
+ROBOTS = "noindex, nofollow, noarchive, nosnippet, noimageindex"
+
 #: On every response. Bytes, because they go straight into the ASGI message.
 _EVERY_RESPONSE = (
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"x-robots-tag", ROBOTS.encode()),
 )
 
 #: On every HTML page. `X-Frame-Options` repeats `frame-ancestors` for browsers that predate it.

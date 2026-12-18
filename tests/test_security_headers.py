@@ -10,6 +10,9 @@ Three claims, each proven over the real composed app:
   covered by a hash in `script-src`, so a new inline script without a hash fails here rather than
   silently doing nothing in a browser.
 
+- **Every response asks crawlers not to index it** (`X-Robots-Tag`), and `/robots.txt` is reachable
+  without a token and disallows everything, so a deployment stays out of search and AI-crawler indexes.
+
 Also: a route that set its own, stricter CSP keeps it, and the admin sign-in shows no password form
 when a password could never sign the admin in.
 """
@@ -159,6 +162,36 @@ def test_a_json_response_gets_nosniff_but_no_page_policy(https_client):
     r = https_client.get("/.well-known/oauth-authorization-server")
     assert r.headers["x-content-type-options"] == "nosniff"
     assert "content-security-policy" not in r.headers
+
+
+# --- crawlers ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method,path", ROUTE_CLASSES)
+def test_every_route_class_asks_crawlers_not_to_index_it(https_client, method, path):
+    r = _send(https_client, method, path)
+    assert r.headers["x-robots-tag"] == security_headers.ROBOTS
+    assert "noindex" in r.headers["x-robots-tag"]
+
+
+def test_the_browser_landing_for_the_mcp_endpoint_is_not_indexed(https_client):
+    r = https_client.get("/mcp", headers={"Accept": "text/html"})
+    assert r.status_code == 401
+    assert "noindex" in r.headers["x-robots-tag"]
+
+
+@pytest.mark.parametrize("path", HTML_PAGES)
+def test_every_page_carries_a_robots_meta_tag(https_client, path):
+    r = https_client.get(path, follow_redirects=False)
+    assert '<meta name="robots" content="noindex, nofollow">' in r.text
+
+
+def test_robots_txt_is_public_and_disallows_everything(https_client):
+    # A 4xx here would read to a crawler as "no restrictions" (RFC 9309), so it must answer 200.
+    r = https_client.get("/robots.txt")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    assert r.text.splitlines() == ["User-agent: *", "Disallow: /"]
 
 
 def test_the_page_policy_keeps_scripts_strict_and_leaves_form_targets_open():
