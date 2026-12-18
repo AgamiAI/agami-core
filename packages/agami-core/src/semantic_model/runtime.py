@@ -4342,7 +4342,7 @@ def _join_site_status(js: "_JoinSite", declared_pairs: list) -> "tuple[str, Opti
         # the model does not declare it — silently, since both shapes already report a null
         # predicate. `test_the_comma_join_is_undetermined_and_reports_no_predicate` fails first.
         status = UNDECLARED
-    elif not js.pairs:
+    elif not js.pairs and not any(_is_range(p) for p in js.fixed):
         # Two shapes reach here and both leave the question open. The comma join
         # (`FROM a, b WHERE a.id = b.id`) wrote its predicate into the WHERE, and attributing a
         # WHERE conjunct to a join is an implication check ACE-099 ruled out. The other is an ON
@@ -4370,6 +4370,10 @@ def _join_site_status(js: "_JoinSite", declared_pairs: list) -> "tuple[str, Opti
         same_tables = {_tkey(_bare(ends[0])), _tkey(_bare(ends[1]))}
         if match is not None:
             status = DECLARED
+        elif not js.pairs:
+            # Only a range was read, and no declaration is that range: a join on an expression
+            # like any other above, so as open as they are rather than `undeclared`.
+            status = UNDETERMINED
         elif any(_rel_tables(rel) == same_tables and (
                     pairs is None
                     # The declared columns were written but not its fixed-value condition, which
@@ -4438,7 +4442,7 @@ def _join_links(join_sites: list, declared_pairs: list,
         far_by_pair[tables] = frozenset(far or tables)
     links: dict = {}
     for js in join_sites:
-        if not js.pinned or not js.pairs:
+        if not js.pinned or not (js.pairs or js.fixed):
             continue
         ends = js.resolves_to or js.endpoints
         tables = frozenset({_tkey(_bare(ends[0])), _tkey(_bare(ends[1]))})
@@ -6464,8 +6468,9 @@ class _JoinSite(NamedTuple):
     # model does not declare this", because a predicate we could not read is not a predicate the
     # model failed to declare.
     pairs: frozenset[frozenset[tuple[str, str]]]
-    # This join's fixed-value conditions on its own right-hand alias (`_fixed_value_pairs`); the
-    # declared-join match reads `pairs | fixed`, everything else reads `pairs` alone.
+    # This join's fixed-value conditions on its own right-hand alias (`_fixed_value_pairs`) and its
+    # range conditions (`_range_pairs`); the declared-join match reads `pairs | fixed`, everything
+    # else reads `pairs` alone.
     fixed: frozenset[frozenset[tuple[str, str]]] = frozenset()
     # The two tables the endpoints are, when a WITH step on either side stands for the table it hands
     # back row for row (`_step_table`, ACE-178): what the status is decided on, while `endpoints`
@@ -6566,6 +6571,85 @@ def _is_fixed_value(pair: "frozenset[tuple[str, str]]") -> bool:
     return any(column.startswith("=") for _table, column in pair)
 
 
+# A comparison read as one bound on its left operand: (is it an upper bound, does it exclude the
+# bound itself). The right operand reads the other way round, which `_range_pairs` derives.
+_RANGE_BOUNDS = {exp.GTE: (False, False), exp.GT: (False, True),
+                 exp.LTE: (True, False), exp.LT: (True, True)}
+# Bounds kept per operand and side. Every lower is paired with every upper, so a wide ON written
+# against one column would otherwise cost the square of its width; past this the range is not read
+# at all, and the join stays open rather than half-read.
+_RANGE_BOUNDS_MAX = 4
+
+
+def _is_range(pair: "frozenset[tuple[str, str]]") -> bool:
+    """Whether a reduced pair is a range condition, told by `_range_pairs`' `~` marker."""
+    return any(column.startswith("~") for _table, column in pair)
+
+
+def _range_operand(node: "exp.Expression | None") -> "exp.Column | None":
+    """The column a range is ON, through any cast or bracket around it. Casting the value being
+    placed leaves it ONE value, which falls in at most one of a set of ranges that do not overlap,
+    so `CAST(o.order_ts AS DATE) BETWEEN …` fans no more than the bare column does. The bounds get no
+    such allowance: casting them changes the ranges themselves, and may make them overlap."""
+    while isinstance(node, (exp.Cast, exp.Paren)):
+        node = node.this
+    return node if isinstance(node, exp.Column) and node.table else None
+
+
+def _range_pairs(conjuncts: "list[exp.Expression]", scope_map: dict[str, str],
+                 aliases: "set[str] | None", implied: bool) -> "tuple[frozenset, set[int]]":
+    """A predicate's range conditions (`o.order_date BETWEEN p.start_date AND p.end_date`, or the
+    same as a lower and an upper comparison), beside the id() of every conjunct one was read from.
+
+    Each is a pair like `_fixed_value_pairs`': the placed column, and the other table's two bound
+    columns behind a `~` marker that also says whether each bound is included, `[`/`]`, or
+    excluded, `(`/`)`. Both bounds have to be columns of the SAME other relation, which is what makes
+    this a join to that relation's rows; one bound alone is a comparison, and places nothing.
+
+    A declaration reads exactly what it wrote (`implied` False). A written join reads every range it
+    satisfies (`implied` True): a bound it excludes also meets a declaration that includes it,
+    because the rows it joins are then a subset of the declared join's, and a subset of at most one
+    row per value is still at most one. The converse is the fan: `BETWEEN` against ranges declared
+    half-open joins the shared endpoint to two of them. `aliases` binds a written range to its own
+    join, as `_fixed_value_pairs` does: the placed column or the bounds must be on its right-hand
+    alias. None — the declared side — takes any qualifier."""
+    found: dict = {}
+    for conj in conjuncts:
+        if isinstance(conj, exp.Between):
+            readings = [] if conj.args.get("symmetric") else [
+                (conj.this, conj.args.get("low"), False, False),
+                (conj.this, conj.args.get("high"), True, False)]
+        elif type(conj) in _RANGE_BOUNDS:
+            upper, strict = _RANGE_BOUNDS[type(conj)]
+            readings = [(conj.this, conj.expression, upper, strict),
+                        (conj.expression, conj.this, not upper, strict)]
+        else:
+            continue
+        for operand, bound, upper, strict in readings:
+            col = _range_operand(operand)
+            if not (col is not None and isinstance(bound, exp.Column) and bound.table
+                    and bound.table != col.table):
+                continue
+            if aliases is not None and not ({col.table, bound.table} & aliases):
+                continue
+            sides = found.setdefault((col.table, col.name.lower(), bound.table), ([], []))
+            sides[upper].append((bound.name.lower(), strict, id(conj)))
+    out: set = set()
+    used: set[int] = set()
+    for (qual, column, bqual), (lowers, uppers) in found.items():
+        if not lowers or not uppers or max(len(lowers), len(uppers)) > _RANGE_BOUNDS_MAX:
+            continue
+        placed = (_tkey(_bare(scope_map.get(qual, qual))), column)
+        table = _tkey(_bare(scope_map.get(bqual, bqual)))
+        for lo, lo_strict, lo_conj in lowers:
+            for hi, hi_strict, hi_conj in uppers:
+                used |= {lo_conj, hi_conj}
+                for opens in (("[", "(") if implied and lo_strict else ("(" if lo_strict else "[",)):
+                    for closes in ((")", "]") if implied and hi_strict else (")" if hi_strict else "]",)):
+                        out.add(frozenset({placed, (table, f"~{opens}{lo},{hi}{closes}")}))
+    return frozenset(out), used
+
+
 
 
 def _declared_pairs(rel: Relationship,
@@ -6626,13 +6710,18 @@ def _reduced_on(text: str, dialect: "str | None") -> "frozenset[frozenset[tuple[
     # statement which wrote no restriction at all. Every top-level conjunct has to survive or none of
     # them counts. `IS NULL`, an inequality and a function call are the same case as the bind marker
     # in three other spellings.
+    # A range is read over the whole predicate first, since its two bounds may be two conjuncts;
+    # a conjunct a range used is accounted for, and a lone `>=` that formed none still is not.
+    conjuncts = _and_conjuncts(predicate)
+    ranges, ranged = _range_pairs(conjuncts, {}, None, implied=False)
     reduced = [_predicate_pairs(conj, {}) | _fixed_value_pairs(conj, {}, None)
-               for conj in _and_conjuncts(predicate)]
-    if not reduced or not all(reduced):
+               for conj in conjuncts if id(conj) not in ranged]
+    if not (reduced or ranges) or not all(reduced):
         return None
-    pairs = frozenset().union(*reduced)
-    # At least one column pair: it is what pins the declaration to its two tables. A declaration of
-    # fixed values alone would match any join that writes the filter, between any tables at all.
+    pairs = frozenset().union(ranges, *reduced)
+    # At least one column pair or range: it is what pins the declaration to its two tables. A
+    # declaration of fixed values alone would match any join that writes the filter, between any
+    # tables at all.
     if all(_is_fixed_value(pair) for pair in pairs):
         return None
     return pairs
@@ -6878,6 +6967,8 @@ def _join_sites(node: "exp.Expression", visible: set[str], limit: int,
             # with a step that stands for a table read as that table.
             pairs=_predicate_pairs(on, pair_map) if on is not None else frozenset(),
             fixed=(_fixed_value_pairs(on, pair_map, {join.this.alias_or_name})
+                   | _range_pairs(_and_conjuncts(on), pair_map, {join.this.alias_or_name},
+                                  implied=True)[0]
                    if on is not None else frozenset()),
             resolves_to=resolves_to,
             feeds=feeds,
