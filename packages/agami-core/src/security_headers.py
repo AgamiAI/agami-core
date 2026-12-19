@@ -14,6 +14,14 @@ What it adds, and to what:
   HSTS for `localhost` refuses plain http to every local server on that name for a year.
 - **`X-Content-Type-Options: nosniff` and `Referrer-Policy` on every response.** Neither changes what
   a correct client does, and both are cheaper to apply everywhere than to reason about per route.
+- **`X-Robots-Tag: noindex, ...` on every response, unless the operator opted in to indexing.** A
+  deployment is usually a private server for one organisation, and its landing page names the
+  connector URL. Search engines and AI crawlers that honour the tag leave every response out of their
+  index, their caches and their snippets. A header rather than a `<meta>` tag because the JSON
+  discovery documents and the 401s have no `<head>` to carry one, and pages a host app adds on top of
+  core are covered without knowing about it. It is a request to well-behaved crawlers, not access
+  control: the bearer gate is that. A public deployment that wants to be found sets
+  `AGAMI_SEARCH_INDEXING` (see `mcp_http.search_indexing_allowed`).
 - **`Content-Security-Policy` and `X-Frame-Options` on every HTML page.** The OAuth sign-in, the admin
   sign-in and the admin console are all pages whose clicks grant something; framed by someone else's
   page, those clicks can be steered. Keyed on the content type rather than a list of paths so a page
@@ -84,11 +92,17 @@ PAGE_CSP = (
     "object-src 'none'"
 )
 
+#: Keep every response out of search and AI-crawler indexes, caches and snippets.
+ROBOTS = "noindex, nofollow, noarchive, nosnippet, noimageindex"
+
 #: On every response. Bytes, because they go straight into the ASGI message.
 _EVERY_RESPONSE = (
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"strict-origin-when-cross-origin"),
 )
+
+#: On every response of a deployment that has not opted in to search indexing.
+_NOT_INDEXABLE = ((b"x-robots-tag", ROBOTS.encode()),)
 
 #: On every HTML page. `X-Frame-Options` repeats `frame-ancestors` for browsers that predate it.
 _HTML_PAGE = (
@@ -112,9 +126,10 @@ def _is_html(content_type: bytes) -> bool:
 class SecurityHeaders:
     """Pure ASGI, so a streamed response (the MCP endpoint) passes through without being buffered."""
 
-    def __init__(self, app, *, https: bool) -> None:
+    def __init__(self, app, *, https: bool, indexable: bool = False) -> None:
         self.app = app
-        self._always = ((b"strict-transport-security", HSTS.encode()),) if https else ()
+        hsts = ((b"strict-transport-security", HSTS.encode()),) if https else ()
+        self._always = hsts + (() if indexable else _NOT_INDEXABLE)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":

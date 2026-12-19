@@ -54,7 +54,13 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp
@@ -441,6 +447,22 @@ def _unauthenticated(base: str, request: Request | None = None) -> Response:
     return JSONResponse({"error": "Not authenticated"}, status_code=401, headers=headers)
 
 
+# A deployment is usually one organisation's private server: no crawler has a reason to fetch any of it.
+ROBOTS_TXT_PRIVATE = "User-agent: *\nDisallow: /\n"
+
+# A deployment that opted in to indexing: its pages may be crawled, but not the machine endpoints or
+# the sign-in and admin screens, which carry nothing worth a search result.
+ROBOTS_TXT_INDEXABLE = "User-agent: *\nDisallow: /mcp\nDisallow: /oauth/\nDisallow: /admin\n"
+
+
+def search_indexing_allowed() -> bool:
+    """Whether the operator opted this deployment in to search and AI-crawler indexing.
+
+    Off by default: most deployments are private, and a public one is the exception that says so.
+    Read once when the app is built, like `PUBLIC_BASE_URL`, so a change takes a restart."""
+    return os.environ.get("AGAMI_SEARCH_INDEXING", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 # Only the OAuth-discovery endpoints are reachable unauthenticated (the client probes them before
 # it has a token). Scoped to these exact prefixes — NOT a blanket `/.well-known/` skip — so the
 # open surface is exactly the routes we serve, not "anything starting with /.well-known/".
@@ -464,10 +486,10 @@ _OAUTH_PATHS = (
 
 def _is_public_path(path: str) -> bool:
     """True for the surface reachable without an MCP bearer token: the OAuth discovery routes + flow
-    endpoints, the static brand assets, the root landing, its favicon, and the `/admin/*` pages. Discovery and
-    static use boundary matching (they have suffix/sub-path routes, and a bare `startswith` would let
-    `/.well-known/oauth-protected-resource-x` or `/static-x` slip through); the OAuth + admin
-    endpoints are matched *exactly* (only those exact paths are routed), so a future
+    endpoints, the static brand assets, the root landing, its favicon, `robots.txt`, and the `/admin/*`
+    pages. Discovery and static use boundary matching (they have suffix/sub-path routes, and a bare
+    `startswith` would let `/.well-known/oauth-protected-resource-x` or `/static-x` slip through);
+    the OAuth + admin endpoints are matched *exactly* (only those exact paths are routed), so a future
     `/oauth/token/...` or `/admin/...` route can't inherit public access by accident.
 
     Static + admin are "public" only at the *bearer* layer: assets are genuinely public, and the
@@ -477,7 +499,7 @@ def _is_public_path(path: str) -> bool:
         return True
     if path == "/static" or path.startswith("/static/"):
         return True
-    if path == "/" or path == "/favicon.ico":
+    if path in ("/", "/favicon.ico", "/robots.txt"):
         return True
     return path in _OAUTH_PATHS or path in admin.ADMIN_PATHS or path in onboarding.PUBLIC_PATHS
 
@@ -1095,6 +1117,7 @@ def create_app(
             "PUBLIC_BASE_URL must be https:// (OAuth + the Secure admin cookie need TLS). "
             "http://localhost is the one exception, for local development."
         )
+    indexable = search_indexing_allowed()
     bootstrap_paths()
     adapters = adapters or default_adapters()
     auth_provider = adapters.auth_provider
@@ -1280,9 +1303,20 @@ def create_app(
         deployment that redirects `/` elsewhere leaves this the only path left to ask on."""
         return FileResponse(_FAVICON_FILE, media_type="image/png")
 
+    robots_txt = ROBOTS_TXT_INDEXABLE if indexable else ROBOTS_TXT_PRIVATE
+
+    async def _robots(request: Request) -> Response:
+        """Tell crawlers, search engines and AI crawlers alike, what they may fetch here.
+
+        Public because the bearer gate answers an unknown path with a 401, and the robots standard
+        (RFC 9309) reads a 4xx on `robots.txt` as "no restrictions": gated, the file would allow the
+        very crawling it exists to refuse."""
+        return PlainTextResponse(robots_txt)
+
     routes = [
         Route("/", _root, methods=["GET"]),
         Route("/favicon.ico", _favicon, methods=["GET"]),
+        Route("/robots.txt", _robots, methods=["GET"]),
         Route("/.well-known/oauth-protected-resource", _protected_resource),
         Route("/.well-known/oauth-protected-resource/{rest:path}", _protected_resource),
         Route("/.well-known/oauth-authorization-server", _auth_server),
@@ -1308,6 +1342,7 @@ def create_app(
         middleware=middleware,
         lifespan=lifespan,
         https=base.startswith("https://"),
+        indexable=indexable,
     )
 
 
@@ -1321,12 +1356,15 @@ class _SecuredStarlette(Starlette):
     answers with, and any route added later, carry the headers the same way.
     See `security_headers` for what each header is for."""
 
-    def __init__(self, *args: Any, https: bool, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, https: bool, indexable: bool = False, **kwargs: Any) -> None:
         self._https = https
+        self._indexable = indexable
         super().__init__(*args, **kwargs)
 
     def build_middleware_stack(self) -> ASGIApp:
-        return SecurityHeaders(super().build_middleware_stack(), https=self._https)
+        return SecurityHeaders(
+            super().build_middleware_stack(), https=self._https, indexable=self._indexable
+        )
 
 
 def build_app() -> Starlette:
