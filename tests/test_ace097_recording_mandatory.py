@@ -497,7 +497,11 @@ def test_the_transport_no_longer_swallows_it_either(env, monkeypatch):
     assert result["isError"] is True, (
         "the tool call returned an answer with its audit row lost — a swallow is back"
     )
-    assert "unreachable" in result["content"][0]["text"]
+    # The caller is told it was the record that failed, in our words. The sink's own message is the
+    # operator's: the SDK relays an escaping exception's text verbatim, so it must never be on it.
+    text = result["content"][0]["text"]
+    assert tools.AUDIT_WRITE_FAILED_MESSAGE in text
+    assert "tool_calls" not in text
 
 
 def test_locally_the_tool_call_recorder_is_still_best_effort(env, monkeypatch, caplog):

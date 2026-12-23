@@ -246,9 +246,15 @@ def test_hosted_refusal_stderr_is_a_single_clean_json_object(tmp_path):
     runs above the model pass, so the child refused `audit_unavailable` and this test's subject
     became unreachable. Isolating the cause is what keeps it testing what it says — the sibling
     in-process tests above call `_model_safety` directly and never met the new gate, which is why
-    only this one moved.
+    only this one moved. Migrated, not merely created, for the same reason: the audit gate also
+    refuses a store that opens but has no tables to record into.
     """
+    from store import Store
+
     app_db = tmp_path / "app.db"
+    store = Store.connect(f"sqlite://{app_db}")
+    store.run_migrations()
+    store.close()
     env = {
         **os.environ,
         "AGAMI_DB_URL": f"sqlite://{app_db}",
