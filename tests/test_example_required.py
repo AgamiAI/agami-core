@@ -318,38 +318,50 @@ def test_the_activity_view_shows_the_example_on_the_call(served):
     )
 
 
-def test_an_edited_example_keeps_a_curator_authored_id_and_the_claim_stays_valid(served):
-    """The known limit of checking identity rather than content (#376), pinned rather than implied.
-
-    An id derived from an example's own content changes when the example is edited, so a claim naming
-    the old one is refused and the client re-reads — the test above. An id a CURATOR authored is
-    preserved across re-seeds on purpose (`model_store.write_examples`), so editing that example's SQL
-    leaves the old claim valid, and a client that refetched only the schema after `stale_model` never
-    sees the new content. Deliberate for now: the gate asks whether the client looked at the examples,
-    not which version of one it read. Closing it needs a per-fetch receipt, which #376 put out of
-    scope."""
-    deploy, db_url = served
-    deploy([])
+def _seed(db_url: str, examples: list[dict]) -> None:
     store = Store.connect(db_url)
     try:
-        model_store.write_examples(
-            store,
-            "demo",
-            [{"area": "Catalog", "id": "curated1", "question": "q", "sql": "SELECT 1"}],
-            org_id="local",
-        )
-        version_before = _version()
-        model_store.write_examples(
-            store,
-            "demo",
-            [{"area": "Catalog", "id": "curated1", "question": "q", "sql": "SELECT 2"}],
-            org_id="local",
-        )
+        model_store.write_examples(store, "demo", examples, org_id="local")
     finally:
         store.close()
 
-    # The model version is untouched here (the files did not change), so this isolates identity: the
-    # authored id still names an example, and the claim is let through.
+
+CURATED = {"area": "Catalog", "id": "curated1", "question": "q", "sql": "SELECT 1"}
+
+
+@pytest.mark.parametrize("edit", [{"sql": "SELECT 2"}, {"question": "q, reworded"}])
+def test_an_edited_example_with_an_authored_id_no_longer_accepts_the_old_claim(served, edit):
+    """A claim names an example by id alone, so an id must stop naming an example once it is edited
+    (#379). A derived id does that by construction; an authored one used to be kept across re-seeds
+    whatever the content, so a client refused on `stale_model` could refetch only the schema and
+    keep claiming an example it never re-read."""
+    deploy, db_url = served
+    deploy([])
+    _seed(db_url, [CURATED])
+    version_before = _version()
+    with pytest.raises(_Reached):
+        _run(example={"id": "curated1", "use": "followed"})
+
+    edited = {**CURATED, **edit}
+    _seed(db_url, [edited])
+
+    # The model version is untouched here (the files did not change), so this isolates identity.
     assert _version() == version_before
+    refusal = _refused(_run(example={"id": "curated1", "use": "followed"}))
+    assert "no longer exists" in refusal["remediation"]
+    assert _ids() == [model_store.example_id(edited)]
+    with pytest.raises(_Reached):
+        _run(example={"id": _ids()[0], "use": "followed"})
+
+
+def test_an_unedited_example_keeps_its_authored_id_and_its_claim(served):
+    """The fix moves an id only when the content moves: a re-seed, or an edit to anything but the
+    question and the sql, leaves a valid claim valid."""
+    deploy, db_url = served
+    deploy([])
+    _seed(db_url, [CURATED])
+    _seed(db_url, [CURATED])
+    _seed(db_url, [{**CURATED, "status": "confirmed", "notes": "signed off"}])
+    assert _ids() == ["curated1"]
     with pytest.raises(_Reached):
         _run(example={"id": "curated1", "use": "followed"})

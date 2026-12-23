@@ -522,6 +522,8 @@ def write_examples(
 ) -> None:
     """(Re)seed the prompt-example rows for a datasource. Each example is {area, question, sql, …};
     area None ⇒ the cross-subject-area bucket."""
+    # Read before the DELETE: what each authored id has named decides whether it still may.
+    history = _authored_history(store, datasource, org_id)
     store.execute(
         "DELETE FROM prompt_example WHERE org_id = ? AND datasource = ?", (org_id, datasource)
     )
@@ -529,19 +531,33 @@ def write_examples(
     # to one id — and `area` is not in the primary key, so the second INSERT would raise and abort the
     # deploy. First wins, which also keeps the surviving row's `area` stable across re-seeds. It also
     # only serves the area it won under, so an example deliberately filed twice is no longer returned
-    # for the second one. Two examples carrying the *same authored* id skip here too, where they used
-    # to take the deploy down. The rows above were just deleted, so a within-this-call repeat is the
-    # only collision reachable.
+    # for the second one. The rows above were just deleted, so a within-this-call repeat is the only
+    # collision reachable.
     seen: set[str] = set()
+    # Two examples carrying the same authored id: the first owns it and the rest are skipped, before
+    # any id is resolved. Resolved first, the second would read as an edit of the first and be
+    # served under its derived id, and retire the first one's id on the next plain re-seed.
+    seen_authored: set[str] = set()
     for ex in examples:
         # Keep a stable id across re-seeds when the example carries one (so per-example identity
-        # survives a redeploy); derive one from its content when absent.
+        # survives a redeploy), for as long as its content is unchanged; derive one from its content
+        # when absent.
         #
         # Absent means absent, not falsy: an unquoted `id: 0` in YAML parses to an int, and
         # `ex.get("id") or ...` would derive an id for an example that carries one. An empty string
         # is treated as absent, since it names nothing.
         authored = ex.get("id")
-        ex_id = str(authored) if authored is not None and str(authored) != "" else example_id(ex)
+        if authored is not None and str(authored) != "":
+            authored = str(authored)
+            if authored in seen_authored:
+                continue
+            seen_authored.add(authored)
+            ex_id, state = _served_authored_id(authored, ex, history.get(authored))
+            # Recorded even when the example dedups away below: the history must outlive the row.
+            if history.get(authored) != state:
+                _record_authored(store, datasource, org_id, authored, state)
+        else:
+            ex_id = example_id(ex)
         if ex_id in seen:
             continue
         seen.add(ex_id)
@@ -551,6 +567,79 @@ def write_examples(
             (org_id, datasource, ex.get("area"), ex_id, ex.get("question", ""), json.dumps(ex)),
         )
     store.commit()
+
+
+# An authored id's history: the content-derived id of the example it first named, and whether it has
+# been retired because that content changed.
+_AuthoredState = tuple[str, bool]
+
+
+def _authored_history(store: Store, datasource: str, org_id: str) -> dict[str, _AuthoredState]:
+    """Every authored id this datasource's examples have carried, with its `_AuthoredState`.
+
+    Kept in its own table because the served rows are replaced on every seed, and an example removed
+    or deduplicated away would take its history with it. A store seeded before that table existed has
+    only the rows, so an authored id the table has never seen falls back to the live row's: the
+    stored `doc` is the example as written, so its own `id` is the authored one even when the row's
+    is not, and a row served under another id was already retired."""
+    out: dict[str, _AuthoredState] = {
+        r["authored_id"]: (r["content_id"], bool(r["retired"]))
+        for r in store.query(
+            "SELECT authored_id, content_id, retired FROM prompt_example_authored_id "
+            "WHERE org_id = ? AND datasource = ?",
+            (org_id, datasource),
+        )
+    }
+    rows = store.query(
+        "SELECT id, doc FROM prompt_example WHERE org_id = ? AND datasource = ?",
+        (org_id, datasource),
+    )
+    for r in rows:
+        try:
+            doc = json.loads(r["doc"])
+        except (TypeError, ValueError):
+            continue
+        authored = doc.get("id") if isinstance(doc, dict) else None
+        if authored is not None and str(authored) != "":
+            out.setdefault(str(authored), (example_id(doc), r["id"] != str(authored)))
+    return out
+
+
+def _record_authored(
+    store: Store, datasource: str, org_id: str, authored: str, state: _AuthoredState
+) -> None:
+    # Delete-then-insert rather than an upsert: the two engines spell an upsert differently.
+    store.execute(
+        "DELETE FROM prompt_example_authored_id "
+        "WHERE org_id = ? AND datasource = ? AND authored_id = ?",
+        (org_id, datasource, authored),
+    )
+    store.execute(
+        "INSERT INTO prompt_example_authored_id "
+        "(org_id, datasource, authored_id, content_id, retired) VALUES (?, ?, ?, ?, ?)",
+        (org_id, datasource, authored, state[0], int(state[1])),
+    )
+
+
+def _served_authored_id(
+    authored: str, ex: dict[str, Any], state: _AuthoredState | None
+) -> tuple[str, _AuthoredState]:
+    """The id an example carrying `authored` is served under (#379), and the id's history after it.
+
+    `execute_sql` accepts a claim on an example by its id alone, so an id must stop naming an example
+    once its question or sql changes; a derived id does that by construction. An authored one is
+    kept only while it still names the content it was first served with. Once the content moves, the
+    authored id is retired and the example is served under its content-derived id instead, as one
+    with no authored id is, and a client still holding the authored id is refused and re-reads. Never
+    back to the authored id, even on a revert: a client that read an earlier version may still hold
+    it."""
+    content = example_id(ex)
+    if state is None:
+        return authored, (content, False)
+    pinned, retired = state
+    if not retired and pinned == content:
+        return authored, state
+    return content, (pinned, True)
 
 
 def count_examples(store: Store, datasource: str, org_id: str = DEFAULT_ORG) -> int:
