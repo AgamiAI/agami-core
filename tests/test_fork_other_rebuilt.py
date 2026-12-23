@@ -7,6 +7,7 @@ logs during the run lands on it before the failure line, and reached `failure.me
 
 from __future__ import annotations
 
+import json
 import logging
 
 import execute_sql
@@ -50,5 +51,7 @@ def test_the_generic_sentence_alone_is_not_logged_as_unexpected(caplog):
 
 def test_the_authored_codes_are_still_relayed():
     # Codes 2 and 3 carry the operator's remediation, which is this module's own text.
+    # Framed by the served child, so only that line is relayed (#592).
     text = "No warehouse credentials for profile [acme]. Set DATASOURCE_URL…"
-    assert tools._child_failure_message(2, text) == text
+    framed = json.dumps({"failure": {"message": text}})
+    assert tools._child_failure_message(2, f"{_LIBRARY}\n{framed}\n") == text

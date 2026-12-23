@@ -186,11 +186,15 @@ def test_the_childs_own_config_diagnostic_is_relayed() -> None:
     a fixed sentence and the parent rebuilds that sentence from the exit code rather than relaying
     the stream. That case now lives in `test_the_sanitized_band_is_rebuilt_not_relayed` below.
     """
+    def framed(message: str) -> str:
+        # The line the served child writes for an authored failure (#592).
+        return json.dumps({"failure": {"message": message}})
+
     detailed = ("No warehouse credentials for profile [acme]. Set DATASOURCE_URL "
                 "(or DATASOURCE_URL__ACME) in the environment.")
-    assert tools._child_failure_message(2, detailed) == detailed
+    assert tools._child_failure_message(2, framed(detailed)) == detailed
     driver_missing = "pymysql not installed. Run: pip install pymysql"
-    assert tools._child_failure_message(3, driver_missing) == driver_missing
+    assert tools._child_failure_message(3, framed(driver_missing)) == driver_missing
 
 
 @pytest.mark.parametrize("code", [4, 5, 7, 8, 9, 10])
