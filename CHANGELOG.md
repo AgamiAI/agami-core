@@ -19,11 +19,15 @@ below corresponds to one such version.
   `get_datasource_schema` measured its 60,000-character budget before adding the domain context, and
   never measured a `dataset_names` reply at all. It now measures the whole reply against 45,000. An
   overview steps down to a shorter mode as before, and an `area` call still names the area's tables
-  in the shortest one. A table reply first lists joins to tables the
-  call didn't name by table only, then replaces the column names of groups the call didn't open with
+  in the shortest one. A table reply replaces the column names of groups the call didn't open with
   a count, largest first, until it fits. It then says so in `truncated` and `next_action`, with the
   call that returns the rest. Columns sent in full, joins between the named tables, metrics,
   ambiguities and domain rules are never shortened. A reply already under the budget is unchanged.
+- **A schema reply says less twice** (#747). `joins_to_other_tables` now only names the tables a
+  requested one could also join, as `{from, tables}`. It used to carry the keys and cardinality of
+  every one of those joins, which a statement can use only once it has that table's columns, and the
+  call that names the table returns both. A coded value's label is left out of the domain context
+  when it is blank or only repeats the code (`Draft` = Draft); the code itself is always listed.
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the

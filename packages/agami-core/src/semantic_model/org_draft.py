@@ -275,6 +275,18 @@ _MAX_ENUM_VALUES = 10
 _MAX_ENUM_COLS = 25
 
 
+def _coded_value(code: str, label: "str | None") -> str:
+    """One legend entry: the code, and its label only when the label says more than the code does.
+
+    Introspection seeds blank labels and many catalogs label `Draft` as `Draft`, so most entries said
+    everything twice. The code is always kept, because it is the value a filter has to match."""
+    def plain(s: str) -> str:
+        return re.sub(r"[\s_]+", " ", s).strip().casefold()
+
+    label = str(label or "").strip()
+    return f"`{code}` = {label}" if label and plain(label) != plain(str(code)) else f"`{code}`"
+
+
 def _key_terminology(lines: list[str], org: "Datasource", areas: list,
                      include_curated: bool = True,
                      tables: "frozenset[str] | None" = None) -> None:
@@ -317,7 +329,7 @@ def _key_terminology(lines: list[str], org: "Datasource", areas: list,
                 if not cf or getattr(c, "review_state", "approved") == "rejected":
                     continue
                 items = list(cf.items())
-                shown = "; ".join(f"`{k}` = {v}" for k, v in items[:_MAX_ENUM_VALUES])
+                shown = "; ".join(_coded_value(k, v) for k, v in items[:_MAX_ENUM_VALUES])
                 if len(items) > _MAX_ENUM_VALUES:
                     shown += "; …"
                 enum_lines.append(f"- **{t.name}.{c.name}** — {shown}")

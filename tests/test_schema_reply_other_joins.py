@@ -1,8 +1,7 @@
-"""A table reply sends joins to tables the caller didn't request compactly (#477).
+"""A table reply lists the tables a requested one could also join by name only (#477, #747).
 
-Those edges were most of a `dataset_names` reply. Each becomes one entry per (other table,
-requested table, cardinality) with its keys as `"requested_col=other_col"`, so a statement that
-reaches a further table still knows how to join it. Synthetic, generic names only.
+How to join them was most of a `dataset_names` reply on a hub table. The call that names one of them
+returns the join with its columns. Synthetic, generic names only.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ SCHEMAS = {"orders": "public", "customers": "public"}
 
 
 def _split(edges):
-    return tools._compact_other_joins(edges, REQ, SCHEMAS)
+    return tools._split_other_joins(edges, REQ, SCHEMAS)
 
 
 def test_a_join_between_two_requested_tables_stays_in_full():
@@ -48,51 +47,33 @@ def test_a_join_between_two_requested_tables_stays_in_full():
     assert kept == [edge] and other == []
 
 
-def test_joins_to_one_other_table_become_one_entry_with_every_key():
+def test_another_table_is_listed_once_however_many_joins_lead_to_it():
+    merged = {k: v for k, v in _edge("orders", "dates", None, None).items() if "column" not in k}
+    merged["column_pairs"] = [["ordered_on", "date_key"], ["shipped_on", "date_key"]]
+    cond = "orders.due = dates.date_key AND dates.current_flag = 'Y'"
     kept, other = _split(
         [
             _edge("orders", "dates", "ordered_on", "date_key"),
-            _edge("orders", "dates", column_pairs=None, fc="shipped_on", tc="date_key"),
+            merged,
+            _edge("orders", "dates", "due", "date_key", on=cond),
         ]
     )
     assert kept == []
+    assert other == [{"from": "orders", "tables": ["dates"]}]
+
+
+def test_each_requested_table_lists_its_own_from_either_end_of_the_join():
+    _, other = _split(
+        [
+            _edge("lines", "orders", "order_id", "id"),
+            _edge("orders", "dates", "ordered_on", "date_key"),
+            _edge("customers", "dates", "joined_on", "date_key"),
+        ]
+    )
     assert other == [
-        {
-            "table": "dates",
-            "from": "orders",
-            "relationship": "many_to_one",
-            "keys": ["ordered_on=date_key", "shipped_on=date_key"],
-        }
+        {"from": "orders", "tables": ["lines", "dates"]},
+        {"from": "customers", "tables": ["dates"]},
     ]
-
-
-def test_merged_column_pairs_are_all_kept():
-    merged = {k: v for k, v in _edge("orders", "dates", None, None).items() if "column" not in k}
-    merged["column_pairs"] = [["ordered_on", "date_key"], ["shipped_on", "date_key"]]
-    _, other = _split([merged])
-    assert other[0]["keys"] == ["ordered_on=date_key", "shipped_on=date_key"]
-
-
-def test_an_edge_pointing_at_a_requested_table_reads_from_its_side():
-    """`lines -> orders` is many-to-one from lines; from orders it fans out, which is what a join
-    from orders would do to the row count."""
-    _, other = _split([_edge("lines", "orders", "order_id", "id")])
-    assert other == [
-        {
-            "table": "lines",
-            "from": "orders",
-            "relationship": "one_to_many",
-            "keys": ["id=order_id"],
-            # `lines LEFT JOIN orders` read from orders keeps every line: a RIGHT join (#484 review).
-            "join_type": "RIGHT",
-        }
-    ]
-
-
-def test_a_join_with_its_own_condition_keeps_it_verbatim():
-    cond = "orders.rep_key = reps.rep_natural_key AND reps.current_flag = 'Y'"
-    _, other = _split([_edge("orders", "reps", "rep_key", "rep_natural_key", on=cond)])
-    assert other[0]["on"] == [cond] and "keys" not in other[0]
 
 
 def test_a_join_that_runs_elsewhere_is_left_whole():
@@ -101,16 +82,17 @@ def test_a_join_that_runs_elsewhere_is_left_whole():
     assert kept == [edge] and other == []
 
 
-def test_schema_and_join_type_appear_only_when_they_differ():
+def test_a_table_in_another_schema_is_listed_by_the_name_that_opens_it():
     _, other = _split(
         [
             _edge("orders", "dates", "a", "k"),
-            _edge("orders", "regions", "b", "k", to_schema="ref", join_type="INNER"),
+            _edge("orders", "regions", "b", "k", to_schema="ref"),
+            _edge("orders", "ref.places", "c", "k", to_schema="ref"),
+            _edge("archive.notes", "orders", "order_id", "id", from_schema="archive"),
         ]
     )
-    plain, odd = other
-    assert "schema" not in plain and "join_type" not in plain
-    assert odd["schema"] == "ref" and odd["join_type"] == "INNER"
+    (listed,) = other
+    assert listed["tables"] == ["dates", "ref.regions", "ref.places", "archive.notes"]
 
 
 def test_the_shared_contract_declares_it():

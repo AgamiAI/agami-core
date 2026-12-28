@@ -119,30 +119,38 @@ def test_the_budget_leaves_room_under_the_size_clients_cut_at():
 def test_a_reply_that_fits_is_not_shortened(model):
     reply = json.loads(_raw(dataset_names=["hub", "near"]))
     assert "truncated" not in reply and "next_action" not in reply
-    assert {j["table"] for j in reply["joins_to_other_tables"]} == set(FAR)
-    assert all("keys" in j for j in reply["joins_to_other_tables"])
     assert reply["tables"]["hub"]["column_groups"]["large"]["columns"] == GROUPS["large"]
 
 
-def test_joins_nobody_asked_for_go_first_and_keep_their_names(model, monkeypatch):
-    whole = _raw(dataset_names=["hub", "near"])
-    _budget(monkeypatch, len(whole) - 1)
-    sent = _raw(dataset_names=["hub", "near"])
-    short, full = json.loads(sent), json.loads(whole)
-    assert len(sent) < len(whole)
-    (listed,) = short["joins_to_other_tables"]
+def test_joins_nobody_asked_for_are_names_that_open_them(model):
+    """What the list leaves out, the call it points to brings back."""
+    reply = json.loads(_raw(dataset_names=["hub", "near"]))
+    (listed,) = reply["joins_to_other_tables"]
     assert listed["from"] == "hub"
     assert set(listed["tables"]) == {*FAR[:-1], f"archive.{FAR[-1]}"}
-    assert short["truncated"] is True and "`dataset_names`" in short["next_action"]
-    # Nothing else moved, and what a wrong answer would come from is all still there.
-    for key in ("tables", "relationships", "metrics", "domain_context", "model_version"):
+    for name in listed["tables"]:
+        opened = json.loads(_raw(dataset_names=["hub", name]))
+        (join,) = opened["relationships"]
+        assert (join["from_column"], join["to_column"]) == ("hub_id", "id")
+        assert join["relationship"] == "many_to_one"
+        assert "unknown_dataset_names" not in opened
+
+
+def test_shortening_moves_nothing_an_answer_rests_on(model, monkeypatch):
+    whole = _raw(dataset_names=["hub", "near"])
+    _budget(monkeypatch, len(whole) - 1)
+    short, full = json.loads(_raw(dataset_names=["hub", "near"])), json.loads(whole)
+    assert short["truncated"] is True and "`column_groups`" in short["next_action"]
+    for key in ("relationships", "joins_to_other_tables", "metrics", "domain_context",
+                "model_version"):
         assert short[key] == full[key]
+    for name in ("hub", "near"):
+        assert short["tables"][name]["columns"] == full["tables"][name]["columns"]
     DatasourceSchemaResult.model_validate(short)
 
 
-def test_then_the_largest_unopened_group_gives_up_its_names(model, monkeypatch):
+def test_the_largest_unopened_group_gives_up_its_names(model, monkeypatch):
     _budget(monkeypatch, len(_raw(dataset_names=["hub"])) - 1)
-    _budget(monkeypatch, len(_raw(dataset_names=["hub"])) - 800)
     sent = _raw(dataset_names=["hub"])
     reply = json.loads(sent)
     groups = reply["tables"]["hub"]["column_groups"]
@@ -198,13 +206,6 @@ def test_two_areas_of_one_name_are_both_listed(model, monkeypatch):
     short = json.loads(_raw(area="sales", mode="full"))
     assert short["mode"] == "index" and len(short["subject_areas"]) == 2
     assert all("hub" in {t["name"] for t in a["tables"]} for a in short["subject_areas"])
-
-
-def test_a_join_already_naming_its_schema_is_not_given_it_twice():
-    joins = [{"table": "archive.notes", "schema": "archive", "from": "hub"}]
-    reply = {"joins_to_other_tables": joins, "tables": {}}
-    tools._shorten_table_reply(reply, lambda _reply: False)
-    assert reply["joins_to_other_tables"] == [{"from": "hub", "tables": ["archive.notes"]}]
 
 
 def test_the_unknown_metric_report_is_measured_and_kept(model, monkeypatch):

@@ -143,8 +143,8 @@ _SHARED_INSTRUCTIONS = (
     "Flow: (1) list_datasources, then get_datasource_schema for the datasource the question "
     "touches (it sizes itself — pass `area` or `dataset_names` to SCOPE it, `query` to rank "
     "metrics; a `dataset_names` call also returns those tables' joins and metrics, so it is what "
-    "you need to write the SQL; joins to tables you didn't name come in brief under "
-    "`joins_to_other_tables`, so name every table you will query). (2) Examples-first — call get_prompt_examples with the user's "
+    "you need to write the SQL; `joins_to_other_tables` only lists the names of tables you could also "
+    "join, so name every table you will query). (2) Examples-first — call get_prompt_examples with the user's "
     "question as `query` and mirror the closest match; use metric `calculation`/`binding` "
     "verbatim. (3) execute_sql (the safety pass runs inside it; "
     "a table's declared `default_filters` are NOT applied — write one into the SQL yourself if "
@@ -1841,107 +1841,66 @@ def _table_contexts(org, table_names: list[str], L, index=None) -> dict[str, Any
     return {"tables": contexts, "relationships": L._merge_lean_pairs(relationships)}
 
 
-_FLIP = {"many_to_one": "one_to_many", "one_to_many": "many_to_one"}
-# Which side an outer join keeps follows the endpoints: `a LEFT JOIN b` read from b is `b RIGHT JOIN a`.
-_FLIP_JOIN = {"LEFT": "RIGHT", "RIGHT": "LEFT"}
-
-
-def _compact_other_joins(
+def _split_other_joins(
     relationships: list[dict[str, Any]], requested: set[str], schemas: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split a table reply's joins (#477): edges between two requested tables stay in full; an edge
-    to a table the caller didn't request becomes one compact entry per (table, requested table,
-    cardinality), listing its keys as `"requested_col=other_col"`.
+    """Split a table reply's joins (#477, #747): edges between two requested tables stay in full; the
+    tables a requested one could also join are listed by name, as `{from, tables}`.
 
-    Those edges were most of a table reply, and a caller's SQL almost always uses only the tables it
-    asked for. The compact entry still says how to join, so the rare statement that reaches a
-    further table needs no second call. Cardinality is stated from the requested table's side,
-    because that is the side a join would multiply. An edge with its own `on` condition (a join on a
-    natural key that also filters to the current version) keeps that condition verbatim under `on`.
-    Only a non-default `executable` stays in `relationships`: it says the join runs elsewhere."""
+    How to join a table nobody asked for was thousands of characters on a hub table (`user`), and the
+    statement needs that table's columns as well: the call that names it returns both. Two kinds of
+    edge stay whole: one with a non-default `executable`, which says the join runs elsewhere, and one
+    whose own end a bare `from` could not identify."""
     from semantic_model.models import table_key
 
     returned_keys = {table_key(n, sch) for n, sch in schemas.items()}
     kept: list[dict[str, Any]] = []
-    grouped: dict[tuple, dict[str, list[str]]] = {}
+    others: dict[str, list[str]] = {}
     for r in relationships:
         frm, to = r.get("from_table"), r.get("to_table")
         # Bare names: an edge may still be written `schema.table`, and a qualified name that missed
-        # here would compact a join between two requested tables, or read it from the wrong side.
+        # here would list a join between two requested tables, or read it from the wrong side.
         frm_in = _bare_name(frm or "") in requested or frm in requested
         to_in = _bare_name(to or "") in requested or to in requested
-        # Only a nonblank `on` is a condition join, as the model reads it; `on: ""` beside keys is not.
-        cond = (r.get("on") or "").strip()
         if (frm_in and to_in) or "executable" in r:
             kept.append(r)
             continue
-        forward = frm_in
-        near, far = (frm, to) if forward else (to, frm)
+        near, far = (frm, to) if frm_in else (to, frm)
+        near_schema, far_schema = r.get("from_schema"), r.get("to_schema")
+        if not frm_in:
+            near_schema, far_schema = far_schema, near_schema
         # Edges are gathered by bare name, so one may start from a same-named table in another
-        # schema. Compacted, it would read as a join from the table this reply returned: keep it whole.
+        # schema. Listed, it would read as a join from the table this reply returned: keep it whole.
         # So does one whose schema no returned table confirms, including a returned table with no
-        # schema of its own: compacted, `from: orders` would lose the schema the edge declares.
-        near_schema = r.get("from_schema") if forward else r.get("to_schema")
+        # schema of its own: listed, `from: orders` would lose the schema the edge declares.
         if near_schema and table_key(near or "", near_schema) not in returned_keys:
             kept.append(r)
             continue
-        # Two returned tables share the near name (`public.orders` and `archive.orders`): a compact
-        # `from: orders` could not say which one the join leaves from, so the edge stays whole.
+        # Two returned tables share the near name (`public.orders` and `archive.orders`): `from:
+        # orders` could not say which one the join leaves from, so the edge stays whole.
         near_bare = _bare_name(near or "").lower()
         if sum(1 for _, bare in returned_keys if bare == near_bare) > 1:
             kept.append(r)
             continue
-        rel, join_type = r.get("relationship"), r.get("join_type")
-        if not forward:
-            rel = _FLIP.get(rel, rel)
-            join_type = _FLIP_JOIN.get((join_type or "LEFT").upper(), join_type)
-        far_schema = r.get("to_schema") if forward else r.get("from_schema")
-        # A condition join and a key join to the same table are separate entries, so a reader never
-        # wonders whether `keys` and `on` are alternatives or meant together.
-        key = (far, near, rel, join_type, far_schema, bool(cond))
-        slot = grouped.setdefault(key, {"keys": [], "on": []})
-        if cond:
-            slot["on"].append(r["on"])
-            continue
-        pairs = r.get("column_pairs") or [[r.get("from_column"), r.get("to_column")]]
-        slot["keys"].extend(f"{a}={b}" if forward else f"{b}={a}" for a, b in pairs)
-    compact: list[dict[str, Any]] = []
-    for (far, near, rel, join_type, far_schema, _), slot in grouped.items():
-        item: dict[str, Any] = {"table": far, "from": near, "relationship": rel}
-        item.update({k: v for k, v in slot.items() if v})
-        if far_schema and far_schema != schemas.get(near, schemas.get(_bare_name(near or ""))):
-            item["schema"] = far_schema
-        if join_type and join_type.upper() != "LEFT":
-            item["join_type"] = join_type
-        compact.append(item)
-    return kept, compact
+        # The spelling `dataset_names` resolves: an edge may already be written `schema.table`.
+        if (far_schema and "." not in far
+                and far_schema != schemas.get(near, schemas.get(_bare_name(near or "")))):
+            far = f"{far_schema}.{far}"
+        if far not in others.setdefault(near, []):
+            others[near].append(far)
+    return kept, [{"from": n, "tables": t} for n, t in others.items()]
 
 
 def _shorten_table_reply(result: dict[str, Any], fits: "Callable[[dict[str, Any]], bool]") -> None:
-    """Bring a table reply that would not arrive under the budget, least-needed detail first (#747).
+    """Bring a table reply that would not arrive under the budget (#747).
 
-    Two things go, each leaving the call that brings it back:
-    1. How to join tables the caller didn't name; their names stay. A hub table (`user`) carries
-       hundreds of these, and a statement reads only tables that were named.
-    2. The column names of groups this reply doesn't open, largest group first and only until the
-       reply fits; each keeps its description and a count.
+    Only the column names of groups this reply doesn't open go, largest group first and only until
+    the reply fits. Each group keeps its description and a count, and the notice names the call that
+    brings the names back.
     Never shortened: columns sent in full, joins between the named tables, metrics, ambiguities and
     domain rules. Losing one of those changes an answer without anyone seeing it."""
     if fits(result):
         return
-    shortened = []
-    joins = result.get("joins_to_other_tables")
-    if joins:
-        names: dict[str, list[str]] = {}
-        for j in joins:
-            # An edge may already be written `schema.table` beside its schema.
-            qualify = j.get("schema") and "." not in j["table"]
-            far = f"{j['schema']}.{j['table']}" if qualify else j["table"]
-            if far not in names.setdefault(j["from"], []):
-                names[j["from"]].append(far)
-        result["joins_to_other_tables"] = [{"from": n, "tables": t} for n, t in names.items()]
-        shortened.append("`joins_to_other_tables` lists table names only: to join one, call again "
-                         "with it in `dataset_names` beside the table it joins.")
     closed = []
     for tinfo in result["tables"].values():
         if isinstance(tinfo, dict) and tinfo.get("column_groups"):
@@ -1956,12 +1915,11 @@ def _shorten_table_reply(result: dict[str, Any], fits: "Callable[[dict[str, Any]
         g["column_count"] = len(g.pop("columns"))
         counted = True
     if counted:
-        shortened.append("A column group with a `column_count` has columns not named here: open it "
-                         "with `column_groups` before using one, and never guess a name.")
-    if shortened:
         result["truncated"] = True
         result["next_action"] = (
-            "Response was shortened to fit the context budget. " + " ".join(shortened)
+            "Response was shortened to fit the context budget. A column group with a `column_count` "
+            "has columns not named here: open it with `column_groups` before using one, and never "
+            "guess a name."
             + (" Naming fewer tables per call returns more detail." if len(result["tables"]) > 1 else ""))
 
 
@@ -3087,7 +3045,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 _note_miss("table", n, searched, hinted=hinted)
         requested = {_bare_name(n) for n in ctx["tables"]} | set(ctx["tables"])
         schemas = {n: t.get("schema") for n, t in ctx["tables"].items() if isinstance(t, dict)}
-        kept_joins, other_joins = _compact_other_joins(ctx["relationships"], requested, schemas)
+        kept_joins, other_joins = _split_other_joins(ctx["relationships"], requested, schemas)
         result: dict[str, Any] = {
             "datasource": profile,
             "organization": org.description or None,
@@ -3097,11 +3055,10 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
             # The two blocks this call used to compute and throw away. Without them the call whose
             # whole purpose is per-table detail returned columns and no way to join them — while
             # this tool's own description promised both. `relationships` carries every edge
-            # between two requested tables in full; edges to other tables travel compactly under
-            # `joins_to_other_tables` (#477). `metrics` is re-projected
+            # between two requested tables in full; tables they could also join are listed by name
+            # under `joins_to_other_tables` (#477, #747). `metrics` is re-projected
             # through `_metric_full` rather than shipped raw, because the loader's dump carries the
             # whole per-dialect `bindings` dict and this surface sends one engine's binding.
-            # Joins to tables the caller didn't request travel compactly (#477).
             "relationships": kept_joins,
             "metrics": [_metric_full(metrics[n][0], metrics[n][1], engine, n) for n in selected],
             **_metric_index_fields(metrics),

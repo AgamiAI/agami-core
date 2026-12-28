@@ -211,10 +211,9 @@ class DatasourceSchemaResult(_Contract):
     # Kept loose — these come straight from the loader and carry many provenance fields.
     tables: dict[str, Any] | None = None
     relationships: list[dict[str, Any]] | None = None
-    # Joins from a requested table to one the caller didn't request (#477): one
-    # `{table, from, relationship, keys: ["from_col=table_col", ...], schema?, join_type?}` per
-    # pair of tables. Absent when there are none. In a reply shortened to fit (`truncated`), one
-    # `{from, tables: [name, ...]}` per requested table instead (#747).
+    # Tables a requested one could also join, by name only (#477, #747): one `{from, tables: [name,
+    # ...]}` per requested table. Naming one in `dataset_names` beside it returns how to join them.
+    # Absent when there are none.
     joins_to_other_tables: list[dict[str, Any]] | None = None
     # The datasource.md narrative, derived model summary and USER_MEMORY.md preferences, as one
     # Markdown string (#477). It used to follow the JSON object as text. Absent when there is none.

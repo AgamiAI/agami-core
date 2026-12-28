@@ -123,6 +123,22 @@ def test_key_terminology_seeded_from_glossary_and_enums(tmp_path):
     assert "only you can fill this in" not in md             # bare placeholder is gone
 
 
+def test_a_code_label_is_shown_only_when_it_says_more_than_the_code(tmp_path):
+    """Most catalogs label `Draft` as `Draft`, and introspection seeds blank labels (#747)."""
+    from semantic_model import org_draft
+    from semantic_model.loader import load_datasource
+    _model(tmp_path)
+    p = tmp_path / "subject_areas" / "s" / "tables" / "orders.yaml"
+    doc = yaml.safe_load(p.read_text())
+    doc["columns"].append({"name": "status", "type": "string", "choice_field": {
+        "Draft": "Draft", "in_review": "In review", "X": "", "S": "Shipped", "1": "1 - High",
+        "-1": "1", "+": "-"}})
+    p.write_text(yaml.safe_dump(doc, sort_keys=False))
+    md = org_draft.draft_datasource_md(load_datasource(tmp_path))
+    assert ("- **orders.status** — `Draft`; `in_review`; `X`; `S` = Shipped; `1` = 1 - High; "
+            "`-1` = 1; `+` = -") in md
+
+
 def test_set_key_terminology_merges_then_replaces(tmp_path):
     from semantic_model import curate
     from semantic_model.loader import load_datasource

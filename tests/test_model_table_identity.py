@@ -310,9 +310,9 @@ def test_a_join_from_a_name_two_returned_tables_share_stays_whole():
     edge = {"from_table": "orders", "from_schema": "public", "from_column": "customer_id",
             "to_table": "customers", "to_schema": "public", "to_column": "id",
             "relationship": "many_to_one"}
-    kept, compact = tools._compact_other_joins(
+    kept, listed = tools._split_other_joins(
         [edge], {"orders"}, {"public.orders": "public", "archive.orders": "archive"})
-    assert kept == [edge] and compact == []
+    assert kept == [edge] and listed == []
 
 
 def test_an_area_referencing_a_table_without_a_schema_reaches_every_copy():

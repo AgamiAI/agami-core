@@ -232,15 +232,15 @@ def _edge(from_schema: str | None) -> dict:
 
 
 def test_an_edge_whose_schema_the_returned_table_cannot_confirm_stays_whole():
-    """The returned `orders` has no schema metadata, and the edge says `sales`: compacted, it would
+    """The returned `orders` has no schema metadata, and the edge says `sales`: listed, it would
     read `from: orders` and a caller resolves that in the connection's default schema."""
-    kept, compact = tools._compact_other_joins([_edge("sales")], {"orders"}, {"orders": None})
-    assert kept == [_edge("sales")] and compact == []
+    kept, listed = tools._split_other_joins([_edge("sales")], {"orders"}, {"orders": None})
+    assert kept == [_edge("sales")] and listed == []
 
 
-def test_an_edge_the_returned_tables_schema_confirms_is_compacted():
-    kept, compact = tools._compact_other_joins([_edge("Sales")], {"orders"}, {"orders": "sales"})
-    assert kept == [] and compact[0]["table"] == "customers"
+def test_an_edge_the_returned_tables_schema_confirms_is_listed():
+    kept, listed = tools._split_other_joins([_edge("Sales")], {"orders"}, {"orders": "sales"})
+    assert kept == [] and listed == [{"from": "orders", "tables": ["customers"]}]
 
 
 def test_column_scope_reads_the_columns_of_the_case_it_names():

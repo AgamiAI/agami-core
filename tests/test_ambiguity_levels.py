@@ -242,14 +242,14 @@ def test_a_schema_qualified_edge_is_matched_by_its_bare_name():
         "to_column": "id",
         "relationship": "many_to_one",
     }
-    kept, other = tools._compact_other_joins([both], {"orders", "customers"}, {})
+    kept, other = tools._split_other_joins([both], {"orders", "customers"}, {})
     assert kept == [both] and other == [], "a join between two requested tables stays whole"
     one_side = {**both, "to_table": "users"}
-    _, other = tools._compact_other_joins([one_side], {"orders"}, {})
-    assert other[0]["table"] == "users" and other[0]["relationship"] == "many_to_one"
+    _, other = tools._split_other_joins([one_side], {"orders"}, {})
+    assert other == [{"from": "public.orders", "tables": ["users"]}]
 
 
-def test_condition_and_key_joins_to_one_table_stay_separate_and_read_from_the_named_side():
+def test_every_join_to_a_table_is_whole_once_it_is_requested_too():
     cond = "reps.rep_natural_key = orders.rep_key AND reps.current_flag = 'Y'"
     edges = [
         {
@@ -261,10 +261,10 @@ def test_condition_and_key_joins_to_one_table_stay_separate_and_read_from_the_na
         },
         {"from_table": "reps", "to_table": "orders", "on": cond, "relationship": "many_to_one"},
     ]
-    _, other = tools._compact_other_joins(edges, {"orders"}, {})
-    keyed, conditioned = other
-    assert keyed["keys"] == ["rep_key=rep_key"] and "on" not in keyed
-    assert conditioned["on"] == [cond] and conditioned["relationship"] == "one_to_many"
+    _, other = tools._split_other_joins(edges, {"orders"}, {})
+    assert other == [{"from": "orders", "tables": ["reps"]}]
+    kept, other = tools._split_other_joins(edges, {"orders", "reps"}, {})
+    assert kept == edges and other == []
 
 
 # --- Copilot review on #484 ---------------------------------------------------------------------
@@ -306,22 +306,6 @@ def test_an_entry_tied_to_an_excluded_column_or_a_rejected_metric_is_dropped(tmp
     mf.write_text(yaml.safe_dump(doc))
     assert [a.name for a in load_datasource(root).ambiguities] == ["kept"]
     assert len(load_datasource(root, include_rejected=True).ambiguities) == 3
-
-
-def test_a_reversed_join_keeps_which_side_the_outer_join_preserves():
-    """`lines LEFT JOIN orders` keeps every line; read from orders it is `orders RIGHT JOIN lines`."""
-    left = {
-        "from_table": "lines",
-        "to_table": "orders",
-        "from_column": "order_id",
-        "to_column": "id",
-        "relationship": "many_to_one",
-        "join_type": "LEFT",
-    }
-    (entry,) = tools._compact_other_joins([left], {"orders"}, {})[1]
-    assert entry["join_type"] == "RIGHT" and entry["relationship"] == "one_to_many"
-    (entry,) = tools._compact_other_joins([{**left, "join_type": "RIGHT"}], {"orders"}, {})[1]
-    assert "join_type" not in entry, "RIGHT read from the other side is the default LEFT"
 
 
 def test_an_entry_on_mixed_case_names_opens_and_validates(tmp_path, monkeypatch):
@@ -475,24 +459,11 @@ def test_a_join_from_a_same_named_table_in_another_schema_stays_whole():
         "to_column": "order_id",
         "relationship": "one_to_many",
     }
-    kept, other = tools._compact_other_joins([edge], {"orders"}, {"orders": "public"})
+    kept, other = tools._split_other_joins([edge], {"orders"}, {"orders": "public"})
     assert kept == [edge] and other == []
 
 
 # --- Copilot's fourth review on #484 ------------------------------------------------------------
-
-
-def test_an_empty_condition_beside_keys_is_a_key_join():
-    edge = {
-        "from_table": "orders",
-        "to_table": "dates",
-        "from_column": "ordered_on",
-        "to_column": "date_key",
-        "on": "",
-        "relationship": "many_to_one",
-    }
-    (entry,) = tools._compact_other_joins([edge], {"orders"}, {})[1]
-    assert entry["keys"] == ["ordered_on=date_key"] and "on" not in entry
 
 
 def _restrict(root, area_file, groups):
