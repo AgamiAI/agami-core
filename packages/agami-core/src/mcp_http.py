@@ -756,6 +756,7 @@ def build_server(
     extra_instructions: str | None = None,
     visibility: Callable[[str], bool] | None = None,
     org_resolver: OrgResolver | None = None,
+    lead_instructions: str | None = None,
 ):
     """A low-level MCP Server whose tool surface IS the given registry — list_tools / call_tool read
     from it, so HTTP advertises exactly what stdio does (no duplicate defs). Defaults to the shared
@@ -764,6 +765,11 @@ def build_server(
     `extra_instructions` is APPENDED to `server_instructions()` (never replaces it) and surfaced to the
     model in the MCP `initialize` result — append-only so a consumer can add guidance but can't drop
     the base protocol's safety directives (e.g. the receipt-reporting rules). None = no-op.
+
+    `lead_instructions` goes IN FRONT of `server_instructions()`, also never replacing it. Some clients
+    keep only the start of a server's instructions (Claude Code keeps the first 4,096 characters), so a
+    consumer whose own rules matter in every conversation needs a way to put them where they survive.
+    Like `extra_instructions` it can add but not remove: the base text follows it whole. None = no-op.
 
     `visibility(tool_name) -> bool` narrows the surface PER REQUEST. None (the default) is exactly
     today's behaviour: the whole registry, listed and callable. It exists because a registry assembled
@@ -826,6 +832,8 @@ def build_server(
     # would let a consumer silently drop a safety directive. Resolved per build_server rather than
     # read off a module constant, so a hosted deployment does not ship the local privacy claim.
     instructions = server_instructions()
+    if lead_instructions:
+        instructions = f"{lead_instructions}\n{instructions}"
     if extra_instructions:
         instructions = f"{instructions}\n{extra_instructions}"
     server = Server(SERVER_NAME, version=server_version(), instructions=instructions)
@@ -1089,6 +1097,7 @@ def create_app(
     extra_tools: dict | None = None,
     adapters: Adapters | None = None,
     extra_instructions: str | None = None,
+    lead_instructions: str | None = None,
 ) -> Starlette:
     """The ASGI app + the composition factory: the `.well-known` discovery routes + the
     streamable-HTTP MCP endpoint at /mcp, behind the auth middleware. Merges `extra_tools` over a
@@ -1101,7 +1110,8 @@ def create_app(
     guarded path that refuses a duplicate name.
 
     `extra_instructions` is APPENDED to the base MCP instructions and surfaced to the model via the
-    MCP `initialize` result (never replaces the base protocol — see `build_server`). None = no-op."""
+    MCP `initialize` result (never replaces the base protocol — see `build_server`). None = no-op.
+    `lead_instructions` goes in front of the base instead, for a client that keeps only the start."""
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
     # Fail fast at construction if PUBLIC_BASE_URL is unset — not per-request inside the middleware
@@ -1172,6 +1182,7 @@ def create_app(
         app=build_server(
             registry,
             extra_instructions=extra_instructions,
+            lead_instructions=lead_instructions,
             visibility=getattr(adapters, "tool_visibility", None),
             org_resolver=adapters.org_resolver,
         ),

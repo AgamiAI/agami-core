@@ -163,10 +163,28 @@ def test_a_consumer_cannot_drop_the_base_protocols_own_directives(monkeypatch, h
     assert "turns 'not checked' back into 'nothing wrong'" in server.instructions
 
 
+@pytest.mark.parametrize("hosted", [False, True])
+def test_lead_instructions_go_first_and_keep_the_base_whole(monkeypatch, hosted):
+    """A client that keeps only the start of the instructions sees the consumer's lead first, and
+    the base protocol still follows in full, with any addendum after it."""
+    for var in ("AGAMI_DB_URL", "APP_DATABASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    if hosted:
+        monkeypatch.setenv("AGAMI_DB_URL", "sqlite:///tmp/seam.db")
+    base = tools.server_instructions()
+    text = mcp_http.build_server(
+        lead_instructions="Lead: say the figure first.", extra_instructions="Extra: last."
+    ).instructions
+    assert text == f"Lead: say the figure first.\n{base}\nExtra: last."
+    assert mcp_http.build_server(lead_instructions=None).instructions == base
+
+
 def test_create_app_serves_the_extra_instructions_to_the_client(base_url):
     # End-to-end: the instructions reach the model via the MCP initialize result — the whole reason
     # the seam exists (a tool description alone never makes the model watch for a trigger).
-    app = mcp_http.create_app(extra_instructions="Extra: call demo_probe when X.")
+    app = mcp_http.create_app(
+        extra_instructions="Extra: call demo_probe when X.", lead_instructions="Lead: first."
+    )
     with TestClient(app) as c:  # `with` runs the lifespan — without it the session manager is dead
         r = c.post(
             "/mcp",
@@ -188,6 +206,7 @@ def test_create_app_serves_the_extra_instructions_to_the_client(base_url):
     assert r.status_code == 200
     served = r.json()["result"]["instructions"]
     assert "Extra: call demo_probe when X." in served
+    assert served.startswith("Lead: first.\n")
     assert "Activity log:" in served  # core's own protocol still reaches the client
 
 

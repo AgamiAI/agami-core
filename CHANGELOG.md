@@ -14,6 +14,10 @@ below corresponds to one such version.
 
 ### Added
 
+- **A consumer can put its own instructions first** (#747). `create_app` and `build_server` take
+  `lead_instructions`, served in front of agami-core's own instructions, which still follow in full.
+  Claude Code keeps only the first 4,096 characters of a server's instructions, so rules a consumer
+  appends with `extra_instructions` after agami-core's ~9,000 never reach it there.
 - **A deployed server asks search engines and AI crawlers to stay out, unless told otherwise.** Every
   response carries `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`, and
   `/robots.txt` is served without a token and disallows every path (gated, its 401 would have read to
