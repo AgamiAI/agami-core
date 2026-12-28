@@ -12,6 +12,147 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+### Added
+
+- **A deployed server asks search engines and AI crawlers to stay out, unless told otherwise.** Every
+  response carries `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`, and
+  `/robots.txt` is served without a token and disallows every path (gated, its 401 would have read to
+  crawlers as "no restrictions"). A deployment meant to be found sets `AGAMI_SEARCH_INDEXING=true`:
+  the header goes, and `/robots.txt` keeps crawlers out of only `/mcp`, `/oauth/` and `/admin`. It is
+  a request that well-behaved crawlers honour, not access control; the bearer gate is unchanged.
+- **The plugin follows the Agent Plugins standard**, so hosts and plugin directories other than
+  Claude Code can find it. `plugins/agami/plugin.json` is its Agent Plugins 1.0.0 manifest, and
+  `plugins/agami/.plugin/plugin.json` the earlier Open Plugins one; both carry the same name,
+  version and description as the Claude manifest. A root `marketplace.json` lists the plugin at
+  `./plugins/agami` for readers that start from the repository root. No `mcp.json` ships with it:
+  the plugin starts no MCP server, and the local one stays opt-in through `/agami-serve`.
+- **The plugin is ready to list in Claude's plugin directory.** `plugins/agami/README.md` says what
+  the plugin does, how to install it, and what it runs and reaches, with links to the privacy page
+  and to GitHub issues for support. The plugin has a square icon at `.claude-plugin/icon.png`. The
+  Claude manifest and the Agent Plugins manifest gain the same keywords as the marketplace entries.
+  The display name and listing links stay out of the Claude manifest: Claude Code 2.1.75 and earlier
+  refuse a manifest with keys they don't know, and would load no plugin at all. A test pins the
+  manifest's keys for that reason.
+- **Each release lists agami-core on the official MCP registry** as `ai.agami/agami-core`. A new
+  workflow publishes `server.json` once PyPI serves that version, proving the `ai.agami/` namespace
+  with the agami.ai DNS record. It can also be run by hand to list a version already on PyPI. Its key
+  secret takes either the PEM private key OpenSSL wrote or the 64-hex-character seed.
+- **Agami Public Data has its own entry on the official MCP registry** as `ai.agami/public-data`.
+  It lists the hosted server at `https://public.agami.ai/mcp`, which answers questions over public
+  datasets, starting with US education data. `registry/public-data.server.json` holds the entry: a
+  remote URL only, no package, and its own version. The registry workflow publishes it when run by
+  hand from main with `manifest: public-data`; a release still publishes only `server.json`.
+- **`llms-install.md` walks an AI agent through installing the MCP server** from the repo alone:
+  the `uvx` command for each database's driver extra, the config for Cline, VS Code and other MCP
+  clients, the credentials file, the bundled sample as a zero-setup first run, a first-run check
+  and troubleshooting. The README's install section links to it.
+
+### Changed
+
+- **The privacy page names `/agami-reconcile` beside `/agami-eval`** as the two commands that start
+  the `claude` CLI as a child process, and says that a reconcile run with `--via mcp` gives that
+  child agami's four MCP tools, `execute_sql` included, with no permission prompt.
+
+- **The MCP registry descriptions state the BIRD result.** `server.json` now reads "Governed SQL for
+  AI agents. #2 on BIRD LiveSQLBench Large. Read-only, with a receipt. Runs locally." The Public Data
+  entry says it is built on agami-core and gives the same result.
+- **Both MCP registry entries show the Agami logo.** `server.json` and
+  `registry/public-data.server.json` gain an `icons` entry pointing at the plugin's 1024x1024 PNG
+  on main, so directories that mirror the registry can draw it beside the name. The Public Data
+  entry moves to version 1.0.1 so it can be published again with the icon. It still names no
+  repository. Tests hold both entries to the same icon, check it against the registry's icon
+  schema, and fail if the PNG moves.
+
+- **The README states agami-core's BIRD LiveSQLBench Large result** in plain words (#2 on the Large set,
+  with the date, model and cost) and shows the Glama score and mcpservers.org listing badges.
+
+- **agami-core says "the governance layer between AI and your data", as agami.ai does.** The
+  README, the plugin and marketplace manifests (Claude, Agent Plugins, Open Plugins and the root
+  `marketplace.json`), the package README and the docs say "governance layer" where they said
+  "trust layer". The README tagline drops "Local. Private. Yours.", the "Local and private" point now
+  says what is true of agami-core (it runs in your own tools, and your credentials and data stay on
+  your machine), and the README notes the hosted version at agami.ai and the public data demo.
+  Links to the README's old `#the-trust-layer` section still land on it.
+
+### Fixed
+
+- **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
+  `./` source, but other marketplace readers prepend it and looked for the plugin under
+  `plugins/plugins/agami`.
+
+## [0.10.0] — 2026-12-14
+
+### Added
+
+- **An `agami-core` command starts the local stdio MCP server**, so an MCP registry or client can
+  launch it from the package alone: `uvx --with "agami-core[model,postgres]" agami-core`.
+  `python -m mcp_harness` works as before. The repo also carries the listing manifests for the
+  official MCP registry (`server.json`) and Glama (`glama.json`), and each release attaches an MCPB
+  bundle (`agami-core-<version>.mcpb`) that installs the server as a local extension, which is how
+  it lists on Smithery.
+- **One extra per database driver**: `postgres`, `redshift`, `mysql`, `snowflake`, `bigquery`,
+  `duckdb`, `sqlserver`, `oracle`, `databricks`, `trino`, and an empty `sqlite`. A launcher that
+  builds its environment from a package spec (uvx, a registry client, the bundle) now has a way to
+  get the driver in.
+
+### Changed
+
+- **A missing driver under uvx says to change the launch command.** uvx rebuilds its environment on
+  every launch and ships no pip, so `driver_missing` there now says to add `--with <driver>` (or
+  the matching extra) instead of `pip install`. A uv project or tool environment gets
+  `uv pip install`; every other environment keeps the `pip install` line.
+
+- **Every MCP tool lists a title and states all three safety hints**, `readOnlyHint`,
+  `destructiveHint` and `openWorldHint`, on both the stdio and the HTTP server. Claude's connector
+  directory requires a title and a read or write hint on every tool; ChatGPT's app directory
+  requires all three hints as explicit booleans. The four core tools carry plain titles (for
+  example, "Run read-only SQL") and state `openWorldHint: false`, since each reads only the
+  configured datasource or its semantic model. A tool registered without a title gets its name as
+  a sentence, keeping any capitals in it (`get_SQL_examples` lists as "Get SQL examples"). The
+  title is set on the tool itself (`Tool.title`, where the current spec puts it) and in its
+  annotations, on both servers. A tool that claims nothing now states the spec's defaults
+  (`readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`) instead of stating
+  nothing, which is the caution a client already applied. `register()` and
+  `create_app(extra_tools=...)` take two new opt-in flags, `destructive=False` for a write that
+  only adds and `open_world=False` for a tool confined to the configured datasource, and a
+  `title`. Like `read_only`, each flag must be a bool, and a title must be a string.
+
+  **Breaking for anything reading `tool_annotations` directly.** It used to return `None` for a
+  tool without `read_only`, and a two-key dict (`readOnlyHint`, `destructiveHint`) for one with it.
+  It now always returns all three hints, plus `title` when called with the tool's name. A caller
+  that relied on `None` for a write tool, or on the two-key dict, needs updating. Tools registered
+  through `register()` or `extra_tools` should declare `open_world` and `destructive` where they
+  apply; until they do, they list as destructive and open-world. It ships in 0.10.0.
+
+### Security
+
+- **SQL on a DuckDB datasource can no longer read files or URLs.** DuckDB reads a path, a glob
+  or a URL named in a statement, and `read_only=True` stops only writes to the database file, so
+  `execute_sql` could return the contents of a file on the machine it runs on, or fetch a URL,
+  when no semantic model was there to refuse the table. Two layers now stop it. The executor
+  opens every DuckDB connection with `enable_external_access` off and `lock_configuration` on, so
+  the only file DuckDB opens is the configured database and a statement cannot turn either
+  setting back with `SET`. The read-only gate refuses DuckDB's file and URL readers on every
+  engine (`read_csv*`, `read_json*`, `read_ndjson*`, `read_parquet`, `parquet_*`, `read_text`,
+  `read_blob`, `read_duckdb`, `glob`, `sniff_csv`, and the extension readers such as `read_xlsx`,
+  `st_read`, `delta_scan`, `iceberg_*` and the SQLite, Postgres and MySQL scanners), and a string,
+  or a quoted path or URL, standing where a table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`,
+  Spark's ``csv.`/path` ``). That includes DuckDB's `TABLE`, `SUMMARIZE`, `DESCRIBE`, `SHOW`,
+  `PIVOT` and `UNPIVOT` (and their aliases) before a string or a quoted path, as in
+  `FROM (TABLE 'x.csv')`, and any backticked name qualified by a Spark file format (`csv`, `json`,
+  `parquet`, `orc`, `avro`, `text`, `binaryFile`, `delta`, `xml`), as in ``parquet.`data` ``. The
+  same pass refuses Databricks `read_files` and its streaming readers, Oracle `BFILENAME` and the
+  SQLite shell's `readfile` / `writefile`. SQLite's scalar `glob(pattern, text)` is refused with
+  DuckDB's `glob`; write `text GLOB pattern` instead.
+
+  **This can break an existing DuckDB datasource.** A view in the database file that reads an
+  external file, such as `CREATE VIEW events AS SELECT * FROM read_parquet('events.parquet')`,
+  now fails with DuckDB's `Permission Error: … file system operations are disabled by
+  configuration` when a query reads it, because the executor opens the database with external
+  access off. To keep it, materialise the data into a DuckDB table, for example
+  `CREATE TABLE events AS SELECT * FROM read_parquet('events.parquet')` run once in a DuckDB shell
+  of your own, and query the table instead of the view.
+
 ### Fixed
 
 - **A schema reply is sized to arrive** (#747). Some clients replace a tool result over about 50,000

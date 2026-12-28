@@ -636,6 +636,213 @@ def test_dialect_side_effect_rejection_names_the_function() -> None:
     assert refusal.remediation == _REMEDIATION["dangerous_function"]
 
 
+# File and URL readers. DuckDB's take a path, a glob or a URL and read it from the machine the
+# executor runs on; the extension readers and the Databricks / Oracle / SQLite entries do the same on
+# their engines. Each passed `check_read_only` before. The executor also opens DuckDB with external
+# access off (`tests/test_duckdb_file_reads.py`); this is the layer that names the call.
+REJECT_FILE_READER_FUNCTIONS = [
+    "SELECT a FROM read_csv('/path/secret.csv')",
+    "SELECT a FROM read_csv_auto('/path/secret.csv')",
+    "SELECT a FROM read_parquet('s3://bucket/data.parquet')",
+    "SELECT a FROM parquet_scan('/data/x.parquet')",
+    "SELECT a FROM parquet_metadata('/data/x.parquet')",
+    "SELECT a FROM parquet_schema('/data/x.parquet')",
+    "SELECT a FROM read_json('https://example.com/x.json')",
+    "SELECT a FROM read_json_auto('https://example.com/x.json')",
+    "SELECT a FROM read_json_objects('/data/x.json')",
+    "SELECT a FROM read_ndjson('/data/x.ndjson')",
+    "SELECT a FROM read_ndjson_auto('/data/x.ndjson')",
+    "SELECT content FROM read_text('/etc/hostname')",
+    "SELECT content FROM read_blob('/etc/hostname')",
+    "SELECT a FROM read_duckdb('/data/other.duckdb')",
+    "SELECT file FROM glob('/home/*')",
+    "SELECT columns FROM sniff_csv('/path/secret.csv')",
+    "SELECT a FROM READ_CSV ('/path/secret.csv')",
+    'SELECT a FROM "read_csv"(\'/path/secret.csv\')',
+    "SELECT a FROM main.read_text('/etc/hostname')",
+    "SELECT a FROM read_xlsx('/data/x.xlsx')",
+    "SELECT a FROM st_read('/data/x.shp')",
+    "SELECT a FROM delta_scan('s3://bucket/t')",
+    "SELECT a FROM iceberg_scan('s3://bucket/t')",
+    "SELECT a FROM sqlite_scan('/data/x.db', 't')",
+    "SELECT a FROM postgres_scan('host=db.example.com', 'public', 't')",
+    "SELECT a FROM mysql_query('m', 'SELECT 1')",
+    # Databricks: files and streams by path or URL.
+    "SELECT a FROM read_files('s3://bucket/path/')",
+    "SELECT a FROM read_kafka(bootstrapServers => 'kafka.example.com:9092')",
+    "SELECT a FROM cloud_files_state('s3://bucket/checkpoint')",
+    # Oracle: a locator for a file on the database server.
+    "SELECT TO_CLOB(BFILENAME('DATA_DIR', 'x.txt')) AS c FROM dual",
+    # SQLite shell fileio.
+    "SELECT readfile('/etc/hostname') AS c",
+]
+
+
+@pytest.mark.parametrize("sql", REJECT_FILE_READER_FUNCTIONS)
+def test_rejects_file_and_url_reader_functions(sql: str) -> None:
+    refusal = check_read_only(sql)
+    assert refusal is not None, f"file reader not blocked: {sql!r}"
+    assert refusal.remediation == _REMEDIATION["dangerous_function"], refusal
+
+
+# A file named where a table belongs. DuckDB reads `FROM 'x.csv'` and `FROM "/data/x.parquet"` as
+# files with no function call in sight; Spark reads csv.`/path` the same way.
+REJECT_FILE_AS_TABLE = [
+    "SELECT a FROM '/path/secret.csv'",
+    "SELECT a FROM 'https://example.com/x.parquet'",
+    "SELECT a FROM 's3://bucket/x.parquet' AS t",
+    "SELECT a FROM 'x.csv';",
+    "SELECT a FROM E'/etc/hostname'",
+    "SELECT a FROM $$/etc/hostname$$",
+    'SELECT a FROM "/path/secret.csv"',
+    'SELECT a FROM "data.csv"',
+    'SELECT a FROM "https://example.com/x.parquet"',
+    "SELECT a FROM t, '/path/secret.csv'",
+    "SELECT a FROM t JOIN '/path/secret.csv' s USING (a)",
+    "SELECT a FROM t JOIN u ON t.a = u.a, '/path/secret.csv'",
+    "SELECT a FROM t\nJOIN\n'/path/secret.csv' s ON true",
+    "SELECT a FROM (SELECT a FROM '/path/secret.csv') s",
+    "WITH c AS (FROM '/path/secret.csv') SELECT a FROM c",
+    "SELECT a FROM csv.`/tmp/x.csv`",
+    "SELECT a FROM parquet.`s3://bucket/x`",
+    # A Spark file format qualifying a backticked name reads it as a path, separator or not.
+    "SELECT a FROM parquet.`data`",
+    "SELECT a FROM delta.`events`",
+    "SELECT a FROM text.`notes`",
+    "SELECT a FROM JSON.`logs`",
+    "SELECT a FROM binaryFile.`blobs`",
+    "SELECT a FROM t JOIN orc . `facts` f ON t.a = f.a",
+    "SELECT a FROM t, avro.`x`",
+    "SELECT a FROM xml.`feed`",
+    "SELECT a FROM csv.`rows`",
+    # DuckDB statements that take a table read a file named in its place.
+    "SELECT a FROM (TABLE 'x.csv')",
+    "SELECT a FROM t UNION ALL TABLE '/path/secret.csv'",
+    "SELECT a FROM (SUMMARIZE 'x.csv')",
+    "SELECT a FROM (DESCRIBE 'x.csv')",
+    "SELECT a FROM (SHOW 'x.csv')",
+    "SELECT a FROM (PIVOT 'x.csv' ON k USING sum(v))",
+    "SELECT a FROM (UNPIVOT 'x.csv' ON k)",
+    "SELECT a FROM (PIVOT_WIDER 'x.csv' ON k USING sum(v))",
+    "SELECT a FROM (PIVOT_LONGER 'x.csv' ON k)",
+    "SELECT a FROM (summarize E'x.csv')",
+    'SELECT a FROM (TABLE "x.csv")',
+    'SELECT a FROM (DESCRIBE "/data/x.parquet")',
+    # The walk back to the clause steps over parentheses and quoted names.
+    "SELECT a FROM (SELECT b FROM u) s, '/path/secret.csv'",
+    "SELECT (SELECT 1) AS x FROM '/path/secret.csv'",
+    'SELECT a FROM t, "where", \'/path/secret.csv\'',
+]
+
+
+def test_the_clause_walks_end_safely_with_nothing_to_find() -> None:
+    """With no SELECT or parenthesis before it, a FROM is a clause; with no clause word before it,
+    a comma separates nothing. Neither shape reaches the walks from a statement the gate admits,
+    which opens with SELECT or WITH, so the helpers are pinned directly."""
+    from sql_guard import _Clauses
+
+    assert _Clauses("x FROM", ()).from_opens_clause(len("x ")) is True
+    assert _Clauses("x ,", ()).in_table_list(2) is False
+    assert _Clauses(", x", ()).in_table_list(0) is False
+
+
+@pytest.mark.parametrize("sql", REJECT_FILE_AS_TABLE)
+def test_rejects_a_file_named_as_a_table(sql: str) -> None:
+    refusal = check_read_only(sql)
+    assert refusal is not None, f"file used as a table not blocked: {sql!r}"
+    assert refusal.remediation == _REMEDIATION["file_target"], refusal
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A FROM that is not a clause, before a string.
+        "SELECT EXTRACT(YEAR FROM '2020-01-01'::date) AS y",
+        "SELECT TRIM(BOTH FROM ' x ') AS t",
+        "SELECT SUBSTRING(name FROM 2) AS s FROM t",
+        "SELECT a FROM t WHERE b IS DISTINCT FROM 'x'",
+        "SELECT a FROM t WHERE b IS NOT DISTINCT FROM '/x'",
+        # A comma that does not separate tables, before a string.
+        "SELECT a FROM t WHERE b IN ('a', 'b/c')",
+        "SELECT 'a/b' AS p, 'https://x' AS u FROM t",
+        "SELECT a FROM t GROUP BY a, 'x'",
+        "SELECT CONCAT('https://', host) AS u FROM t",
+        # A path in a predicate, and quoted names that are not paths.
+        "SELECT a FROM t JOIN u ON t.k = u.k WHERE u.p = '/data/x.csv'",
+        "SELECT a FROM t WHERE url LIKE 'https://%'",
+        'SELECT a FROM "my table"',
+        'SELECT a FROM "sales"."orders"',
+        "SELECT a FROM `proj.ds.tbl`",
+        'SELECT a AS "rev/day" FROM t',
+        # Columns sharing a reader's prefix.
+        "SELECT read_count, glob_pattern, parquet_size FROM t",
+        "SELECT a FROM t WHERE name GLOB 'a*'",
+        # Backticked names under any other qualifier, and file formats that qualify no backtick.
+        "SELECT a FROM sales.`orders`",
+        "SELECT a FROM `proj`.`ds`.`tbl`",
+        "SELECT a FROM parquet_db.`events`",
+        "SELECT a FROM mytext.`notes`",
+        "SELECT a FROM delta.events",
+        'SELECT a FROM text."notes"',
+        "SELECT json.`payload` AS p FROM json",
+        # A `.` before a name with no word, or a number, before it qualifies nothing.
+        "SELECT (r).`x` AS v FROM t",
+        "SELECT a FROM t, 2.`x.csv`",
+        # DuckDB's table statements over a real table, and PIVOT's own string lists.
+        "SELECT a FROM (TABLE t)",
+        "SELECT a FROM (SUMMARIZE t)",
+        "SELECT a FROM (DESCRIBE t)",
+        'SELECT a FROM (DESCRIBE "my table")',
+        "SELECT a FROM (SHOW TABLES)",
+        "SELECT a FROM (PIVOT t ON k USING sum(v))",
+        "SELECT a FROM (PIVOT t ON k IN ('x', 'y') USING sum(v))",
+        "SELECT a FROM (UNPIVOT t ON k)",
+        "SELECT a FROM t PIVOT (sum(v) FOR k IN ('x', 'y'))",
+        "SELECT a FROM t UNPIVOT (v FOR k IN (c1, c2)) WHERE k = 'c1'",
+        "SELECT a AS table_name, 'x' AS describe_me FROM t",
+    ],
+)
+def test_file_checks_do_not_refuse_their_neighbours(sql: str) -> None:
+    assert check_read_only(sql) is None, f"false positive: {sql!r} -> {check_read_only(sql)}"
+
+
+def _best_time(sql: str) -> float:
+    """The fastest of three runs of `check_read_only`, so one slow scheduler tick does not count."""
+    import time
+
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        check_read_only(sql)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def _near_cap(item: str, opener: str = "SELECT x FROM t WHERE x IN (") -> str:
+    count = (_MAX_SQL_CHARS - len(opener) - 1) // (len(item) + 2)
+    return opener + ", ".join([item] * count) + ")"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "'a'",  # one literal per item: each one asks whether it stands as a table
+        "a, 'a'",  # a word between them, which a walk back would have to cross every time
+        "'a' 'a'",  # adjacent literals, which blank to one long run of spaces
+    ],
+)
+def test_the_file_target_check_stays_linear_near_the_length_cap(item: str) -> None:
+    """A statement near the cap made of string literals checks in about the time of one made of
+    numbers. The check once walked back over the whole statement for every literal, so a
+    50,000-character `IN ('a', …)` list took seconds against hundredths. The bound is relative to
+    that baseline, measured on the same machine, with a fixed allowance for a noisy CI runner."""
+    literals = _near_cap(item)
+    numbers = _near_cap("1" * len(item))
+    assert check_read_only(literals) is None
+    baseline = _best_time(numbers)
+    assert _best_time(literals) < 5 * baseline + 0.25, (baseline, item)
+
+
 def over_length_payload() -> str:
     """SQL past the length cap. A function rather than a constant so the ~50KB string is built only
     by the tests that need it (here and the refusal-contract corpus), not at every import."""

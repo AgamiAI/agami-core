@@ -41,6 +41,7 @@ from tools import (
     server_version,
     tool_annotations,
     tool_description,
+    tool_title,
 )
 
 # MCP negotiates a protocol version during `initialize`: the client names the version it wants and
@@ -85,10 +86,11 @@ def _handle_tools_list(req_id: Any) -> None:
             # Per caller, as the HTTP server does it (#329), so the two servers state the same numbers.
             {
                 "name": name,
+                "title": tool_title(name, meta),
                 "description": tool_description(name, meta["description"]),
                 "inputSchema": meta["inputSchema"],
-                # Omitted, not null, for a tool that declares none — optional on the wire.
-                **({"annotations": hints} if (hints := tool_annotations(meta)) else {}),
+                # Every tool states its title and hints, as the HTTP server does.
+                "annotations": tool_annotations(meta, name),
             }
             for name, meta in TOOLS.items()
         ]
@@ -152,8 +154,14 @@ def serve() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Console-script entry (`agami-core`), so a registry client can launch the server with
+    `uvx --with "agami-core[model,postgres]" agami-core` instead of locating an interpreter first."""
     try:
-        sys.exit(serve())
+        return serve()
     except KeyboardInterrupt:
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,28 @@
+{
+  "name": "agami",
+  "owner": {
+    "name": "Agami AI",
+    "email": "skills@agami.ai",
+    "url": "https://agami.ai"
+  },
+  "metadata": {
+    "description": "The governance layer between AI and your data. A semantic layer built by AI agents and approved by your team: every join approved, every metric signed off, and the SQL behind every answer. agami-core runs locally and makes no network calls of its own."
+  },
+  "plugins": [
+    {
+      "name": "agami-core",
+      "source": "./plugins/agami",
+      "description": "The governance layer between AI and your database. Every join is FK-derived or approved by your team, every metric is signed off, and every answer ships a receipt with the SQL and the model version. Runs on your machine through Claude's Bash, Read, and Write tools. No MCP server needed; an optional local MCP server works with Claude Desktop.",
+      "keywords": [
+        "database",
+        "governance",
+        "governance-layer",
+        "semantic-layer",
+        "semantic-model",
+        "sql",
+        "postgres",
+        "snowflake"
+      ]
+    }
+  ]
+}
