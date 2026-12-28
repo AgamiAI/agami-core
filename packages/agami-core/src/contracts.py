@@ -196,11 +196,14 @@ class DatasourceSchemaResult(_Contract):
     # when every name resolved. Declared because the alternative was the silent drop it replaces.
     unknown_metric_names: list[dict[str, Any]] | None = None
     # Declared ambiguities for the tables in scope (#473): each `{name, when, options, behaviour,
-    # applies_to}`. Absent when none apply. Declared so a typed client sees the guidance.
+    # applies_to}`. Absent when none apply. Declared so a typed client sees the guidance. One that
+    # other datasources also declare (#475) adds `also_declared_by: [datasource, ...]`, and each
+    # option only another can answer adds that `datasource`.
     ambiguities: list[dict[str, Any]] | None = None
     # Entries this reply reaches without opening what they're tied to (#477): each
     # `{name, when, open}`, where `open` is `{datasource, ambiguity_names: [name]}`, the
-    # get_datasource_schema call that returns the full entry. Absent when there are none.
+    # get_datasource_schema call that returns the full entry. Absent when there are none. The
+    # datasource is another one when only it declares the question (#475).
     ambiguity_signposts: list[dict[str, Any]] | None = None
     # Names in `ambiguity_names` that no declared ambiguity has. Absent when every name resolved.
     unknown_ambiguity_names: list[str] | None = None

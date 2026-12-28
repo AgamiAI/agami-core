@@ -2413,7 +2413,8 @@ def _areas_owning(org, tables: set[str]) -> set[str]:
 
 def _add_ambiguities(result: dict[str, Any], org, scope: "Scope",
                      metrics: dict[str, tuple[Any, str | None]] | None = None,
-                     forced: "list[str] | None" = None) -> None:
+                     forced: "list[str] | None" = None,
+                     others: "dict[str, list[Any]] | None" = None) -> None:
     """The model's declared ambiguities, disclosed progressively (#473, #477).
 
     An entry for the whole datasource rides every reply in full. One tied to tables, column groups,
@@ -2421,7 +2422,16 @@ def _add_ambiguities(result: dict[str, Any], org, scope: "Scope",
     `ambiguity_names`; any other reply that reaches it carries a signpost: its name, its `when`, and
     the call that opens it, which asks for it by name. Opening by name means following a signpost
     never depends on how a table, group or area would resolve. Left out when there are none, so a
-    model without any replies as before."""
+    model without any replies as before.
+
+    `others` is what the organization's other datasources declare (#475). A question they share with
+    this one is served as one entry carrying the most careful instruction, and is signposted on every
+    reply: the tables that raise it may be in the other datasource. A question only they declare, and
+    say to ask about, is signposted too."""
+    from semantic_model.shared_ambiguities import across_datasources
+
+    declared = getattr(org, "ambiguities", [])
+    shared, elsewhere = across_datasources(declared, others or {})
     if scope.level == "datasource":
         in_scope = None
     elif scope.level == "area":
@@ -2453,42 +2463,73 @@ def _add_ambiguities(result: dict[str, Any], org, scope: "Scope",
     scoped_metrics = {m.name for m, _area in (metrics or {}).values()}
     named = set(forced or [])
     full, signposts = [], []
-    for a in getattr(org, "ambiguities", []):
+    for a in declared:
+        entry = shared.get(a.name) or _ambiguity_entry(a)
         if not a.anchored() or a.name in named:
-            full.append(_ambiguity_entry(a))
+            full.append(entry)
             continue
         status = _ambiguity_reach(a, opened, in_scope, copies, scoped_metrics)
         if status == "open":
-            full.append(_ambiguity_entry(a))
-        elif status == "reached":
-            signposts.append({"name": a.name, "when": a.when,
+            full.append(entry)
+        elif status == "reached" or a.name in shared:
+            signposts.append({"name": a.name, "when": entry["when"],
                               "open": {"datasource": result.get("datasource"), "ambiguity_names": [a.name]}})
+    signposts += elsewhere
     if full:
         result["ambiguities"] = full
     if signposts:
         result["ambiguity_signposts"] = signposts
-    unknown = sorted(named - {a.name for a in getattr(org, "ambiguities", [])})
+    unknown = sorted(named - {a.name for a in declared} - {s["name"] for s in elsewhere})
     if unknown:
         result["unknown_ambiguity_names"] = unknown
     if full or signposts:
         # Beside the entries, not only in the server instructions: a client may cut those short,
         # and a model rule or example that picks one option otherwise reads as already settled.
-        result["ambiguities_note"] = _AMBIGUITIES_NOTE + (_SIGNPOSTS_NOTE if signposts else "")
+        result["ambiguities_note"] = _ambiguities_note(full, signposts)
 
 
-def _ambiguities_by_name(org, profile: str, names: list[str], model_version: Any) -> str:
-    """The reply to a signpost's call: the named entries in full, and any name that isn't one."""
+def _ambiguities_by_name(org, profile: str, names: list[str], model_version: Any,
+                         others: "dict[str, list[Any]] | None" = None) -> str:
+    """The reply to a signpost's call: the named entries in full, and any name that isn't one. A name
+    only another datasource declares comes back as the signpost to it."""
+    from semantic_model.shared_ambiguities import across_datasources
+
     by_name = {a.name: a for a in getattr(org, "ambiguities", [])}
-    found = [_ambiguity_entry(by_name[n]) for n in names if n in by_name]
+    shared, elsewhere = across_datasources(list(by_name.values()), others or {})
+    found = [shared.get(n) or _ambiguity_entry(by_name[n]) for n in names if n in by_name]
+    signposts = [s for s in elsewhere if s["name"] in names]
     result: dict[str, Any] = {"datasource": profile}
     if found:
         result["ambiguities"] = found
-        result["ambiguities_note"] = _AMBIGUITIES_NOTE
-    unknown = [n for n in names if n not in by_name]
+    if signposts:
+        result["ambiguity_signposts"] = signposts
+    if found or signposts:
+        result["ambiguities_note"] = _ambiguities_note(found, signposts)
+    unknown = [n for n in names if n not in by_name and n not in {s["name"] for s in signposts}]
     if unknown:
         result["unknown_ambiguity_names"] = unknown
     result["model_version"] = model_version
     return json.dumps(result, separators=REPLY_SEPARATORS, default=str)
+
+
+def _other_datasources_ambiguities(profile: str) -> dict[str, list[Any]]:
+    """What the organization's datasources other than `profile` declare as ambiguous (#475): one
+    query, scoped to the caller's organization, which is also what `list_datasources` shows them.
+
+    Served only. A local install's model folders are whatever one person connected, often unrelated
+    databases, and merging those would offer one database's meanings for another's question."""
+    from store import Store
+
+    store = Store.from_env()
+    if store is None:
+        return {}
+    from model_store import declared_ambiguities
+
+    try:
+        found = declared_ambiguities(store, org_id=_current_org_id())
+    finally:
+        store.close()
+    return {ds: entries for ds, entries in found.items() if ds != profile}
 
 
 def _ambiguity_entry(a) -> dict[str, Any]:
@@ -2584,7 +2625,16 @@ _AMBIGUITIES_NOTE = (
     "If the question matches an entry's `when` and does not itself say which option it means, "
     "follow the entry's `behaviour` even where a rule or example picks one option: `ask` = ask "
     "the user before running SQL, listing the option labels; `answer_and_offer` = answer with "
-    "the default, say so, and offer the others. Use the labels, never table or column names."
+    "the default, say so, and offer the others. Use the labels, never table, column or "
+    "datasource names: the user cares what a figure means, not which system holds it. If "
+    "several entries match and any says `ask`, ask."
+)
+# Added only when an entry is shared with another datasource.
+_SHARED_NOTE = (
+    " An entry with `also_declared_by` is one question across several datasources. List all its "
+    "options; for one that names a `datasource`, answer from that datasource, after fetching its "
+    "schema, without telling the user where it comes from. Call an option the default only if it is "
+    "marked so."
 )
 # Added only when a reply carries signposts, so a reply without them pays nothing for it.
 _SIGNPOSTS_NOTE = (
@@ -2592,6 +2642,12 @@ _SIGNPOSTS_NOTE = (
     "its `when`, call get_datasource_schema with its `open` arguments before writing SQL, and "
     "the full entry comes back."
 )
+
+
+def _ambiguities_note(full: list[dict[str, Any]], signposts: list[dict[str, Any]]) -> str:
+    shared = any("also_declared_by" in a for a in full)
+    return (_AMBIGUITIES_NOTE + (_SHARED_NOTE if shared else "")
+            + (_SIGNPOSTS_NOTE if signposts else ""))
 
 
 def _schema_payload(
@@ -2604,6 +2660,7 @@ def _schema_payload(
     scope: Scope,
     index=None,
     ambiguity_names: "list[str] | None" = None,
+    other_ambiguities: "dict[str, list[Any]] | None" = None,
 ) -> dict[str, Any]:
     """Build the structured schema payload at the given verbosity, WITHIN `scope`.
 
@@ -2689,7 +2746,7 @@ def _schema_payload(
     ]
     # Last, once `tables` and `metrics` are in: an entry is open only if this reply opens what it is
     # tied to, and a signpost whose call returned the same signpost would loop (#477).
-    _add_ambiguities(result, org, scope, metrics, ambiguity_names)
+    _add_ambiguities(result, org, scope, metrics, ambiguity_names, other_ambiguities)
     return result
 
 
@@ -2814,11 +2871,14 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
 
     from semantic_model import loader as L
 
+    other_ambiguities = _other_datasources_ambiguities(profile)
+
     # A signpost's call (#477): just the entries it names, so opening one never depends on how a
     # table, group or area would resolve, and costs a few hundred characters.
     if args.get("ambiguity_names") and not any(
             args.get(k) for k in ("area", "dataset_names", "metric_names", "query", "column_groups")):
-        return _ambiguities_by_name(org, profile, args["ambiguity_names"], model_version)
+        return _ambiguities_by_name(org, profile, args["ambiguity_names"], model_version,
+                                    other_ambiguities)
 
     requested_mode = (args.get("mode") or "auto").lower()
     scope = _resolve_scope(args)
@@ -2992,7 +3052,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
         if other_joins:
             result["joins_to_other_tables"] = other_joins
         _group_wide_columns(result, org, args.get("column_groups") or [])
-        _add_ambiguities(result, org, scope, metrics, args.get("ambiguity_names"))
+        _add_ambiguities(result, org, scope, metrics, args.get("ambiguity_names"), other_ambiguities)
         # `subject_areas` and `cross_area_relationships` are deliberately absent here, as they
         # always have been: a caller that named its tables is not asking for the area map, and
         # `relationships` above answers "how do I join these" better than the org-level edge list,
@@ -3019,7 +3079,8 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
         truncated = False
         while True:
             result = _schema_payload(org, profile, mode, matched, metrics, L, scope, index=index,
-                                     ambiguity_names=args.get("ambiguity_names"))
+                                     ambiguity_names=args.get("ambiguity_names"),
+                                     other_ambiguities=other_ambiguities)
             if pointer:
                 result["prompt_examples"] = pointer
             if dialect:
