@@ -67,6 +67,7 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" review-items "$ROOT" --scope rule1
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" review-items "$ROOT" --scope rule2
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" model-tree "$ROOT"
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" sensitive "$ROOT"
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" context-check "<artifacts_dir>"
 ```
 
 - `review-items` (the two calls together are the sign-off queue: `rule1` the metrics, `rule2` the joins and entities; both are the served model, so a definition that depends on a hidden table is left out, as in `sm overview`; never `--scope all` for sign-off, which keeps hidden entries and is for full-model curation) is a list of `{kind, area, name, title, tab, extra_lines, changes_since_approval?, …}`. What needs sign-off is every item whose `tab` is `review`; count them by `kind` (`metric`, `entity`, `relationship`), and count the ones carrying `changes_since_approval` (signed off before, changed since).
@@ -80,7 +81,8 @@ Where the host can draw a visual in the chat, draw the overview card first ([`sh
 3. When `count` or `suspected_count` > 0, one line about personal data, each count said apart and a clause left out when its count is 0:
    - `count` > 0: *"<count> columns are flagged as personal data and are still queryable: they can be counted and filtered, and nothing stops a query returning their values."*
    - `suspected_count` > 0: *"<suspected_count> more have names or sampled values that suggest personal data but aren't flagged; check them on the full view's PII tab."* When `count` is 0 it starts *"<suspected_count> columns have names …"* instead of *"more have"*.
-4. The reply line: *Reply "review" to sign off what's waiting, "hide" to keep tables or columns out of queries, "look up <name>", or "full view".* Leave "review" out when nothing needs sign-off.
+4. When `context-check` returned any `warnings`, one line: *"The background text sent with every answer is <shared_chars> characters (aim for under 4,000), and some of it says the same thing twice; reply "tidy" to have it said once."* Say only the parts that are true: drop the size clause when `shared_chars` is under the target, and the repeat clause when `repeated` is empty.
+5. The reply line: *Reply "review" to sign off what's waiting, "hide" to keep tables or columns out of queries, "look up <name>", or "full view".* Leave "review" out when nothing needs sign-off; add *"tidy"* when line 4 was posted.
 
 No card follows the overview: it ends the turn ([long-text.md](../../shared/long-text.md)). Handle the reply as the four choices below; words that mean one of them count as it.
 
@@ -91,7 +93,7 @@ No card follows the overview: it ends the turn ([long-text.md](../../shared/long
 - **Look up a table or metric**: its description, columns and caveats, in the chat (Phase 4).
 - **Show the full view**: the model explorer page, served from localhost, where anything can also be changed and saved from the page (Phase 5).
 
-"Other" takes a request in the person's words: a name to look up ("orders"), something to hide ("hide sales.stg_leads"), an edit ("add a metric: refund rate = refunds / captured payments", "describe orders.status as …"), an example to add ("add an example", "add my own examples": [`shared/own-examples.md`](../../shared/own-examples.md) from its step 1, then this card again), or "done". Route it to the phase it asks for; an edit becomes `sm curate` edit ops, or `sm add --kind metric` for a new metric, applied as Phase 6 says, then shown back in one line; "done" goes to Phase 7. A question ("show me the SQL", "why?") is answered first, then the same card asked again ([question-cards rule 5a](../../shared/question-cards.md#5a-a-question-typed-in-other-is-answered-then-the-same-card-is-asked-again)). Anything else you can't place is re-asked, never guessed.
+"Other" takes a request in the person's words: "tidy" (Phase 4b), a name to look up ("orders"), something to hide ("hide sales.stg_leads"), an edit ("add a metric: refund rate = refunds / captured payments", "describe orders.status as …"), an example to add ("add an example", "add my own examples": [`shared/own-examples.md`](../../shared/own-examples.md) from its step 1, then this card again), or "done". Route it to the phase it asks for; an edit becomes `sm curate` edit ops, or `sm add --kind metric` for a new metric, applied as Phase 6 says, then shown back in one line; "done" goes to Phase 7. A question ("show me the SQL", "why?") is answered first, then the same card asked again ([question-cards rule 5a](../../shared/question-cards.md#5a-a-question-typed-in-other-is-answered-then-the-same-card-is-asked-again)). Anything else you can't place is re-asked, never guessed.
 
 **After each action** (Phases 2–4), post one line on what changed and ask the overview card, with the counts recomputed. Dismissing the card, or "done" in "Other", ends the session (Phase 7).
 
@@ -203,6 +205,21 @@ Match the name, case-insensitive, against the `model-tree` tables (`<table>` or 
 A hidden table isn't in `sm context` (the runtime drops it): print its description and columns from `model-tree` and say it is hidden.
 
 **A metric or entity.** From its `review-items` item: the `Definition` (a metric) or `maps_to` (an entity), each `Caveat` line, its `other_names`, and its sign-off state (`approved` by whom and when, or waiting, or changed since approval with what changed). Show the definition in words; leave the binding SQL out of the chat.
+
+Then back to the overview card.
+
+---
+
+## Phase 4b: Tidy the background text
+
+The company summary, `organization.md`, `USER_MEMORY.md` and each `datasource.md` are sent with every schema reply on a server, so a fact written in three of them is read three times on every question ([organization-context-format.md → Say each fact once](../../shared/organization-context-format.md#say-each-fact-once)). This step rewrites them so each fact is said once, and changes nothing until the person agrees.
+
+1. **Read** `<artifacts_dir>/organization.md`, `<artifacts_dir>/USER_MEMORY.md`, the `description` in `<artifacts_dir>/organization.yaml`, and every `<artifacts_dir>/<profile>/datasource.md`. Copy each, unchanged, to `<artifacts_dir>/local/tmp/tidy/before/` with the Write tool.
+2. **List every fact** they state, and where each is stated. A fact said in other words is the same fact ("the finance system is the system of record" and "Oracle wins when the two differ").
+3. **Give each fact one home**, by the routing rule: company-wide facts and rules that span several databases in `organization.md`; what is true of one database in its `datasource.md`; personal display preferences in `USER_MEMORY.md`; the summary in `organization.yaml` one or two sentences.
+4. **Never drop a fact that can change a number:** the as-of date, the fiscal year and currency, which records a figure comes from, filters that change totals, definitions, how records link across systems, and any rule about how to word an answer. Drop only a repeat, and background that changes no answer (history, connector or version names, table or row counts). When unsure, keep it.
+5. **Write the proposed files** to `<artifacts_dir>/local/tmp/tidy/after/`, then post, in plain words: each file's size before and after, the company total against the 4,000 target, and two short lists: *said once now* (each fact and the one file that keeps it) and *left out* (each dropped line and why). Then a card (header `Tidy`), *"Use the tidied text?"*: **Use it (Recommended)** / **Show me the full text** (print each proposed file, then this card again) / **Leave it as it is**.
+6. **Use it** → Write each changed file over the original, and the summary with `bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" set-org "<artifacts_dir>" --description-file "<artifacts_dir>/local/tmp/tidy/after/description.txt"`. Run `sm context-check` again and say the new total in one line. On a server, say it reaches people after the next model deploy. **Leave it** changes nothing. "Other" takes a change to the proposal ("keep the line about refunds"): apply it to the proposed files and show this card again.
 
 Then back to the overview card.
 

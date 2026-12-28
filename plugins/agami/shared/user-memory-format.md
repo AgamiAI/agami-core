@@ -26,6 +26,7 @@ If the preference is database-specific (e.g. "in this finance DB, always join or
 - **Connection details** → `<artifacts_dir>/local/credentials`
 - **Schema knowledge** (table descriptions, FK relationships, column types, choice fields, metrics) → the semantic model under `<artifacts_dir>/<profile>/` (`datasource.yaml` + `subject_areas/<area>/…`)
 - **Domain vocabulary specific to one database** ("MRR means…", "gold tier means…") → `<artifacts_dir>/<profile>/datasource.md`
+- **A rule that spans several databases** (which system's figure wins when two disagree, how records match across systems) → the company narrative `<artifacts_dir>/organization.md`, once. On a server this file is sent with every schema reply, so a rule copied here as well is read twice on every question.
 - **Specific question→SQL examples** → `<artifacts_dir>/<profile>/prompt_examples/<area>/examples.yaml` (few-shot library)
 - **Connection-method choice / reviewer identity** → `<artifacts_dir>/local/.config`
 - **Email opt-in state** → `<artifacts_dir>/local/.optins`

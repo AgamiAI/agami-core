@@ -169,6 +169,18 @@ below corresponds to one such version.
   every one of those joins, which a statement can use only once it has that table's columns, and the
   call that names the table returns both. A coded value's label is left out of the domain context
   when it is blank or only repeats the code (`Draft` = Draft); the code itself is always listed.
+- **The company summary is sent once** (#747). Onboarding writes the person's answer to the company
+  question as the summary in `organization.yaml` and inside `organization.md`, and every schema reply
+  carried both. The summary is now left out of the company context when `organization.md` already says
+  it word for word.
+- **`sm context-check` measures the hand-written text every schema reply carries** (#747): the company
+  summary, `organization.md` and `USER_MEMORY.md` together, and each `datasource.md`, against a 4,000
+  character target each, and lists any sentence written word for word in more than one of them.
+  `model_deploy` prints the same warnings; they never stop a deploy. `/agami-model` offers a "tidy" step
+  when there are any: it rewrites the files so each fact is said once, keeps everything that can change
+  a number, and shows the before and after for the person to accept. `organization-context-format.md`
+  now says where a rule that spans several databases goes (`organization.md`, once), and `/agami-connect`
+  mentions the check in its closing summary.
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the

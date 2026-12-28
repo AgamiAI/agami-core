@@ -147,10 +147,14 @@ def compose_context(human_md: str, org: "Datasource", *, with_area_list: bool = 
 def _company_block(record: "OrgRecord", narrative: str) -> str:
     """The shared COMPANY context (F15): name/description + the root organization.md narrative +
     company-wide display conventions + the company glossary. Rendered ONCE above every datasource."""
+    from .shared_text import summary_is_repeated
+
     lines: list[str] = [f"# {record.name or 'Company'} — company context", ""]
-    if record.description:
-        lines += [record.description, ""]
     human = _strip_comments(narrative)
+    # Onboarding writes the person's answer as the summary and inside the narrative, so the summary
+    # goes only when the narrative doesn't already say it (#747).
+    if record.description and not summary_is_repeated(record.description, human):
+        lines += [record.description, ""]
     if human:
         lines += [human, ""]
 

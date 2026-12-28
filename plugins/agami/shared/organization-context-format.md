@@ -19,6 +19,29 @@ A deployment can connect several databases under **one company**. Company-wide c
 - **Source-specific** (what THIS database means, a term that resolves differently here) → the **per-profile** files (`<artifacts_dir>/<profile>/datasource.yaml` `key_terminology` / `<artifacts_dir>/<profile>/datasource.md`).
 - **Per-column** units/encodings → the column's `field_metadata` in the structured model — **never** prose.
 - **Personal / stylistic** (how *I* like results displayed) → `USER_MEMORY.md`.
+- **A rule that spans several databases** (which system's figure wins when two disagree, how records match
+  across systems) → the company narrative, `organization.md`, once. Not `USER_MEMORY.md`, and not again in
+  each database's `datasource.md`: those then say only what is true of their own database.
+
+### Say each fact once
+
+On a server, every `get_datasource_schema` reply carries the company summary, `organization.md`,
+`USER_MEMORY.md` and that database's `datasource.md`, whichever table the question is about. A
+conversation can reach SQL without the overview call, so this text can't be sent once and assumed
+remembered. A fact written into three of these files is therefore read three times on every call, and
+every character of it is paid for on every question.
+
+- **One home per fact**, by the routing rule above. A database's `datasource.md` points at a company rule
+  by its subject ("see how the systems connect") at most; it never restates it.
+- **Keep what changes a number:** the data's as-of date, the fiscal year and currency, which records to use
+  for a figure, filters that change totals, how records link across systems. Leave out what changes none:
+  history, connector or version names, table and row counts.
+- **Targets:** the company text (summary, `organization.md` and `USER_MEMORY.md` together) under 4,000
+  characters, and each `datasource.md` under 4,000. `sm context-check "<artifacts_dir>"` measures both
+  and lists any sentence written word for word in two files; `model_deploy` prints the same warnings. A
+  fact restated in other words is not caught by it: `/agami-model`'s "tidy" step finds those.
+- The company summary in `organization.yaml` is not sent again when `organization.md` already contains it
+  word for word, so onboarding writing the person's answer to both costs nothing.
 
 The rest of this doc describes the per-datasource `datasource.md`.
 

@@ -1,0 +1,88 @@
+"""The background text every schema reply carries is measured, and a sentence written twice is found (#747).
+
+`organization.md`, `USER_MEMORY.md`, the company summary and each `datasource.md` ride on every reply, so a
+fact written into three of them is sent three times on every call. Synthetic, generic names only.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("pydantic")
+pytest.importorskip("yaml")
+
+PKG_SRC = Path(__file__).resolve().parent.parent / "packages" / "agami-core" / "src"
+if str(PKG_SRC) not in sys.path:
+    sys.path.insert(0, str(PKG_SRC))
+
+from semantic_model import cli, shared_text  # noqa: E402
+from semantic_model import org_draft as OD  # noqa: E402
+from semantic_model.models import OrgRecord  # noqa: E402
+
+SUMMARY = "Acme sells garden tools to retailers and ships them from two warehouses."
+RULE = "Invoices in the billing system win whenever the two systems disagree about an amount."
+
+
+def _arts(tmp_path: Path, *, description=SUMMARY, company="", memory="", sources=None) -> Path:
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "organization.yaml").write_text(
+        json.dumps({"org_id": "o1", "name": "Acme", "description": description}))
+    (art / "organization.md").write_text(company)
+    (art / "USER_MEMORY.md").write_text(memory)
+    for name, text in (sources or {}).items():
+        (art / name).mkdir()
+        (art / name / "datasource.yaml").write_text(f"datasource: {name}\n")
+        (art / name / "datasource.md").write_text(text)
+    (art / "local").mkdir()  # never read as a datasource
+    return art
+
+
+def test_a_summary_the_narrative_already_says_is_sent_once():
+    record = OrgRecord(org_id="o1", name="Acme", description=SUMMARY)
+    narrative = f"# About this company\n\n{SUMMARY}  It has  been   trading since 1990.\n"
+    assert OD._company_block(record, narrative).count("garden tools") == 1
+    other = OrgRecord(org_id="o1", name="Acme", description="A different line about Acme.")
+    assert "A different line about Acme." in OD._company_block(other, narrative)
+    assert OD._company_block(record, "").count("garden tools") == 1
+
+
+def test_shared_text_is_measured_and_a_long_one_is_flagged(tmp_path):
+    art = _arts(tmp_path, company="x" * 2_500, memory="y" * 2_000, sources={"crm": "short"})
+    report = shared_text.check(art)
+    assert report["shared_chars"] == len(SUMMARY) + 4_500
+    assert report["datasource_chars"] == {"crm": 5}
+    (warning,) = report["warnings"]
+    assert "4,000" in warning and "/agami-model" in warning
+
+
+def test_a_summary_inside_the_narrative_is_not_counted_twice(tmp_path):
+    art = _arts(tmp_path, company=f"# About\n\n{SUMMARY}\n")
+    report = shared_text.check(art)
+    assert report["shared_chars"] == len(f"# About {SUMMARY}")
+    assert report["repeated"] == []
+
+
+def test_a_sentence_written_in_two_files_is_found_with_both(tmp_path):
+    art = _arts(tmp_path, company=f"## Rules\n\n- **{RULE}**\n",
+                memory=f"Remember: {RULE.upper()}  Also short.\n",
+                sources={"billing": f"<!-- {RULE} -->\nOwn rules only.\n", "crm": f"> {RULE}\n"})
+    report = shared_text.check(art)
+    assert [r["files"] for r in report["repeated"]] == [["organization.md", "crm/datasource.md"]]
+    assert any("1 sentence is written more than once" in w for w in report["warnings"])
+
+
+def test_a_long_datasource_narrative_is_flagged_by_name(tmp_path):
+    art = _arts(tmp_path, sources={"crm": "z" * 4_001})
+    assert any(w.startswith("crm/datasource.md is 4,001") for w in shared_text.check(art)["warnings"])
+
+
+def test_a_tidy_organization_gets_no_warning(tmp_path, capsys):
+    art = _arts(tmp_path, company=f"{SUMMARY}\n", memory="Show amounts in USD.\n",
+                sources={"crm": "Opportunities close on the last day of a quarter."})
+    assert cli.main(["context-check", str(art)]) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == []

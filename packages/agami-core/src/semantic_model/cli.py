@@ -262,6 +262,15 @@ def cmd_org_context(args) -> int:
     return 0
 
 
+def cmd_context_check(args) -> int:
+    # How much hand-written background text every schema reply carries, and the sentences written
+    # more than once across those files (#747). Advice, never a failure: the model is still correct.
+    from . import shared_text
+
+    _print_json(shared_text.check(args.artifacts_dir))
+    return 0
+
+
 def cmd_set_org(args) -> int:
     # Write the human-authored company fields (name / short description) into the deployment-level
     # organization record. Onboarding calls this after asking the company question, so the record
@@ -2823,6 +2832,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("org-context", help="print the full domain context (human narrative + model-derived summary + glossary) for the LLM")
     sp.add_argument("root")
     sp.set_defaults(func=cmd_org_context)
+
+    sp = sub.add_parser("context-check", help="size the background text every schema reply carries, "
+                        "and list sentences written in more than one file")
+    sp.add_argument("artifacts_dir")
+    sp.set_defaults(func=cmd_context_check)
 
     sp = sub.add_parser("set-org", help="write the company name / description into the deployment organization record")
     sp.add_argument("artifacts_dir")
