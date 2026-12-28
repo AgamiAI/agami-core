@@ -23,6 +23,7 @@ whole object rather than re-deriving a shape of their own.
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import NamedTuple
 
@@ -85,8 +86,12 @@ _REMEDIATION: dict[str, str] = {
     ),
     "row_lock": "Remove the row-lock clause; an analytic read never needs one.",
     "dangerous_function": (
-        "Remove the call — server-file, OS, process-control, sleep, lock, notification "
-        "and remote-SQL functions are never executed here, on any engine."
+        "Remove the call — server-file, file or URL reader, OS, process-control, sleep, lock, "
+        "notification and remote-SQL functions are never executed here, on any engine."
+    ),
+    "file_target": (
+        "Name a table the datasource holds. A string, or a quoted path or URL, in place of a "
+        "table is read as a file and is never executed here."
     ),
 }
 
@@ -283,6 +288,12 @@ class _Neutralized(NamedTuple):
     # them. Only the keyword deny's identifier test does (#492): wherever a backtick quotes at all,
     # what it quotes is a name, and where it doesn't the engine refuses the statement itself.
     backticked: tuple[tuple[int, int], ...] = ()
+    # Where each string literal (single- or dollar-quoted) was blanked, as the offset of the one
+    # space it became. An offset rather than a span, clamped to the end of `text`: the strip drops
+    # that space when the literal ends the statement (`FROM 'x'`), and only the text before the
+    # literal matters. Only the
+    # file-target check reads it, to see a string standing where a table belongs.
+    literals: tuple[int, ...] = ()
 
 
 def _neutralize(sql: str) -> _Neutralized:
@@ -340,6 +351,7 @@ def _neutralize(sql: str) -> _Neutralized:
     out: list[str] = []
     spans: list[tuple[int, int]] = []
     tick_spans: list[tuple[int, int]] = []
+    literal_at: list[int] = []
     width = 0  # running len("".join(out)), so a span can be recorded as it is emitted
 
     def emit(chunk: str) -> None:
@@ -433,6 +445,7 @@ def _neutralize(sql: str) -> _Neutralized:
                     _REMEDIATION["q_quote"],
                 )
             i, _, _ = _scan_quoted(sql, i)
+            literal_at.append(width)
             emit(" ")
         elif sql[i] in '"`':  # quoted identifier — keep content, drop quotes
             # Backtick is the identifier quote of MySQL, Databricks, BigQuery, SQLite and DuckDB,
@@ -509,6 +522,7 @@ def _neutralize(sql: str) -> _Neutralized:
             close = sql.find(m.group(0), m.end()) if m else -1
             if m and close != -1:
                 i = close + len(m.group(0))
+                literal_at.append(width)
                 emit(" ")
             else:
                 emit("$")
@@ -527,7 +541,8 @@ def _neutralize(sql: str) -> _Neutralized:
     def kept(found: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
         return tuple((s - lead, e - lead) for s, e in found if 0 <= s - lead < e - lead <= limit)
 
-    return _Neutralized(text, kept(spans), kept(tick_spans))
+    return _Neutralized(text, kept(spans), kept(tick_spans),
+                       tuple(min(at - lead, limit) for at in literal_at if at >= lead))
 
 
 # Allowed opening keyword. `WITH` covers CTEs whose final clause is a SELECT.
@@ -750,6 +765,10 @@ _DANGEROUS_FN_RE = re.compile(
     # --- Databricks / Spark SQL --------------------------------------------------------
     # Arbitrary JVM reflection from a SELECT — the Spark equivalent of `copy_program`.
     r"reflect|java_method|"
+    # Files and streams by path or URL: `read_files('s3://…')` and the streaming sources read
+    # storage or a broker the model never declared; `cloud_files_state` reads a checkpoint path.
+    # The `csv.`/path`` form of a path used as a table is refused by `_file_target`, not here.
+    r"read_(?:files|kafka|kinesis|pubsub|pulsar|statestore)|cloud_files_state|"
     # --- SQL Server --------------------------------------------------------------------
     # Remote SQL and server-file access from the FROM clause — the `dblink` shape.
     # `OPENROWSET(BULK …)` reads a path off the database server's own filesystem.
@@ -786,14 +805,216 @@ _DANGEROUS_FN_RE = re.compile(
     r"utl_(?:http|smtp|tcp|file|inaddr)\s*\.\s*\w+|"
     # Constructor or static member: `DBURITYPE.createURI('…')` builds the same object.
     r"(?:http|db|xdb)?uritype\w*(?:\s*\.\s*\w+)?|"
+    # `BFILENAME('DIR', 'file')` makes a locator for a file on the database server, which
+    # `TO_CLOB`, `XMLTYPE` or `DBMS_LOB` then read from a plain SELECT.
+    r"bfilename|"
+    # --- DuckDB ------------------------------------------------------------------------
+    # File and URL readers. Each takes a path, a glob or a URL (`s3://`, `https://`) and reads it
+    # from the machine the executor runs on, so a statement reaches files the model never declared.
+    # The executor also opens DuckDB with external access off; this is the second layer, and the
+    # one that names the call. Refused on every engine, like the rest of this list: the names
+    # mean nothing elsewhere except SQLite's scalar `glob(pattern, text)`, which is refused with
+    # them (write `text GLOB pattern` instead).
+    # Families, not names: `read_csv\w*` takes `read_csv_auto`, `read_json\w*` takes
+    # `read_json_objects_auto`, and `parquet_\w+` takes `parquet_scan` and the metadata readers.
+    # The extension readers (spatial, Excel, Avro, Delta, Iceberg, and the SQLite / Postgres /
+    # MySQL scanners, which read another database by path or connection string) are listed too,
+    # because an install that loads the extension makes them callable.
+    r"read_(?:csv|json|ndjson)\w*|read_(?:parquet|text|blob|duckdb|xlsx|avro|ipc)|parquet_\w+|"
+    r"sniff_csv|glob|st_read\w*|delta_scan|iceberg_\w+|"
+    r"sqlite_(?:scan|attach)|postgres_(?:scan\w*|query|attach|execute)|mysql_(?:query|execute)|"
     # --- SQLite ------------------------------------------------------------------------
     # Loading a shared library from a SELECT is code execution in the database process.
     # SQLite only: DuckDB has no such scalar function — it loads extensions with the
     # `INSTALL` / `LOAD` statements, which the opening-keyword step already refuses.
-    r"load_extension"
+    r"load_extension|"
+    # The fileio functions of the sqlite3 shell (and any build that loads them) read and write files.
+    r"readfile|writefile"
     r")\s*\(",
     re.IGNORECASE,
 )
+
+
+# The words after which a string or quoted path stands where a table goes. FROM is one only when it
+# opens a clause (see `_Clauses`). The rest are DuckDB statements that take a table and read a
+# file named in its place: `(TABLE 'x.csv')`, `(SUMMARIZE 'x.csv')`, `(DESCRIBE 'x.csv')`,
+# `(SHOW 'x.csv')`, `(PIVOT 'x.csv' ON …)` and their aliases. None of them is followed by a string
+# in any other SQL, so a string after one is refused whatever it holds.
+_TABLE_KEYWORDS = frozenset({
+    "JOIN", "TABLE", "SUMMARIZE", "DESCRIBE", "SHOW",
+    "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER",
+})
+# Spark's file sources, which Spark and Databricks read as a path when they qualify a backticked
+# name: parquet.`data` reads the directory `data`, with no separator or suffix for
+# `_PATHLIKE_RE` to see. So a backticked name these qualify is refused whatever it holds.
+_SPARK_FILE_FORMATS = frozenset({
+    "csv", "json", "parquet", "orc", "avro", "text", "binaryfile", "delta", "xml",
+})
+# The words that open a clause. Walking back from a `,`, the first of these at the same depth says
+# whether the comma separates tables (`FROM a, 'x.csv'`) or anything else (`IN ('a', 'b')`). `ON`
+# and `USING` are not here: they sit inside a FROM clause, and `JOIN b ON …, 'x.csv'` is a table.
+_CLAUSE_WORDS = frozenset({
+    "FROM", "JOIN", "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "QUALIFY",
+    "WINDOW", "UNION", "INTERSECT", "EXCEPT", "VALUES", "BY", "PIVOT", "UNPIVOT",
+})
+# The functions whose argument list carries a FROM that is not a clause:
+# `EXTRACT(YEAR FROM '2020-01-01')`, `TRIM(BOTH FROM ' x ')`, `SUBSTRING(s FROM 2)`.
+_FROM_ARGUMENT_FNS = frozenset({"EXTRACT", "TRIM", "SUBSTRING", "SUBSTR", "OVERLAY"})
+_TOKEN_RE = re.compile(r"\(|\)|[A-Za-z_][\w$]*")
+_SPACE_RUN_RE = re.compile(r"\s+")
+_WORD_RUN_RE = re.compile(r"\w+")
+# A quoted NAME is a file or URL to DuckDB (`FROM "/data/x.csv"`) and to Spark (`csv.`s3://…``)
+# when it reads as a path: a separator, a scheme, or a file suffix DuckDB opens by name.
+_PATHLIKE_RE = re.compile(
+    r"[/\\:~]|\.(?:csv|tsv|parquet|json|jsonl|ndjson|txt|xlsx|avro|arrow|duckdb)(?:\.\w+)?$",
+    re.IGNORECASE,
+)
+
+
+class _Clauses:
+    """Which clause each point of `text` sits in, read in one forward pass over its tokens.
+
+    The file-target check asks this once per string literal and quoted name. Answering by walking
+    back over the text before each one made the gate quadratic: a 50,000-character `IN ('a', …)`
+    list took seconds. Here every answer is a lookup, so the check stays linear in the statement.
+    """
+
+    def __init__(self, text: str, quoted: tuple[tuple[int, int], ...]) -> None:
+        self.text = text
+        # The maximal space runs and words, so stepping back over either is one search however
+        # long the run. A literal blanks to one space inside a run, so a step may start mid-run.
+        self._spaces = _Runs(_SPACE_RUN_RE, text)
+        self._words = _Runs(_WORD_RUN_RE, text)
+        self._starts: list[int] = []
+        self._in_list: list[bool] = []  # per token: whether a `,` after it separates FROM items
+        self._from_opens: dict[int, bool] = {}  # per FROM token start: whether it opens a clause
+        in_quotes = sorted(quoted)
+        quote_starts = [start for start, _ in in_quotes]
+        # One frame per open parenthesis: the word before it, whether a SELECT has appeared at its
+        # depth, and whether a `,` at its depth now separates the items of a FROM clause.
+        frames: list[list] = [["", False, False]]
+        previous = ""
+        for token in _TOKEN_RE.finditer(text):
+            word = token.group(0)
+            upper = word.upper()
+            frame = frames[-1]
+            if word == "(":
+                frames.append([previous, False, False])
+            elif word == ")":
+                if len(frames) > 1:
+                    frames.pop()
+            else:
+                if upper == "FROM":
+                    # `a IS DISTINCT FROM 'x'` compares and `EXTRACT(YEAR FROM …)` takes an
+                    # argument. Any other FROM is a clause, including DuckDB's FROM-first
+                    # `(FROM 'x.csv')` inside a CTE.
+                    self._from_opens[token.start()] = previous != "DISTINCT" and (
+                        frame[1] or frame[0] not in _FROM_ARGUMENT_FNS
+                    )
+                if upper == "SELECT":
+                    frame[1] = True
+                # A word inside a quoted name is a name: `"where"` does not open a clause.
+                if upper in _CLAUSE_WORDS and not _inside(in_quotes, quote_starts, token.start()):
+                    frame[2] = self._from_opens[token.start()] if upper == "FROM" else upper == "JOIN"
+            self._starts.append(token.start())
+            self._in_list.append(frames[-1][2])
+            previous = upper
+
+    def back_over_space(self, at: int) -> int:
+        return self._spaces.start_before(at)
+
+    def back_over_word(self, at: int) -> int:
+        return self._words.start_before(at)
+
+    def from_opens_clause(self, start: int) -> bool:
+        """Whether the FROM starting at `start` opens a FROM clause."""
+        return self._from_opens.get(start, True)
+
+    def in_table_list(self, comma: int) -> bool:
+        """Whether the `,` at `comma` separates items of a FROM clause."""
+        index = bisect.bisect_right(self._starts, comma) - 1
+        return index >= 0 and self._in_list[index]
+
+
+class _Runs:
+    """The maximal matches of a pattern over a text, to step back over the one before an offset."""
+
+    def __init__(self, pattern: re.Pattern[str], text: str) -> None:
+        self._spans = [m.span() for m in pattern.finditer(text)]
+        self._starts = [start for start, _ in self._spans]
+
+    def start_before(self, at: int) -> int:
+        """The start of the match holding `text[at - 1]`, else `at`: a step back over the run."""
+        index = bisect.bisect_right(self._starts, at - 1) - 1
+        if index >= 0 and at - 1 < self._spans[index][1]:
+            return self._spans[index][0]
+        return at
+
+
+def _inside(spans: list[tuple[int, int]], starts: list[int], at: int) -> bool:
+    """Whether `at` falls inside one of `spans`, which are sorted and do not overlap."""
+    index = bisect.bisect_right(starts, at) - 1
+    return index >= 0 and at < spans[index][1]
+
+
+def _qualifier_before(clauses: _Clauses, at: int) -> tuple[str | None, int]:
+    """The qualifier word of `qualifier.<at>` and where it starts, else None and `at` unchanged."""
+    end = clauses.back_over_space(at)
+    if not end or clauses.text[end - 1] != ".":
+        return None, at
+    word_end = clauses.back_over_space(end - 1)
+    word_start = clauses.back_over_word(word_end)
+    word = clauses.text[word_start:word_end]
+    if not word or not (word[0].isalpha() or word[0] == "_"):
+        return None, at
+    return word, word_start
+
+
+def _stands_as_table(clauses: _Clauses, at: int) -> bool:
+    """Whether position `at` is where a table reference goes.
+
+    Steps back over what may stand between the clause word and the target: nothing, the prefix
+    letter of an `E'…'` / `N'…'` string, or a qualifier such as Spark's `parquet.`.
+    """
+    text = clauses.text
+    qualifier, at = _qualifier_before(clauses, at)
+    end = clauses.back_over_space(at)
+    if qualifier is None:
+        start = clauses.back_over_word(end)
+        prefix = text[start:end]
+        if 1 <= len(prefix) <= 2 and prefix.isascii() and prefix.isalpha():
+            end = clauses.back_over_space(start)
+    start = clauses.back_over_word(end)
+    word = text[start:end].upper()
+    if word in _TABLE_KEYWORDS:
+        return True
+    if word == "FROM":
+        return clauses.from_opens_clause(start)
+    return bool(end) and text[end - 1] == "," and clauses.in_table_list(end - 1)
+
+
+def _file_target(sql: str, stripped: str) -> str | None:
+    """A description of a string or quoted path standing where a table belongs, else None.
+
+    DuckDB reads `FROM 'x.csv'`, `FROM 'https://…'` and `FROM "/data/x.parquet"` as files, with no
+    function call for `_DANGEROUS_FN_RE` to see; Spark reads `csv.`/path`` the same way. A string
+    is never a table on any engine, so one in that position is refused whatever it holds. A quoted
+    name is refused there only when it reads as a path, or when it is backticked under a Spark
+    file format, since quoting an ordinary table is common.
+    """
+    neutral = _neutralize(sql)
+    clauses = _Clauses(stripped, neutral.quoted + neutral.backticked)
+    for at in neutral.literals:
+        if _stands_as_table(clauses, min(at, len(stripped))):
+            return "a string in place of a table"
+    backticked = set(neutral.backticked)
+    for start, end in neutral.quoted + neutral.backticked:
+        qualifier, _ = _qualifier_before(clauses, start)
+        spark_file = (start, end) in backticked and (qualifier or "").lower() in _SPARK_FILE_FORMATS
+        named = spark_file or _PATHLIKE_RE.search(stripped[start:end])
+        if end <= len(stripped) and named and _stands_as_table(clauses, start):
+            return "a quoted path or URL in place of a table"
+    return None
 
 
 def check_read_only(sql: str | None) -> Refusal | None:
@@ -816,7 +1037,11 @@ def check_read_only(sql: str | None) -> Refusal | None:
       4. Contains a forbidden keyword (DML/DDL/TCL/session/pub-sub/lock/prepared/INTO)
       5. Contains a row-level lock clause (`FOR UPDATE` etc.)
       6. Calls a dangerous function, in any dialect the executor serves (`pg_sleep`,
-          `pg_read_file`, `dblink`, `SLEEP`, `GET_LOCK`, `SYSTEM$…`, `OPENROWSET`, ...)
+          `pg_read_file`, `dblink`, `SLEEP`, `GET_LOCK`, `SYSTEM$…`, `OPENROWSET`,
+          `read_csv`, ...)
+      7. Reads a file by naming it as a table: a string, or a quoted path or URL, where a
+          table belongs (`FROM 'x.csv'`, `FROM "/data/x.parquet"`, `(TABLE 'x.csv')`,
+          Spark's ``parquet.`data` ``)
     """
     if not sql or not sql.strip():
         return refuse(RULE_READ_ONLY, detail="empty statement", remediation=_REMEDIATION["empty"])
@@ -901,11 +1126,19 @@ def check_read_only(sql: str | None) -> Refusal | None:
         return refuse(
             RULE_READ_ONLY,
             detail=(
-                f"function `{fn.group(1)}` is not allowed — server-file / OS / "
+                f"function `{fn.group(1)}` is not allowed — server-file / file or URL reader / OS / "
                 "process-control / sleep / lock / notification / remote-SQL functions "
                 "are blocked"
             ),
             remediation=_REMEDIATION["dangerous_function"],
+        )
+
+    target = _file_target(sql, stripped)
+    if target:
+        return refuse(
+            RULE_READ_ONLY,
+            detail=f"{target} is not allowed — it is read as a file or URL, not a table",
+            remediation=_REMEDIATION["file_target"],
         )
     return None
 

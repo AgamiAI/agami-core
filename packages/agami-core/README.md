@@ -1,6 +1,6 @@
 # agami-core
 
-**The governed trust layer between an AI agent and your database.** The importable core behind the
+**The governance layer between AI and your database.** The importable core behind the
 [agami](https://agami.ai) Claude Code skill and MCP server — the semantic model, the shared MCP
 `TOOLS` harness, and the local query executor.
 
@@ -12,7 +12,7 @@ model** where every join is FK-derived or human-approved and every metric is sig
 runtime trusts it. Every answer then ships a **receipt** — the exact SQL it ran and the model
 version it pinned — so a silent join mistake never reaches you as a confident wrong number.
 
-It runs **locally**: credentials, schema, and query results never leave your machine.
+It runs **locally** and makes no network calls of its own: credentials and the semantic model stay in files on your machine.
 
 ## Most people don't `pip install` this
 
@@ -37,6 +37,27 @@ pip install 'agami-core[server]'  # + the networked HTTP MCP server (see below)
 ```
 
 From a checkout, swap in the editable path — `pip install -e 'packages/agami-core[model]'`.
+
+Each database driver is an extra named for its database type: `postgres`, `redshift`, `mysql`,
+`snowflake`, `bigquery`, `duckdb`, `sqlserver`, `oracle`, `databricks`, `trino` (SQLite needs none,
+and `sqlite` is an empty extra so a launcher can name it like the others):
+
+```bash
+pip install 'agami-core[model,postgres]'
+```
+
+## Run the stdio MCP server with uvx
+
+The `agami-core` command starts the local stdio MCP server. With uvx there is nothing to install
+first, but the environment uvx builds holds only what the command names, so name your database's
+driver extra in the same `--with`:
+
+```bash
+uvx --with 'agami-core[model,postgres]' agami-core
+```
+
+That is the command the MCP registry listing runs, with the database type you pick. A driver can't
+be added to that environment later with `pip install`; change the `--with` instead.
 
 ## Importing the library
 
@@ -94,3 +115,5 @@ views), and every environment variable — lives in the docs rather than here:
 - **Homepage** — [agami.ai](https://agami.ai)
 - **License** — fair-code (source-available), the Agami Functional Use License. Self-hosting for your
   own organization is free; serving people outside it needs a commercial license.
+
+<!-- mcp-name: ai.agami/agami-core -->

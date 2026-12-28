@@ -1,7 +1,7 @@
 {
   "name": "agami-core",
-  "description": "The trust layer between AI and your database, so an agent's answers are defensible. Every join, metric, and named filter is confidence-scored and either FK-derived or human-approved via a review dashboard. Every answer ships a SQL receipt showing what ran and which model version it used. Works across Postgres / MySQL / Snowflake / BigQuery / Redshift / SQL Server / Oracle / Databricks / Trino / DuckDB / SQLite. Local-first: credentials, schema, results never leave your machine.",
-  "version": "0.9.34",
+  "description": "The governance layer between AI and your database, so an agent's answers are defensible. Every join, metric, and named filter is confidence-scored and either FK-derived or approved by your team in a review dashboard. Every answer ships a SQL receipt showing what ran and which model version it used. Works across Postgres / MySQL / Snowflake / BigQuery / Redshift / SQL Server / Oracle / Databricks / Trino / DuckDB / SQLite. Runs locally and makes no network calls of its own: credentials and the semantic model stay in files on your machine.",
+  "version": "0.10.0",
   "author": {
     "name": "Agami AI",
     "email": "skills@agami.ai",
@@ -9,5 +9,15 @@
   },
   "homepage": "https://github.com/AgamiAI/agami-core",
   "repository": "https://github.com/AgamiAI/agami-core",
-  "license": "LicenseRef-Agami-FUL"
+  "license": "LicenseRef-Agami-FUL",
+  "keywords": [
+    "database",
+    "governance",
+    "governance-layer",
+    "semantic-layer",
+    "semantic-model",
+    "sql",
+    "postgres",
+    "snowflake"
+  ]
 }
