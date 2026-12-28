@@ -173,6 +173,10 @@ below corresponds to one such version.
   every one of those joins, which a statement can use only once it has that table's columns, and the
   call that names the table returns both. A coded value's label is left out of the domain context
   when it is blank or only repeats the code (`Draft` = Draft); the code itself is always listed.
+- **A table many tables join to is named once** (#747). In an overview, a table that 10 or more
+  tables join to across subject areas (`user` on a CRM model, where nearly every table records who
+  created a row) moves out of each table's list in `cross_area_relationships` into
+  `cross_area_hubs: {joined_from: {table: count}, note}`. On one CRM model it was half the map.
 - **The company summary is sent once** (#747). Onboarding writes the person's answer to the company
   question as the summary in `organization.yaml` and inside `organization.md`, and every schema reply
   carried both. The summary is now left out of the company context when `organization.md` already says

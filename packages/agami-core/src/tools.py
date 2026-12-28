@@ -1706,6 +1706,36 @@ def _cross_area_map(org, scope) -> dict[str, list[str]]:
     return {t: sorted(v) for t, v in sorted(joins.items())}
 
 
+# A table this many others join to is a hub: `user` on a CRM model, where nearly every table records
+# who created and who last changed a row. Listed under every table, one hub was half the map.
+_CROSS_AREA_HUB_MIN = 10
+_CROSS_AREA_HUB_NOTE = (
+    "Tables that many tables join to; joins to them are left out of cross_area_relationships. "
+    "Name a hub beside your table in dataset_names to get the join."
+)
+
+
+def _cross_area_fields(org, scope) -> dict[str, Any]:
+    """The cross-area map, with hubs said once (#747).
+
+    A table at least `_CROSS_AREA_HUB_MIN` others join to is listed under `cross_area_hubs` with how
+    many join to it, and left out of each table's list there. The map keeps its shape, so a reader
+    of it sees fewer edges and never a different kind of value."""
+    joins = _cross_area_map(org, scope)
+    reached: dict[str, int] = {}
+    for targets in joins.values():
+        for t in targets:
+            reached[t] = reached.get(t, 0) + 1
+    hubs = {t: n for t, n in sorted(reached.items()) if n >= _CROSS_AREA_HUB_MIN}
+    if not hubs:
+        return {"cross_area_relationships": joins}
+    kept = {f: [t for t in ts if t not in hubs] for f, ts in joins.items()}
+    return {
+        "cross_area_relationships": {f: ts for f, ts in kept.items() if ts},
+        "cross_area_hubs": {"joined_from": hubs, "note": _CROSS_AREA_HUB_NOTE},
+    }
+
+
 # Column-detail keys that make a column worth sending in full even when its group wasn't asked for:
 # a caveat, a cleaning rule or a date encoding changes how the column must be written, and a
 # sensitive flag changes whether it may be projected.
@@ -2655,7 +2685,7 @@ def _schema_payload(
         # The join mechanics (columns, `on`, cardinality, trust) stay off this tier deliberately:
         # a `dataset_names` call returns them on its own `relationships` and `joins_to_other_tables`, so
         # repeating every relationship object here would restate what the next call states better.
-        "cross_area_relationships": _cross_area_map(org, scope),
+        **_cross_area_fields(org, scope),
         **_metric_index_fields(metrics),
         "large_tables": _large_tables(org),
     }
@@ -2663,8 +2693,8 @@ def _schema_payload(
     # key. It also keeps the old emptiness test working: the block was a list, so a client writing
     # `if response["cross_area_relationships"]:` read False on a model with no cross-area edges —
     # and an empty MAP is truthy, so leaving it in place would silently flip that branch.
-    if not result["cross_area_relationships"]:
-        del result["cross_area_relationships"]
+    if not result.get("cross_area_relationships"):
+        result.pop("cross_area_relationships", None)
     # At area scope the map is that one area. `subject_areas` is not emitted at all on the table
     # tier — that branch does not call this function.
     areas = [sa for sa in org.subject_areas if scope.level == "datasource" or sa.name == scope.area]

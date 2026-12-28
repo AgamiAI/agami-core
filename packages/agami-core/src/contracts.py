@@ -171,6 +171,8 @@ class DatasourceSchemaResult(_Contract):
     # Pass 1 (index): subject areas + cross-area relationships.
     subject_areas: list[SubjectAreaSummary] | None = None
     cross_area_relationships: CrossAreaMap | None = None
+    # Tables many tables join to, said once: `{joined_from: {table: count}, note}` (#747).
+    cross_area_hubs: dict[str, Any] | None = None
     # The never-hide net: every described metric in scope, a count of the undescribed rest (#406),
     # and the tables big enough to matter.
     metric_index: dict[str, Any] | None = None
