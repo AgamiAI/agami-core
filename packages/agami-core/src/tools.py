@@ -1842,7 +1842,8 @@ def _table_contexts(org, table_names: list[str], L, index=None) -> dict[str, Any
 
 
 def _split_other_joins(
-    relationships: list[dict[str, Any]], requested: set[str], schemas: dict[str, Any]
+    relationships: list[dict[str, Any]], requested: set[str], schemas: dict[str, Any],
+    shared_names: "frozenset[str]" = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split a table reply's joins (#477, #747): edges between two requested tables stay in full; the
     tables a requested one could also join are listed by name, as `{from, tables}`.
@@ -1850,7 +1851,10 @@ def _split_other_joins(
     How to join a table nobody asked for was thousands of characters on a hub table (`user`), and the
     statement needs that table's columns as well: the call that names it returns both. Two kinds of
     edge stay whole: one with a non-default `executable`, which says the join runs elsewhere, and one
-    whose own end a bare `from` could not identify."""
+    whose own end a bare `from` could not identify.
+
+    `shared_names` holds the bare names (lower case) declared under more than one schema: a listed
+    table of such a name is written `schema.table`, or passing it back would return every copy."""
     from semantic_model.models import table_key
 
     returned_keys = {table_key(n, sch) for n, sch in schemas.items()}
@@ -1882,9 +1886,11 @@ def _split_other_joins(
         if sum(1 for _, bare in returned_keys if bare == near_bare) > 1:
             kept.append(r)
             continue
-        # The spelling `dataset_names` resolves: an edge may already be written `schema.table`.
+        # The spelling `dataset_names` resolves to this one table: an edge may already be written
+        # `schema.table`, and a name declared under two schemas needs its own.
         if (far_schema and "." not in far
-                and far_schema != schemas.get(near, schemas.get(_bare_name(near or "")))):
+                and (far_schema != schemas.get(near, schemas.get(_bare_name(near or "")))
+                     or far.lower() in shared_names)):
             far = f"{far_schema}.{far}"
         if far not in others.setdefault(near, []):
             others[near].append(far)
@@ -3045,7 +3051,13 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 _note_miss("table", n, searched, hinted=hinted)
         requested = {_bare_name(n) for n in ctx["tables"]} | set(ctx["tables"])
         schemas = {n: t.get("schema") for n, t in ctx["tables"].items() if isinstance(t, dict)}
-        kept_joins, other_joins = _split_other_joins(ctx["relationships"], requested, schemas)
+        seen_in: dict[str, set[str]] = {}
+        for sa in org.subject_areas:
+            for t in sa.tables_defined:
+                seen_in.setdefault(_bare_name(t.name).lower(), set()).add((t.schema_name or "").lower())
+        shared_names = frozenset(n for n, s in seen_in.items() if len(s) > 1)
+        kept_joins, other_joins = _split_other_joins(
+            ctx["relationships"], requested, schemas, shared_names)
         result: dict[str, Any] = {
             "datasource": profile,
             "organization": org.description or None,

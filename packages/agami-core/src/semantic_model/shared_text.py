@@ -26,14 +26,18 @@ SOURCE_TEXT_TARGET = 4_000
 _MIN_SENTENCE = 40
 
 
+def _uncommented(text: str) -> str:
+    return re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL)
+
+
 def _plain(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL)).strip()
+    return re.sub(r"\s+", " ", _uncommented(text)).strip()
 
 
 def _sentences(text: str) -> list[str]:
     """Each sentence of a Markdown text, folded for comparison: no markup, one space, one case."""
     out: list[str] = []
-    for line in re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL).splitlines():
+    for line in _uncommented(text).splitlines():
         line = re.sub(r"^\s*(#+|[-*+]|\d+[.)]|>)\s*", "", line)
         line = re.sub(r"[*_`]", "", line)
         for s in re.split(r"(?<=[.!?])\s+", line):
@@ -46,13 +50,19 @@ def _sentences(text: str) -> list[str]:
 def summary_is_repeated(description: str | None, narrative: str) -> bool:
     """Whether the company narrative already says the record's one-line summary, word for word.
 
-    Onboarding writes the person's answer to both, so without this check every reply carried it twice."""
+    Onboarding writes the person's answer to both, so without this check every reply carried it twice.
+    Whole words only, and never a summary short enough to turn up by chance: "Retail" is not said by
+    "we sell to retailers", and dropping it would lose the only place it is said."""
     summary = _plain(description or "").casefold()
-    return bool(summary) and summary in _plain(narrative).casefold()
+    if len(summary) < _MIN_SENTENCE:
+        return False
+    return re.search(rf"(?<!\w){re.escape(summary)}(?!\w)", _plain(narrative).casefold()) is not None
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    # `replace`, not strict: a file that won't decode is still measured, and this check must never be
+    # what fails a deploy.
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
 
 def check(artifacts_dir: str | Path) -> dict[str, Any]:
@@ -69,11 +79,14 @@ def check(artifacts_dir: str | Path) -> dict[str, Any]:
     company_md = _read(OR.narrative_path(art))
     if record and record.description and not summary_is_repeated(record.description, company_md):
         files["organization.yaml (description)"] = record.description
-    files["organization.md"] = company_md
+    # The company narrative is deployed only beside a company record, so only then is it sent.
+    files["organization.md"] = company_md if record else ""
     files["USER_MEMORY.md"] = _read(art / "USER_MEMORY.md")
     shared = sum(len(_plain(t)) for t in files.values())
     sources: dict[str, int] = {}
-    for prof in sorted(p for p in art.iterdir() if p.is_dir() and (p / "datasource.yaml").exists()):
+    # Skips `local/` as model_deploy does: it holds secrets, never a datasource.
+    for prof in sorted(p for p in art.iterdir() if p.is_dir() and p.name != "local"
+                       and (p / "datasource.yaml").exists()):
         text = _read(prof / "datasource.md")
         files[f"{prof.name}/datasource.md"] = text
         sources[prof.name] = len(_plain(text))

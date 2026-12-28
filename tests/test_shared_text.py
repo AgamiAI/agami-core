@@ -38,7 +38,9 @@ def _arts(tmp_path: Path, *, description=SUMMARY, company="", memory="", sources
         (art / name).mkdir()
         (art / name / "datasource.yaml").write_text(f"datasource: {name}\n")
         (art / name / "datasource.md").write_text(text)
-    (art / "local").mkdir()  # never read as a datasource
+    (art / "local").mkdir()  # never read as a datasource, even with a model file in it
+    (art / "local" / "datasource.yaml").write_text("datasource: local\n")
+    (art / "local" / "datasource.md").write_text("w" * 9_000)
     return art
 
 
@@ -86,3 +88,25 @@ def test_a_tidy_organization_gets_no_warning(tmp_path, capsys):
                 sources={"crm": "Opportunities close on the last day of a quarter."})
     assert cli.main(["context-check", str(art)]) == 0
     assert json.loads(capsys.readouterr().out)["warnings"] == []
+
+
+def test_a_short_summary_or_a_word_inside_another_is_not_a_repeat():
+    """Dropping the summary on a chance match would lose the only place it is said."""
+    long = "A regional bank serving small businesses across three states."
+    assert shared_text.summary_is_repeated(long, f"About us. {long} Founded 1990.")
+    assert not shared_text.summary_is_repeated(long, f"About us. Not {long[:-1]}s and more.")
+    assert not shared_text.summary_is_repeated("Retail", "We sell to retailers in every state.")
+    assert not shared_text.summary_is_repeated(long + "x", f"{long}xy")
+
+
+def test_the_company_narrative_counts_only_beside_a_company_record(tmp_path):
+    """model_deploy writes organization.md only when organization.yaml exists, so only then is it sent."""
+    art = _arts(tmp_path, company="x" * 5_000)
+    (art / "organization.yaml").unlink()
+    assert shared_text.check(art)["shared_chars"] == 0
+
+
+def test_a_file_that_will_not_decode_is_still_measured(tmp_path):
+    art = _arts(tmp_path, sources={"crm": ""})
+    (art / "crm" / "datasource.md").write_bytes(b"caf\xe9 " * 1_000)
+    assert shared_text.check(art)["datasource_chars"]["crm"] > 4_000

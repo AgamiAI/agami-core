@@ -769,7 +769,9 @@ def build_server(
     `lead_instructions` goes IN FRONT of `server_instructions()`, also never replacing it. Some clients
     keep only the start of a server's instructions (Claude Code keeps the first 4,096 characters), so a
     consumer whose own rules matter in every conversation needs a way to put them where they survive.
-    Like `extra_instructions` it can add but not remove: the base text follows it whole. None = no-op.
+    Like `extra_instructions` it can add but not remove: the base text follows it whole. Keep it short:
+    in a client that keeps only the start, every character of the lead is one of core's own that
+    client no longer sees, the PII and receipt rules among them. None = no-op.
 
     `visibility(tool_name) -> bool` narrows the surface PER REQUEST. None (the default) is exactly
     today's behaviour: the whole registry, listed and callable. It exists because a registry assembled

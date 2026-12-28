@@ -157,7 +157,13 @@ def _warn_on_background_text(artifacts_dir: Path) -> None:
     turned off."""
     from semantic_model import shared_text
 
-    for line in shared_text.check(artifacts_dir)["warnings"]:
+    try:
+        warnings = shared_text.check(artifacts_dir)["warnings"]
+    except Exception as e:  # noqa: BLE001 — advice only; the model is already deployed
+        print(f"model_deploy: could not measure the background text: {type(e).__name__}",
+              file=sys.stderr)
+        return
+    for line in warnings:
         print(f"model_deploy: {line}", file=sys.stderr)
 
 

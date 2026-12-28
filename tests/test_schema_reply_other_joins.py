@@ -95,6 +95,16 @@ def test_a_table_in_another_schema_is_listed_by_the_name_that_opens_it():
     assert listed["tables"] == ["dates", "ref.regions", "ref.places", "archive.notes"]
 
 
+def test_a_name_declared_under_two_schemas_is_listed_with_its_own():
+    """`customers` in both `public` and `archive`: a bare name passed back would return both."""
+    edge = _edge("orders", "customers", "customer_id", "id")
+    _, other = tools._split_other_joins([edge], REQ - {"customers"}, SCHEMAS)
+    assert other == [{"from": "orders", "tables": ["customers"]}]
+    _, other = tools._split_other_joins(
+        [edge], REQ - {"customers"}, SCHEMAS, frozenset({"customers"}))
+    assert other == [{"from": "orders", "tables": ["public.customers"]}]
+
+
 def test_the_shared_contract_declares_it():
     import contracts
 
