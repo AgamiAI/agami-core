@@ -36,8 +36,20 @@ def _plain(text: str) -> str:
 
 def _sentences(text: str) -> list[str]:
     """Each sentence of a Markdown text, folded for comparison: no markup, one space, one case."""
-    out: list[str] = []
+    # A sentence wrapped over two lines is still one sentence, so lines are joined into blocks first.
+    # A blank line, a heading, a list item, a quote or a table row starts a new block.
+    blocks: list[str] = []
+    joinable = False
     for line in _uncommented(text).splitlines():
+        starts_block = re.match(r"^\s*(#+|[-*+]|\d+[.)]|>|\|)\s", line) is not None
+        if line.strip() and joinable and not starts_block:
+            blocks[-1] += " " + line.strip()
+        else:
+            blocks.append(line)
+        # A heading or a table row is whole on its line; text after one starts its own block.
+        joinable = bool(line.strip()) and not re.match(r"^\s*(#+\s|\|)", line)
+    out: list[str] = []
+    for line in blocks:
         line = re.sub(r"^\s*(#+|[-*+]|\d+[.)]|>)\s*", "", line)
         line = re.sub(r"[*_`]", "", line)
         for s in re.split(r"(?<=[.!?])\s+", line):

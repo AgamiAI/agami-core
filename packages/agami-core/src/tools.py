@@ -3051,10 +3051,15 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 _note_miss("table", n, searched, hinted=hinted)
         requested = {_bare_name(n) for n in ctx["tables"]} | set(ctx["tables"])
         schemas = {n: t.get("schema") for n, t in ctx["tables"].items() if isinstance(t, dict)}
+        from semantic_model.models import table_key
+
+        # `table_key`, not the schema field alone: `public.customers` with no field still names its
+        # schema, and two such definitions are two tables.
         seen_in: dict[str, set[str]] = {}
         for sa in org.subject_areas:
             for t in sa.tables_defined:
-                seen_in.setdefault(_bare_name(t.name).lower(), set()).add((t.schema_name or "").lower())
+                schema, bare = table_key(t.name, t.schema_name)
+                seen_in.setdefault(bare, set()).add(schema)
         shared_names = frozenset(n for n, s in seen_in.items() if len(s) > 1)
         kept_joins, other_joins = _split_other_joins(
             ctx["relationships"], requested, schemas, shared_names)

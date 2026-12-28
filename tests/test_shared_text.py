@@ -110,3 +110,24 @@ def test_a_file_that_will_not_decode_is_still_measured(tmp_path):
     art = _arts(tmp_path, sources={"crm": ""})
     (art / "crm" / "datasource.md").write_bytes(b"caf\xe9 " * 1_000)
     assert shared_text.check(art)["datasource_chars"]["crm"] > 4_000
+
+
+def test_a_sentence_wrapped_over_two_lines_is_still_found(tmp_path):
+    wrapped = "Invoices in the billing system win whenever\nthe two systems disagree about an amount.\n"
+    art = _arts(tmp_path, company=f"## Rules\n{wrapped}",
+                sources={"crm": f"{RULE}\n"})
+    assert [r["files"] for r in shared_text.check(art)["repeated"]] == [
+        ["organization.md", "crm/datasource.md"]]
+
+
+def test_a_heading_list_item_or_table_row_is_never_joined_to_the_next_line():
+    text = ("## A heading that is long enough to count as a sentence\nBody line one.\n"
+            "- A list item that runs long enough to be counted on its own\n"
+            "- Another list item that runs long enough to be counted alone\n"
+            "| a table row that is long enough to be counted | x |\nTrailing prose after it.\n")
+    assert shared_text._sentences(text) == [
+        "a heading that is long enough to count as a sentence",
+        "a list item that runs long enough to be counted on its own",
+        "another list item that runs long enough to be counted alone",
+        "| a table row that is long enough to be counted | x |",
+    ]
