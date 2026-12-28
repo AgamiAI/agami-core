@@ -151,6 +151,22 @@ def _deploy_org_record(store: Store, artifacts_dir: Path, org_id: str | None = N
             model_store.write_memory(store, "", datasource_doc=narrative.read_text(encoding="utf-8"), org_id=org_id)
 
 
+def _warn_on_background_text(artifacts_dir: Path) -> None:
+    """Say when the hand-written text every reply carries is long or repeats itself (#747). A warning,
+    never a failure: the model is still correct, and a check that blocked a deploy over prose would be
+    turned off."""
+    from semantic_model import shared_text
+
+    try:
+        warnings = shared_text.check(artifacts_dir)["warnings"]
+    except Exception as e:  # noqa: BLE001 — advice only; the model is already deployed
+        print(f"model_deploy: could not measure the background text: {type(e).__name__}",
+              file=sys.stderr)
+        return
+    for line in warnings:
+        print(f"model_deploy: {line}", file=sys.stderr)
+
+
 def deploy_models(store: Store, artifacts_dir: Path, org_id: str | None = None) -> list[str]:
     """Load every datasource model under `artifacts_dir` (a *directory* with an `datasource.yaml`) into the store.
     Returns the datasources loaded. The `local/` dir (gitignored secrets/state) and any non-directory or
@@ -211,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         _deploy_user_memory(store, artifacts_dir)  # install-global USER_MEMORY.md, once
         _deploy_org_record(store, artifacts_dir)  # deployment-level company record, once (F15)
+        _warn_on_background_text(artifacts_dir)
     except Exception as e:  # noqa: BLE001 — any load/write failure is a clean fail-closed exit, not a traceback
         print(f"model_deploy: failed: {e}", file=sys.stderr)
         return 1

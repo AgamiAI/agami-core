@@ -207,3 +207,20 @@ def test_a_model_still_loads_when_it_declares_the_deprecated_field(tmp_path, mon
     (root / "datasource.yaml").write_text(yaml.safe_dump(doc))
     org = L.load_datasource(root)
     assert len(org.cross_subject_area_relationships) == 5
+
+
+def test_a_table_many_tables_join_is_said_once_as_a_hub(monkeypatch):
+    """`user` joined from twelve tables: listed once with its count, not under all twelve (#747)."""
+    joins = {f"t{i:02}": ["user"] for i in range(12)}
+    joins["t00"] = ["accounts", "user"]
+    monkeypatch.setattr(tools, "_cross_area_map", lambda org, scope: joins)
+    out = tools._cross_area_fields(None, None)
+    assert out["cross_area_relationships"] == {"t00": ["accounts"]}
+    assert out["cross_area_hubs"]["joined_from"] == {"user": 12}
+    assert "dataset_names" in out["cross_area_hubs"]["note"]
+
+
+def test_below_the_hub_threshold_the_map_is_unchanged(monkeypatch):
+    joins = {f"t{i}": ["user"] for i in range(tools._CROSS_AREA_HUB_MIN - 1)}
+    monkeypatch.setattr(tools, "_cross_area_map", lambda org, scope: joins)
+    assert tools._cross_area_fields(None, None) == {"cross_area_relationships": joins}

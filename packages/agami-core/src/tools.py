@@ -143,8 +143,8 @@ _SHARED_INSTRUCTIONS = (
     "Flow: (1) list_datasources, then get_datasource_schema for the datasource the question "
     "touches (it sizes itself — pass `area` or `dataset_names` to SCOPE it, `query` to rank "
     "metrics; a `dataset_names` call also returns those tables' joins and metrics, so it is what "
-    "you need to write the SQL; joins to tables you didn't name come as key lists under "
-    "`joins_to_other_tables`, so name every table you will query). (2) Examples-first — call get_prompt_examples with the user's "
+    "you need to write the SQL; `joins_to_other_tables` only lists the names of tables you could also "
+    "join, so name every table you will query). (2) Examples-first — call get_prompt_examples with the user's "
     "question as `query` and mirror the closest match; use metric `calculation`/`binding` "
     "verbatim. (3) execute_sql (the safety pass runs inside it; "
     "a table's declared `default_filters` are NOT applied — write one into the SQL yourself if "
@@ -171,6 +171,8 @@ _SHARED_INSTRUCTIONS = (
     "own entry is out of scope however obvious it looks beside the ones that are there. The same "
     "holds for area, table and metric names: copy them from a response, never from the user's "
     "wording. A "
+    "column group showing a `column_count` has columns the reply left out: open it before "
+    "concluding one is missing. A "
     "response sized down to `summary` or `index` carries no columns at all, so ask for the "
     "tables you are about to write (`dataset_names`) before concluding a column is missing.\n"
     "A scope refusal is a repair, not a dead end. `status:'refused'` on rule `column_scope` or "
@@ -1451,7 +1453,10 @@ def _distill_for_llm(text: str | None) -> str:
 # `mode="full"`, so a single tool result can't blow the context window.
 _AUTO_FULL_MAX_AREAS = 12  # <= this -> full
 _AUTO_SUMMARY_MAX_AREAS = 50  # <= this -> summary; above -> index
-_SCHEMA_CHAR_BUDGET = 60_000  # decoded len(json.dumps(...)) ceiling (~15K tokens)
+# Measured on the whole reply as sent, domain context included: a client that replaces a tool result
+# over ~50K characters with a short preview loses everything in it, so the reply has to be what fits,
+# not the part of it that was convenient to measure (#747).
+_SCHEMA_CHAR_BUDGET = 45_000
 _SCHEMA_MODE_DOWNGRADE = {"full": "summary", "summary": "index", "index": None}
 _LARGE_TABLE_ROWS = 1_000_000  # tables at/above this surface in `large_tables` in every mode
 
@@ -1701,6 +1706,36 @@ def _cross_area_map(org, scope) -> dict[str, list[str]]:
     return {t: sorted(v) for t, v in sorted(joins.items())}
 
 
+# A table this many others join to is a hub: `user` on a CRM model, where nearly every table records
+# who created and who last changed a row. Listed under every table, one hub was half the map.
+_CROSS_AREA_HUB_MIN = 10
+_CROSS_AREA_HUB_NOTE = (
+    "Tables that many tables join to; joins to them are left out of cross_area_relationships. "
+    "Name a hub beside your table in dataset_names to get the join."
+)
+
+
+def _cross_area_fields(org, scope) -> dict[str, Any]:
+    """The cross-area map, with hubs said once (#747).
+
+    A table at least `_CROSS_AREA_HUB_MIN` others join to is listed under `cross_area_hubs` with how
+    many join to it, and left out of each table's list there. The map keeps its shape, so a reader
+    of it sees fewer edges and never a different kind of value."""
+    joins = _cross_area_map(org, scope)
+    reached: dict[str, int] = {}
+    for targets in joins.values():
+        for t in targets:
+            reached[t] = reached.get(t, 0) + 1
+    hubs = {t: n for t, n in sorted(reached.items()) if n >= _CROSS_AREA_HUB_MIN}
+    if not hubs:
+        return {"cross_area_relationships": joins}
+    kept = {f: [t for t in ts if t not in hubs] for f, ts in joins.items()}
+    return {
+        "cross_area_relationships": {f: ts for f, ts in kept.items() if ts},
+        "cross_area_hubs": {"joined_from": hubs, "note": _CROSS_AREA_HUB_NOTE},
+    }
+
+
 # Column-detail keys that make a column worth sending in full even when its group wasn't asked for:
 # a caveat, a cleaning rule or a date encoding changes how the column must be written, and a
 # sensitive flag changes whether it may be projected.
@@ -1836,80 +1871,92 @@ def _table_contexts(org, table_names: list[str], L, index=None) -> dict[str, Any
     return {"tables": contexts, "relationships": L._merge_lean_pairs(relationships)}
 
 
-_FLIP = {"many_to_one": "one_to_many", "one_to_many": "many_to_one"}
-# Which side an outer join keeps follows the endpoints: `a LEFT JOIN b` read from b is `b RIGHT JOIN a`.
-_FLIP_JOIN = {"LEFT": "RIGHT", "RIGHT": "LEFT"}
-
-
-def _compact_other_joins(
-    relationships: list[dict[str, Any]], requested: set[str], schemas: dict[str, Any]
+def _split_other_joins(
+    relationships: list[dict[str, Any]], requested: set[str], schemas: dict[str, Any],
+    shared_names: "frozenset[str]" = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split a table reply's joins (#477): edges between two requested tables stay in full; an edge
-    to a table the caller didn't request becomes one compact entry per (table, requested table,
-    cardinality), listing its keys as `"requested_col=other_col"`.
+    """Split a table reply's joins (#477, #747): edges between two requested tables stay in full; the
+    tables a requested one could also join are listed by name, as `{from, tables}`.
 
-    Those edges were most of a table reply, and a caller's SQL almost always uses only the tables it
-    asked for. The compact entry still says how to join, so the rare statement that reaches a
-    further table needs no second call. Cardinality is stated from the requested table's side,
-    because that is the side a join would multiply. An edge with its own `on` condition (a join on a
-    natural key that also filters to the current version) keeps that condition verbatim under `on`.
-    Only a non-default `executable` stays in `relationships`: it says the join runs elsewhere."""
+    How to join a table nobody asked for was thousands of characters on a hub table (`user`), and the
+    statement needs that table's columns as well: the call that names it returns both. Two kinds of
+    edge stay whole: one with a non-default `executable`, which says the join runs elsewhere, and one
+    whose own end a bare `from` could not identify.
+
+    `shared_names` holds the bare names (lower case) declared under more than one schema: a listed
+    table of such a name is written `schema.table`, or passing it back would return every copy."""
     from semantic_model.models import table_key
 
     returned_keys = {table_key(n, sch) for n, sch in schemas.items()}
     kept: list[dict[str, Any]] = []
-    grouped: dict[tuple, dict[str, list[str]]] = {}
+    others: dict[str, list[str]] = {}
     for r in relationships:
         frm, to = r.get("from_table"), r.get("to_table")
         # Bare names: an edge may still be written `schema.table`, and a qualified name that missed
-        # here would compact a join between two requested tables, or read it from the wrong side.
+        # here would list a join between two requested tables, or read it from the wrong side.
         frm_in = _bare_name(frm or "") in requested or frm in requested
         to_in = _bare_name(to or "") in requested or to in requested
-        # Only a nonblank `on` is a condition join, as the model reads it; `on: ""` beside keys is not.
-        cond = (r.get("on") or "").strip()
         if (frm_in and to_in) or "executable" in r:
             kept.append(r)
             continue
-        forward = frm_in
-        near, far = (frm, to) if forward else (to, frm)
+        near, far = (frm, to) if frm_in else (to, frm)
+        near_schema, far_schema = r.get("from_schema"), r.get("to_schema")
+        if not frm_in:
+            near_schema, far_schema = far_schema, near_schema
         # Edges are gathered by bare name, so one may start from a same-named table in another
-        # schema. Compacted, it would read as a join from the table this reply returned: keep it whole.
+        # schema. Listed, it would read as a join from the table this reply returned: keep it whole.
         # So does one whose schema no returned table confirms, including a returned table with no
-        # schema of its own: compacted, `from: orders` would lose the schema the edge declares.
-        near_schema = r.get("from_schema") if forward else r.get("to_schema")
+        # schema of its own: listed, `from: orders` would lose the schema the edge declares.
         if near_schema and table_key(near or "", near_schema) not in returned_keys:
             kept.append(r)
             continue
-        # Two returned tables share the near name (`public.orders` and `archive.orders`): a compact
-        # `from: orders` could not say which one the join leaves from, so the edge stays whole.
+        # Two returned tables share the near name (`public.orders` and `archive.orders`): `from:
+        # orders` could not say which one the join leaves from, so the edge stays whole.
         near_bare = _bare_name(near or "").lower()
         if sum(1 for _, bare in returned_keys if bare == near_bare) > 1:
             kept.append(r)
             continue
-        rel, join_type = r.get("relationship"), r.get("join_type")
-        if not forward:
-            rel = _FLIP.get(rel, rel)
-            join_type = _FLIP_JOIN.get((join_type or "LEFT").upper(), join_type)
-        far_schema = r.get("to_schema") if forward else r.get("from_schema")
-        # A condition join and a key join to the same table are separate entries, so a reader never
-        # wonders whether `keys` and `on` are alternatives or meant together.
-        key = (far, near, rel, join_type, far_schema, bool(cond))
-        slot = grouped.setdefault(key, {"keys": [], "on": []})
-        if cond:
-            slot["on"].append(r["on"])
-            continue
-        pairs = r.get("column_pairs") or [[r.get("from_column"), r.get("to_column")]]
-        slot["keys"].extend(f"{a}={b}" if forward else f"{b}={a}" for a, b in pairs)
-    compact: list[dict[str, Any]] = []
-    for (far, near, rel, join_type, far_schema, _), slot in grouped.items():
-        item: dict[str, Any] = {"table": far, "from": near, "relationship": rel}
-        item.update({k: v for k, v in slot.items() if v})
-        if far_schema and far_schema != schemas.get(near, schemas.get(_bare_name(near or ""))):
-            item["schema"] = far_schema
-        if join_type and join_type.upper() != "LEFT":
-            item["join_type"] = join_type
-        compact.append(item)
-    return kept, compact
+        # The spelling `dataset_names` resolves to this one table: an edge may already be written
+        # `schema.table`, and a name declared under two schemas needs its own.
+        if (far_schema and "." not in far
+                and (far_schema != schemas.get(near, schemas.get(_bare_name(near or "")))
+                     or far.lower() in shared_names)):
+            far = f"{far_schema}.{far}"
+        if far not in others.setdefault(near, []):
+            others[near].append(far)
+    return kept, [{"from": n, "tables": t} for n, t in others.items()]
+
+
+def _shorten_table_reply(result: dict[str, Any], fits: "Callable[[dict[str, Any]], bool]") -> None:
+    """Bring a table reply that would not arrive under the budget (#747).
+
+    Only the column names of groups this reply doesn't open go, largest group first and only until
+    the reply fits. Each group keeps its description and a count, and the notice names the call that
+    brings the names back.
+    Never shortened: columns sent in full, joins between the named tables, metrics, ambiguities and
+    domain rules. Losing one of those changes an answer without anyone seeing it."""
+    if fits(result):
+        return
+    closed = []
+    for tinfo in result["tables"].values():
+        if isinstance(tinfo, dict) and tinfo.get("column_groups"):
+            sent = {c["name"] for c in tinfo["columns"]}
+            # Read off the reply rather than the request, so `orders.dates` opens it on that table
+            # and not on every table with a group of that name.
+            closed += [g for g in tinfo["column_groups"].values() if not sent.issuperset(g["columns"])]
+    counted = False
+    for g in sorted(closed, key=lambda g: len(json.dumps(g["columns"])), reverse=True):
+        if fits(result):
+            break
+        g["column_count"] = len(g.pop("columns"))
+        counted = True
+    if counted:
+        result["truncated"] = True
+        result["next_action"] = (
+            "Response was shortened to fit the context budget. A column group with a `column_count` "
+            "has columns not named here: open it with `column_groups` before using one, and never "
+            "guess a name."
+            + (" Naming fewer tables per call returns more detail." if len(result["tables"]) > 1 else ""))
 
 
 def _bare_name(name: str) -> str:
@@ -2638,7 +2685,7 @@ def _schema_payload(
         # The join mechanics (columns, `on`, cardinality, trust) stay off this tier deliberately:
         # a `dataset_names` call returns them on its own `relationships` and `joins_to_other_tables`, so
         # repeating every relationship object here would restate what the next call states better.
-        "cross_area_relationships": _cross_area_map(org, scope),
+        **_cross_area_fields(org, scope),
         **_metric_index_fields(metrics),
         "large_tables": _large_tables(org),
     }
@@ -2646,8 +2693,8 @@ def _schema_payload(
     # key. It also keeps the old emptiness test working: the block was a list, so a client writing
     # `if response["cross_area_relationships"]:` read False on a model with no cross-area edges —
     # and an empty MAP is truthy, so leaving it in place would silently flip that branch.
-    if not result["cross_area_relationships"]:
-        del result["cross_area_relationships"]
+    if not result.get("cross_area_relationships"):
+        result.pop("cross_area_relationships", None)
     # At area scope the map is that one area. `subject_areas` is not emitted at all on the table
     # tier — that branch does not call this function.
     areas = [sa for sa in org.subject_areas if scope.level == "datasource" or sa.name == scope.area]
@@ -2749,13 +2796,14 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
 
     **Scope is what the caller DECLARES**, and nothing inside it is hidden. `area="<name>"` narrows
     to one subject area; `dataset_names=[...]` narrows to those tables and returns their columns,
-    their JOINS and the metrics that apply to them (an explicit scope is respected — no downgrade).
+    their JOINS and the metrics that apply to them (an explicit scope is respected: never
+    downgraded to a mode without columns, only shortened as `next_action` says).
     Give neither and the scope is the whole datasource. The cross-area metric bucket belongs to no
     area, so it is in scope at every tier. `query` and `metric_names` do NOT scope — they rank and
     select which metrics come back in full detail. The response echoes the `scope` it resolved.
 
     `mode="auto"` (default) picks verbosity by the IN-SCOPE subject-area count (full <=12, summary
-    <=50, index 51+); a hard ~60K-char budget then downgrades one rung at a time
+    <=50, index 51+); a hard 45K-char budget on the whole reply then downgrades one rung at a time
     (full→summary→index) even for an explicit `mode="full"`, setting `truncated=true`.
     `metric_index` (name->description for every described metric in scope, the rest counted) +
     `large_tables` are always present. Plus datasource.md / USER_MEMORY.md domain context, in the
@@ -2930,8 +2978,72 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
     # identical on every response is a thing to name, not to repeat.
     dialect = {"engine": engine, "rules_from": "list_datasources"} if engine else None
 
+    # What every reply ends with, whatever its tier; measured with it.
+    # The boundary the never-hide guarantee is relative to. A guarantee stated against a scope is
+    # only honest if the reader can see which scope they got.
+    tail: dict[str, Any] = {"scope": {"level": scope.level, "area": scope.area, "tables": list(scope.tables)}}
+    # What execute_sql must be sent back on a hosted deployment (#364).
+    tail["model_version"] = model_version
+    # Measured but never shed: dropping it would be the silent drop it exists to end.
+    if unknown_metrics:
+        tail["unknown_metric_names"] = unknown_metrics
+
+    # The prose rides INSIDE the JSON, as `domain_context` (#477): it used to follow the object as
+    # text, which a client's JSON parser rejects ("Extra data"), so a reply offloaded to a file
+    # couldn't be read back as one document.
+    # Built before the tiers below, because it is part of the size they have to fit.
+    parts: list[str] = []
+    # Domain context = the human's datasource.md narrative + the model-DERIVED summary
+    # (subject areas, conventions, decoded glossary) assembled fresh from the structured model.
+    # Source (datasource.md / USER_MEMORY.md text) comes from the DB under the DB backend, files
+    # otherwise — so a DB-only deploy reads no files at runtime.
+    from semantic_model import org_draft as _OD
+
+    # Two-level context: the shared COMPANY block from the deployment record + this datasource's own
+    # narrative + derived summary. All the text is read on ONE DB connection (see _context_sources). No
+    # record ⇒ compose_org_context degrades to the single-level output, so a deployment without a record
+    # is unaffected.
+    # Below the overview, the domain context is cut to what the call in hand needs (#419). It used
+    # to be the same ~25K characters on every tier, a third of everything a run of real questions
+    # received, and a question makes several schema calls. What stays on every tier is the
+    # narrative (`datasource.md`): its rules change answers, and a conversation can reach SQL
+    # without ever making the overview call, so it cannot depend on the client having seen it.
+    # What is cut is decided by the arguments alone, never by a guess about what the client
+    # already holds: the subject-area listing, which only the overview needs, and the datasource
+    # glossary entries that name none of the tables in scope. The company glossary stays whole:
+    # its terms are business vocabulary, not table names. The pointer says where the rest is.
+    scoped = _scope_tables(org, scope)
+    domain_context = _OD.compose_org_context(
+        record,
+        [org],
+        company_narrative=company_md,
+        source_narratives=[org_md_raw],
+        # Never the area list: the overview's JSON carries it as `subject_areas`, and a scoped call
+        # doesn't need it. Counts, the narrative and the glossary are duplicated nowhere.
+        with_area_list=False,
+        glossary_tables=scoped,
+    )
+    if domain_context:
+        parts.append(f"## Domain context\n{domain_context}")
+        if scoped is not None:
+            parts.append(
+                "\nThis is the domain context for the tables in scope. Glossary terms for other "
+                "tables and the subject-area list come with `get_datasource_schema` called "
+                "without `area` or `dataset_names`."
+            )
+    user_mem = _distill_for_llm(user_md_raw)
+    if user_mem:
+        parts.append(f"\n## USER_MEMORY.md (cross-database preferences)\n{user_mem}")
+    if parts:
+        tail["domain_context"] = "\n".join(parts).strip()
+
+    def fits(reply: dict[str, Any]) -> bool:
+        sent = json.dumps({**reply, **tail}, separators=REPLY_SEPARATORS, default=str)
+        return len(sent) <= _SCHEMA_CHAR_BUDGET
+
     if scope.level == "table":
-        # Explicit table scope — full detail for the named tables, no budget downgrade. Build the
+        # Explicit table scope — full detail for the named tables, shortened only by
+        # `_shorten_table_reply` once it would not arrive. Build the
         # O(1) name→table index so this resolves each table by lookup, not a per-table rescan
         # (scalability-audit finding P12).
         tindex = L.build_table_index(org)
@@ -2969,7 +3081,18 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 _note_miss("table", n, searched, hinted=hinted)
         requested = {_bare_name(n) for n in ctx["tables"]} | set(ctx["tables"])
         schemas = {n: t.get("schema") for n, t in ctx["tables"].items() if isinstance(t, dict)}
-        kept_joins, other_joins = _compact_other_joins(ctx["relationships"], requested, schemas)
+        from semantic_model.models import table_key
+
+        # `table_key`, not the schema field alone: `public.customers` with no field still names its
+        # schema, and two such definitions are two tables.
+        seen_in: dict[str, set[str]] = {}
+        for sa in org.subject_areas:
+            for t in sa.tables_defined:
+                schema, bare = table_key(t.name, t.schema_name)
+                seen_in.setdefault(bare, set()).add(schema)
+        shared_names = frozenset(n for n, s in seen_in.items() if len(s) > 1)
+        kept_joins, other_joins = _split_other_joins(
+            ctx["relationships"], requested, schemas, shared_names)
         result: dict[str, Any] = {
             "datasource": profile,
             "organization": org.description or None,
@@ -2979,11 +3102,10 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
             # The two blocks this call used to compute and throw away. Without them the call whose
             # whole purpose is per-table detail returned columns and no way to join them — while
             # this tool's own description promised both. `relationships` carries every edge
-            # between two requested tables in full; edges to other tables travel compactly under
-            # `joins_to_other_tables` (#477). `metrics` is re-projected
+            # between two requested tables in full; tables they could also join are listed by name
+            # under `joins_to_other_tables` (#477, #747). `metrics` is re-projected
             # through `_metric_full` rather than shipped raw, because the loader's dump carries the
             # whole per-dialect `bindings` dict and this surface sends one engine's binding.
-            # Joins to tables the caller didn't request travel compactly (#477).
             "relationships": kept_joins,
             "metrics": [_metric_full(metrics[n][0], metrics[n][1], engine, n) for n in selected],
             **_metric_index_fields(metrics),
@@ -3001,6 +3123,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
             result["prompt_examples"] = pointer
         if dialect:
             result["dialect"] = dialect
+        _shorten_table_reply(result, fits)
     else:
         # Sized by the areas IN SCOPE, not by the whole datasource. The ladder and the budget are
         # unchanged (both out of this spec's scope); what changes is the count fed to the selector,
@@ -3016,7 +3139,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
         # wide model that starts in `mode="index"` (the case this optimizes) would pay a wasted
         # O(tables) index build it never uses.
         index = L.build_table_index(org) if mode == "full" else None
-        truncated = False
+        truncated = metrics_shed = False
         while True:
             result = _schema_payload(org, profile, mode, matched, metrics, L, scope, index=index,
                                      ambiguity_names=args.get("ambiguity_names"))
@@ -3024,7 +3147,7 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 result["prompt_examples"] = pointer
             if dialect:
                 result["dialect"] = dialect
-            if len(json.dumps(result, default=str)) <= _SCHEMA_CHAR_BUDGET:
+            if fits(result):
                 break
             nxt = _SCHEMA_MODE_DOWNGRADE[mode]
             if nxt is None:
@@ -3036,78 +3159,38 @@ def _tool_get_datasource_schema(args: dict[str, Any]) -> str:
                 truncated = True
                 if result.get("metrics"):
                     result["metrics"] = []
+                    metrics_shed = True
                 break
             mode, truncated = nxt, True
         result["requested_mode"] = requested_mode
         if truncated:
             result["truncated"] = True
+            if mode == "index" and scope.level == "area":
+                # The caller asked what the area holds and got a count for size. Its tables' names
+                # are what the advice below needs, so they come back unless even they don't fit.
+                by_name = index or L.build_table_index(org)
+                # A model can hold two areas of one name, and the reply lists both.
+                areas = [sa for sa in org.subject_areas if sa.name == scope.area]
+                for sa, entry in zip(areas, result["subject_areas"]):
+                    entry["tables"] = [{"name": L.display_name(org, t, index=by_name)}
+                                       for t in sa.tables_defined]
+                    if not fits(result):
+                        del entry["tables"]
             result["next_action"] = (
-                "Response was downgraded to fit the context budget. Request "
-                "specific tables via `dataset_names` or focus metrics with `query`."
+                "Response was downgraded to fit the context budget. Request specific tables via "
+                "`dataset_names`"
+                # With the metrics left out for size, a `query` would only be answered the same way.
+                + (", which also returns their metrics." if metrics_shed
+                   else " or focus metrics with `query`.")
             )
 
-    # Outside the size budget above, like `scope` below: it is bounded by the caller's own list,
-    # and shedding it would be the silent drop it exists to end.
     if unknown_metrics:
-        result["unknown_metric_names"] = unknown_metrics
         # Noted here, where the reply reports them, and not before: the table branch above can still
         # refuse, and that refusal carries no metric names for the row to claim.
         for i, entry in enumerate(unknown_metrics):
             searched = entry.get("did_you_mean", []) if i < _SUGGESTED_MISSES else None
             _note_miss("metric", entry["name"], searched)
-    # The boundary the never-hide guarantee is relative to. A guarantee stated against a scope is
-    # only honest if the reader can see which scope they got.
-    result["scope"] = {"level": scope.level, "area": scope.area, "tables": list(scope.tables)}
-    # What execute_sql must be sent back on a hosted deployment (#364).
-    result["model_version"] = model_version
-
-    # The prose rides INSIDE the JSON, as `domain_context` (#477): it used to follow the object as
-    # text, which a client's JSON parser rejects ("Extra data"), so a reply offloaded to a file
-    # couldn't be read back as one document.
-    parts: list[str] = []
-    # Domain context = the human's datasource.md narrative + the model-DERIVED summary
-    # (subject areas, conventions, decoded glossary) assembled fresh from the structured model.
-    # Source (datasource.md / USER_MEMORY.md text) comes from the DB under the DB backend, files
-    # otherwise — so a DB-only deploy reads no files at runtime.
-    from semantic_model import org_draft as _OD
-
-    # Two-level context: the shared COMPANY block from the deployment record + this datasource's own
-    # narrative + derived summary. All the text is read on ONE DB connection (see _context_sources). No
-    # record ⇒ compose_org_context degrades to the single-level output, so a deployment without a record
-    # is unaffected.
-    # Below the overview, the domain context is cut to what the call in hand needs (#419). It used
-    # to be the same ~25K characters on every tier, a third of everything a run of real questions
-    # received, and a question makes several schema calls. What stays on every tier is the
-    # narrative (`datasource.md`): its rules change answers, and a conversation can reach SQL
-    # without ever making the overview call, so it cannot depend on the client having seen it.
-    # What is cut is decided by the arguments alone, never by a guess about what the client
-    # already holds: the subject-area listing, which only the overview needs, and the datasource
-    # glossary entries that name none of the tables in scope. The company glossary stays whole:
-    # its terms are business vocabulary, not table names. The pointer says where the rest is.
-    scoped = _scope_tables(org, scope)
-    domain_context = _OD.compose_org_context(
-        record,
-        [org],
-        company_narrative=company_md,
-        source_narratives=[org_md_raw],
-        # Only the overview lists the areas, and there only when its JSON does not already carry
-        # them as `subject_areas`. Counts, the narrative and the glossary are duplicated nowhere.
-        with_area_list=scoped is None and "subject_areas" not in result,
-        glossary_tables=scoped,
-    )
-    if domain_context:
-        parts.append(f"## Domain context\n{domain_context}")
-        if scoped is not None:
-            parts.append(
-                "\nThis is the domain context for the tables in scope. Glossary terms for other "
-                "tables and the subject-area list come with `get_datasource_schema` called "
-                "without `area` or `dataset_names`."
-            )
-    user_mem = _distill_for_llm(user_md_raw)
-    if user_mem:
-        parts.append(f"\n## USER_MEMORY.md (cross-database preferences)\n{user_mem}")
-    if parts:
-        result["domain_context"] = "\n".join(parts).strip()
+    result.update(tail)
     return json.dumps(result, separators=REPLY_SEPARATORS, default=str)
 
 
@@ -5931,7 +6014,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "items": {"type": "string"},
                     "description": (
                         "Scope to these tables — full field-level detail, their joins, and the "
-                        "metrics that apply to them (no downgrade). Narrowest scope. Bare table "
+                        "metrics that apply to them. Narrowest scope. Bare table "
                         "names (no schema), exactly as listed; case-sensitive."
                     ),
                 },
@@ -5940,7 +6023,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "items": {"type": "string"},
                     "description": (
                         "With `dataset_names`: full detail for these column groups of a wide "
-                        "table. A wide table's reply lists its groups (description + column names) "
+                        "table. A wide table's reply lists its groups (description + column names, or a count if long) "
                         "and sends only key, metric and caveat columns in full; name a group to get "
                         "the rest. A bare group name applies to every requested table; "
                         "`table.group` to one."

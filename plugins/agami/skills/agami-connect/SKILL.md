@@ -1685,6 +1685,8 @@ Post its output as printed. Never count, time or round anything yourself, and ne
 
 Then, under the summary, the lines only this run knows (leave out any that don't apply). When the build's report listed joins worth a look (`## joins checked on the data`) or epoch date columns, say so in plain words, one line each.
 
+When `bash "${CLAUDE_PLUGIN_ROOT}/scripts/sm" context-check "<artifacts_dir>"` returns any `warnings`, one line: *"The background text sent with every answer is <shared_chars> characters; /agami-model can tidy it so each fact is said once."* (when only `repeated` is non-empty, drop the size and say *"some of it says the same thing twice"*).
+
 When 2g ran, one line from its answers: *"<k> answers recorded as yours; <n> questions left for the next reload."* (leave out the second clause when none are left).
 
 When 2f drafted the company description, show it too, in one line: *"Company (draft): <description>. Correct it in /agami-model."* After the block, state the datasource's one-line description from `datasource.yaml` — *"Agents will pick this datasource by: "<description>" — edit it any time with `sm set-description`."* If you generated it in 2f, say it is a draft. If it is empty (they skipped 1.4 C), say so in one line: an organization with several datasources routes questions by this line.

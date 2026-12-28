@@ -14,6 +14,10 @@ below corresponds to one such version.
 
 ### Added
 
+- **A consumer can put its own instructions first** (#747). `create_app` and `build_server` take
+  `lead_instructions`, served in front of agami-core's own instructions, which still follow in full.
+  Claude Code keeps only the first 4,096 characters of a server's instructions, so rules a consumer
+  appends with `extra_instructions` after agami-core's ~9,000 never reach it there.
 - **A deployed server asks search engines and AI crawlers to stay out, unless told otherwise.** Every
   response carries `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`, and
   `/robots.txt` is served without a token and disallows every path (gated, its 401 would have read to
@@ -154,6 +158,37 @@ below corresponds to one such version.
   of your own, and query the table instead of the view.
 
 ### Fixed
+
+- **A schema reply is sized to arrive** (#747). Some clients replace a tool result over about 50,000
+  characters with a short preview, and the model then answers without the schema it asked for.
+  `get_datasource_schema` measured its 60,000-character budget before adding the domain context, and
+  never measured a `dataset_names` reply at all. It now measures the whole reply against 45,000. An
+  overview steps down to a shorter mode as before, and an `area` call still names the area's tables
+  in the shortest one. A table reply replaces the column names of groups the call didn't open with
+  a count, largest first, until it fits. It then says so in `truncated` and `next_action`, with the
+  call that returns the rest. Columns sent in full, joins between the named tables, metrics,
+  ambiguities and domain rules are never shortened. A reply already under the budget is unchanged.
+- **A schema reply says less twice** (#747). `joins_to_other_tables` now only names the tables a
+  requested one could also join, as `{from, tables}`. It used to carry the keys and cardinality of
+  every one of those joins, which a statement can use only once it has that table's columns, and the
+  call that names the table returns both. A coded value's label is left out of the domain context
+  when it is blank or only repeats the code (`Draft` = Draft); the code itself is always listed.
+- **A table many tables join to is named once** (#747). In an overview, a table that 10 or more
+  tables join to across subject areas (`user` on a CRM model, where nearly every table records who
+  created a row) moves out of each table's list in `cross_area_relationships` into
+  `cross_area_hubs: {joined_from: {table: count}, note}`. On one CRM model it was half the map.
+- **The company summary is sent once** (#747). Onboarding writes the person's answer to the company
+  question as the summary in `organization.yaml` and inside `organization.md`, and every schema reply
+  carried both. The summary is now left out of the company context when `organization.md` already says
+  it word for word.
+- **`sm context-check` measures the hand-written text every schema reply carries** (#747): the company
+  summary, `organization.md` and `USER_MEMORY.md` together, and each `datasource.md`, against a 4,000
+  character target each, and lists any sentence written word for word in more than one of them.
+  `model_deploy` prints the same warnings; they never stop a deploy. `/agami-model` offers a "tidy" step
+  when there are any: it rewrites the files so each fact is said once, keeps everything that can change
+  a number, and shows the before and after for the person to accept. `organization-context-format.md`
+  now says where a rule that spans several databases goes (`organization.md`, once), and `/agami-connect`
+  mentions the check in its closing summary.
 
 - **A tool call refused for its argument shape now writes an activity-log row** (#413). On the HTTP
   server, a call whose arguments do not fit the tool's `inputSchema` (a value outside an enum, the

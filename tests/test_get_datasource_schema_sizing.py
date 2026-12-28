@@ -1,7 +1,7 @@
 """Smart get_datasource_schema — adaptive sizing by subject-area + char budget + metric ranking.
 
 The server (not the client) decides payload verbosity so one tool call fits the context window:
-`mode=auto` picks full/summary/index by subject-area count; a ~60K-char budget downgrades even a
+`mode=auto` picks full/summary/index by subject-area count; a 45K-char budget downgrades even a
 forced `full`; a `query` lexically ranks metrics. All decidable on a synthetic model here.
 """
 
@@ -140,7 +140,7 @@ def test_auto_index_for_large_model(monkeypatch, tmp_path):
 
 
 def test_char_budget_downgrades_forced_full(monkeypatch, tmp_path):
-    # 30 wide areas: full (all tables' get_table_context) blows the 60K budget, so even an
+    # 30 wide areas: full (all tables' get_table_context) blows the 45K budget, so even an
     # explicit mode=full must downgrade and flag truncated.
     prof = _run(monkeypatch, tmp_path, n_areas=30, tables_per_area=2, wide=True)
     head = _schema(prof, mode="full")

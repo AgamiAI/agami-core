@@ -302,3 +302,35 @@ def test_backfill_noop_when_target_is_local(tmp_path):
     model_deploy._backfill_org_id(store, "local")
     assert {r["org_id"] for r in store.query("SELECT org_id FROM datasource_model")} == {"local"}
     store.close()
+
+
+def test_a_long_company_text_is_a_warning_not_a_failure(tmp_path, monkeypatch, capsys):
+    """The text every reply carries is advice to tidy (#747); the deploy still succeeds."""
+    arts = tmp_path / "artifacts"
+    _write_model(arts, "demo")
+    (arts / "USER_MEMORY.md").write_text("Prefer fiscal-year over calendar. " * 200)
+    monkeypatch.setenv("AGAMI_DB_URL", "sqlite://" + str(tmp_path / "m.db"))
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(arts))
+    assert model_deploy.main([]) == 0
+    assert "model_deploy: The company text every reply carries is" in capsys.readouterr().err
+
+
+def test_a_background_file_that_will_not_decode_never_fails_the_deploy(tmp_path, monkeypatch, capsys):
+    """The check reads files the deploy itself does not (every profile's datasource.md), so it must
+    not be what fails a deploy that would otherwise succeed."""
+    arts = tmp_path / "artifacts"
+    _write_model(arts, "demo")
+    _write_model(arts, "other")
+    (arts / "other" / "datasource.md").write_bytes(b"caf\xe9\n")
+    monkeypatch.setenv("AGAMI_DB_URL", "sqlite://" + str(tmp_path / "m.db"))
+    monkeypatch.setenv("AGAMI_ARTIFACTS_DIR", str(arts))
+    assert model_deploy.main(["demo"]) == 0
+
+    from semantic_model import shared_text
+
+    def broken(_art):
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(shared_text, "check", broken)
+    assert model_deploy.main(["demo"]) == 0
+    assert "could not measure the background text: ValueError" in capsys.readouterr().err

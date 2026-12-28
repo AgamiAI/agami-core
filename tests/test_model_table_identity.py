@@ -310,9 +310,9 @@ def test_a_join_from_a_name_two_returned_tables_share_stays_whole():
     edge = {"from_table": "orders", "from_schema": "public", "from_column": "customer_id",
             "to_table": "customers", "to_schema": "public", "to_column": "id",
             "relationship": "many_to_one"}
-    kept, compact = tools._compact_other_joins(
+    kept, listed = tools._split_other_joins(
         [edge], {"orders"}, {"public.orders": "public", "archive.orders": "archive"})
-    assert kept == [edge] and compact == []
+    assert kept == [edge] and listed == []
 
 
 def test_an_area_referencing_a_table_without_a_schema_reaches_every_copy():
@@ -448,3 +448,24 @@ def test_both_copies_keep_their_identical_looking_joins(tmp_path, monkeypatch):
     ctx = tools._table_contexts(org, ["orders"], L, index=L.build_table_index(org))
     froms = sorted(r.get("from_schema") for r in ctx["relationships"] if r.get("to_table") == "customers")
     assert froms == ["archive", "public"]
+
+
+def test_a_name_two_schemas_share_inside_the_name_is_listed_qualified(tmp_path, monkeypatch):
+    """`public.customers` and `archive.customers`, schema written in the name only: a bare
+    `customers` passed back would return both, so the joins listing names the schema."""
+    org = m.Datasource(
+        datasource="acme",
+        storage_connections=[m.StorageConnection(name="c", storage_type="PostgreSQL")],
+        subject_areas=[m.SubjectArea(name="sales", tables_defined=[
+            _table("orders", "public", "customer_id"),
+            _table("public.customers", None),
+            _table("archive.customers", None),
+        ], relationships=[m.Relationship(
+            from_table="orders", from_schema="public", from_column="customer_id",
+            to_table="customers", to_schema="public", to_column="id", relationship="many_to_one")])],
+    )
+    # Straight from the files, the way the local skill reads it: the store would move each schema
+    # out of the name on write and hide the case.
+    monkeypatch.setattr(tools, "_load_org", lambda profile: org)
+    reply = _schema_reply("acme", dataset_names=["orders"])
+    assert reply["joins_to_other_tables"] == [{"from": "orders", "tables": ["public.customers"]}]
