@@ -412,7 +412,7 @@ def execute_args(sql: str, profile: str = PROFILE) -> dict:
     would have nothing to send — and a `null` would fail the transports' schema validation.
     """
     args = {"sql": sql, "datasource": profile}
-    version = tools._resolve_model_version(profile)
+    version = tools._model_version(profile)
     if version is not None:
         args["model_version"] = version
     return args

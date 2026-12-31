@@ -305,8 +305,8 @@ def test_one_query_resolves_the_model_version_once(declared, monkeypatch):
     """
     versions: list[str] = []
     loads: list[str] = []
-    real_version, real_load = tools._resolve_model_version, tools._load_org
-    monkeypatch.setattr(tools, "_resolve_model_version",
+    real_version, real_load = tools._resolve_model_pin, tools._load_org
+    monkeypatch.setattr(tools, "_resolve_model_pin",
                         lambda p: (versions.append(p), real_version(p))[1])
     monkeypatch.setattr(tools, "_load_org", lambda p: (loads.append(p), real_load(p))[1])
     monkeypatch.setattr(execute_sql, "_load_credentials",
@@ -376,8 +376,8 @@ def test_the_resolve_once_scope_does_not_outlive_its_request(declared, monkeypat
     """A memo that leaked across requests would pin a stale model version onto the next answer, which
     is a worse defect than the cost it saves. Outside a scope the resolver is a plain call-through."""
     versions: list[str] = []
-    real_version = tools._resolve_model_version
-    monkeypatch.setattr(tools, "_resolve_model_version",
+    real_version = tools._resolve_model_pin
+    monkeypatch.setattr(tools, "_resolve_model_pin",
                         lambda p: (versions.append(p), real_version(p))[1])
 
     token = tools.begin_request_cache()
@@ -441,7 +441,7 @@ def test_a_pre_model_refusal_never_loads_a_model(declared, monkeypatch, route, s
         raise AssertionError("a pre-model refusal must not resolve a model")
 
     monkeypatch.setattr(tools, "get_cached_org", _never)
-    monkeypatch.setattr(tools, "_resolve_model_version", _never)
+    monkeypatch.setattr(tools, "_resolve_model_pin", _never)
     monkeypatch.setattr(execute_sql, "_resolve_guard_model", _never)
 
     body = ROUTES[route](sql)

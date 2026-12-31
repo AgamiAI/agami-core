@@ -98,6 +98,7 @@ def write_datasource(
 ) -> None:
     """(Re)seed the serving rows for `datasource` from a loaded Datasource. Idempotent — clears
     the datasource's existing model rows first, so re-running the deploy reproduces the served model."""
+    _lock_model(store, datasource, org_id)
     for tbl in _MODEL_TABLES:
         # Scoped by org as well as datasource. Without the org predicate one tenant's redeploy would
         # clear EVERY tenant's rows for a same-named datasource — and `prod` is the name everyone uses.
@@ -155,7 +156,39 @@ def write_datasource(
                 "VALUES (?, ?, ?, ?, ?)",
                 (org_id, datasource, sa.name, _relationship_key(position, rdoc), json.dumps(rdoc)),
             )
+    _redate_live_version(store, datasource, org_id)
     store.commit()
+
+
+def _redate_live_version(store: Store, datasource: str, org_id: str) -> None:
+    """Move the live version's date in the transaction that replaces its rows; does not commit.
+
+    A server keeps its in-memory model under `live_model_pin`, and the new version is only written
+    at the end of a deploy. Without this, a copy read while these rows were landing, half of each
+    model, would be kept until then, and until the next deploy if this one died first (#784).
+
+    Only the live row: a database from before #364 can hold several, and dating them all alike would
+    change which one is live."""
+    version, _ = live_model_pin(store, datasource, org_id=org_id)
+    if version is not None:
+        store.execute(
+            "UPDATE model_version SET created_at = ? "
+            "WHERE org_id = ? AND datasource = ? AND version = ?",
+            (_version_stamp(), org_id, datasource, version),
+        )
+
+
+def _lock_model(store: Store, datasource: str, org_id: str) -> None:
+    """One writer at a time for a datasource's model rows and its version, until the commit.
+
+    Two deploys can overlap: every instance deploys as it boots. Unlocked, one could record its
+    version between the other's look at the live version and its commit, leaving servers on a model
+    those rows replaced, and their rows could land mixed (#784)."""
+    store.lock_until_commit("model", org_id, datasource)
+
+
+def _version_stamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def load_datasource(store: Store, datasource: str, org_id: str = DEFAULT_ORG) -> Datasource | None:
@@ -385,7 +418,8 @@ def write_model_version(
 
     Dated even when the caller passes no time, so no row is ambiguous to a reader that orders by
     date."""
-    stamp = created_at or datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    _lock_model(store, datasource, org_id)
+    stamp = created_at or _version_stamp()
     store.execute(
         "DELETE FROM model_version WHERE org_id = ? AND datasource = ?",
         (org_id, datasource),
@@ -454,12 +488,25 @@ def newest_model_version(store: Store, datasource: str, org_id: str = DEFAULT_OR
     them undated. Undated rows sort LAST explicitly: `DESC` alone puts NULLs first on Postgres and
     last on SQLite, so one old undated row would otherwise outrank every dated one in production.
     The next deploy removes the extras."""
+    return live_model_pin(store, datasource, org_id=org_id)[0]
+
+
+def live_model_pin(
+    store: Store, datasource: str, org_id: str = DEFAULT_ORG
+) -> tuple[str | None, str | None]:
+    """`newest_model_version`, with when that row was written: what an in-memory model is kept under.
+
+    The version alone does not say which rows it was read with. A deploy commits the model rows
+    before the version, so a read in between gets the next model under the current version's name,
+    and putting that version back later would find the wrong copy waiting for it (#784). The date
+    moves with every write of the rows and of the version, so the pair changes whenever the model
+    does. (None, None) when no version is recorded."""
     rows = store.query(
-        "SELECT version FROM model_version WHERE org_id = ? AND datasource = ? "
+        "SELECT version, created_at FROM model_version WHERE org_id = ? AND datasource = ? "
         "ORDER BY created_at IS NULL, created_at DESC, version DESC",
         (org_id, datasource),
     )
-    return rows[0]["version"] if rows else None
+    return (rows[0]["version"], rows[0]["created_at"]) if rows else (None, None)
 
 
 # ---------------------------------------------------------------------------

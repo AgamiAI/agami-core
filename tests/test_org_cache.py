@@ -18,7 +18,7 @@ import tools  # noqa: E402
 
 def test_loads_once_then_serves_warm(monkeypatch):
     calls = {"load": 0}
-    monkeypatch.setattr(tools, "_model_version", lambda profile: "v1")
+    monkeypatch.setattr(tools, "_model_pin", lambda profile: ("v1", None))
 
     def fake_load(profile):
         calls["load"] += 1
@@ -35,7 +35,7 @@ def test_loads_once_then_serves_warm(monkeypatch):
 def test_reloads_after_version_bump(monkeypatch):
     calls = {"load": 0}
     versions = iter(["v1", "v1", "v2"])
-    monkeypatch.setattr(tools, "_model_version", lambda profile: next(versions))
+    monkeypatch.setattr(tools, "_model_pin", lambda profile: (next(versions), None))
 
     def fake_load(profile):
         calls["load"] += 1
@@ -51,7 +51,7 @@ def test_reloads_after_version_bump(monkeypatch):
 
 
 def test_org_scoped_no_cross_tenant(monkeypatch):
-    monkeypatch.setattr(tools, "_model_version", lambda profile: "v1")
+    monkeypatch.setattr(tools, "_model_pin", lambda profile: ("v1", None))
 
     def fake_load(profile):
         return {"org_id": tools._current_org_id(), "profile": profile}

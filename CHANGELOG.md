@@ -76,6 +76,16 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A hosted server no longer rebuilds the semantic model for every query's safety check** (#784).
+  The check, and the engine check after it, now use the copy the server already keeps in memory for
+  the schema and the receipt. On a model with about 350 tables that is 4 statements to the store per
+  query instead of about 150. What is live is still read from the store on every query: a deploy
+  applies to the next one, and a copy in memory never stands in for a store that cannot answer. The
+  copy is also told apart by when its rows were last written, so one read while a deploy or a restore
+  was landing is never used by a query that starts after it. One company's model load no longer holds
+  up another's.
+- **Two deploys of one datasource that overlap on Postgres can no longer leave a mix of both models**
+  (#784). They now write one after the other, as they always did on SQLite.
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
   `./` source, but other marketplace readers prepend it and looked for the plugin under
   `plugins/plugins/agami`.

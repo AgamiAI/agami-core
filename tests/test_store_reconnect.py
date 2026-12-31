@@ -191,6 +191,20 @@ def test_a_dead_connection_mid_transaction_refuses_rather_than_reconnecting(fake
     assert fake_psycopg2 == [], "reconnected mid-transaction; the audit line would commit alone"
 
 
+def test_a_connection_that_dies_holding_a_lock_is_not_quietly_replaced(fake_psycopg2):
+    """The lock went with the connection, so carrying on would be carrying on without it."""
+    conn = _Conn()
+    store = _store(conn)
+    store.lock_until_commit("local", "main")
+    assert "pg_advisory_xact_lock" in conn.statements[-1]
+    conn.closed = True
+
+    with pytest.raises(_InterfaceError):
+        store.execute("DELETE FROM model_table")
+
+    assert fake_psycopg2 == [], "reconnected without the lock the caller is relying on"
+
+
 def test_committing_ends_the_transaction_so_the_next_statement_may_reconnect(fake_psycopg2):
     conn = _Conn()
     store = _store(conn)

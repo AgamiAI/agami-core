@@ -279,6 +279,17 @@ class Store:
         self.conn.rollback()
         self._mid_transaction = False
 
+    def lock_until_commit(self, *name: str) -> None:
+        """Hold the lock called `name` until this transaction ends, waiting for whoever has it.
+
+        For writers whose work spans rows that no single row lock covers. A no-op on SQLite, which
+        admits one writer at a time."""
+        if self.dialect != "postgres":
+            return
+        self.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", ("/".join(name),))
+        # Spelled as a read, but it leaves something to lose: on a new connection the lock is gone.
+        self._mid_transaction = True
+
     def close(self) -> None:
         self.conn.close()
         self._mid_transaction = False
