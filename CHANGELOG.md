@@ -49,6 +49,8 @@ below corresponds to one such version.
 
 ### Changed
 
+- **The licence and notice name the company, AgamiAI Inc.** They said "Agami AI", which is the name we go
+  by and not the legal one. The licence's terms are unchanged.
 - **The privacy page names `/agami-reconcile` beside `/agami-eval`** as the two commands that start
   the `claude` CLI as a child process, and says that a reconcile run with `--via mcp` gives that
   child agami's four MCP tools, `execute_sql` included, with no permission prompt.
