@@ -2677,12 +2677,13 @@ def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
     """(the model the store holds or None, whether the store itself failed), after one retry.
 
     The model is the server's in-memory copy when it has the live one (`tools.shared_org`, the copy
-    the schema and the receipt are served from): rebuilding a large model takes seconds, and it ran
-    on every query (#784). What is live is asked of the store every time, never remembered, so a
-    deploy applies to the next query and a store that cannot answer still refuses it.
+    the schema and the receipt are served from): rebuilding it takes several statements per subject
+    area, and ran on every query (#784). What is live is asked of the store every time, never
+    remembered, so a deploy applies to the next query, and a copy in memory never stands in for a
+    store that cannot answer.
 
     Raises only for a failure that is not the store's — the caller degrades that to disk as before."""
-    from model_store import live_model_pin
+    from model_store import list_datasources, live_model_pin
     from model_store import load_datasource as _load_db
     from store import Store
     from tools import _current_org_id, shared_org
@@ -2705,6 +2706,9 @@ def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
                 def load() -> Any:
                     return _load_db(store, profile, org_id=org_id)
 
+                if profile not in list_datasources(store, org_id=org_id):
+                    # The version row can outlive the model, and a copy in memory must not.
+                    return None, False
                 pin = live_model_pin(store, profile, org_id=org_id)
                 if pin[0] is None:
                     # Nothing recorded says when this model changes, so no copy of it can be kept.
@@ -3676,9 +3680,9 @@ def execute_guarded(
                 return _envelope("refused", refusal=mismatch,
                                  receipt=_refusal_receipt(mismatch, received_sql, profile))
         # The model's schema for the Postgres-wire engines, so a bare table name resolves (#258). From
-        # the model the pass above already resolved and published, never a second load: that is a
-        # full DB or disk read per query, and on a deployment with the pass off there is no model in
-        # hand to read, so nothing is set there and a bare name fails exactly as before.
+        # the model the pass above already resolved and published, never a second lookup: that is
+        # another read of the store per query, and on a deployment with the pass off there is no
+        # model in hand to read, so nothing is set there and a bare name fails exactly as before.
         schemas = _search_path_schemas(_guard_model.get())
         if schemas and str(creds.get("type", "")).lower() in _SEARCH_PATH_ENGINES:
             creds = {**creds, _SEARCH_PATH_KEY: schemas}

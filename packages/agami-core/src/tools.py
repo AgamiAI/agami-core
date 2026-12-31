@@ -1005,14 +1005,17 @@ def _credential_org_id() -> str:
 # process per query and does NOT share this (its win is the Slice-1 GuardContext, not a cross-query cache).
 _ORG_CACHE: dict[tuple[str, str, str, "str | None"], Any] = {}
 # Tool handlers now run in parallel worker threads (mcp_http off-loads them), so this process-global
-# cache is genuinely concurrent. The lock keeps a miss provably race-free: the fast path (a hit) stays
-# lock-free, and only concurrent misses serialize — one loads, the rest double-check and reuse it,
-# which also avoids the eviction loop mutating the dict while another thread iterates it.
+# cache is genuinely concurrent. The fast path (a hit) stays lock-free. Concurrent misses on ONE
+# datasource serialize on its own load lock — one loads, the rest double-check and reuse it — so one
+# org's slow load never holds up another org's query. `_ORG_CACHE_LOCK` covers only the dicts
+# themselves, so the eviction loop never iterates one that another thread is changing.
 _ORG_CACHE_LOCK = threading.Lock()
+# One per (org_id, datasource) that has a recorded version, so as bounded as what is deployed.
+_ORG_LOAD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 
 def get_cached_org(profile: str):
-    """Load the semantic model for `profile`, cached per process and keyed (org, datasource, version).
+    """Load the semantic model for `profile`, cached per process; see `_ORG_CACHE` for the key.
     Reuses one Datasource across the loads within a query AND across queries, until the model version
     changes; a cache miss falls back to a fresh `_load_org`."""
     pin = _model_pin(profile)  # cheap: one DB row / dir listing, not a full model load
@@ -1036,24 +1039,28 @@ def shared_org(
 ) -> Any:
     """The process's one copy of the model `pin` names, from `load()` on a miss.
 
-    `pin` must be read BEFORE `load` reads the rows, so a deploy landing in between leaves new
-    content under the old pin, which the next call no longer asks for. A `None` from `load` (no such
-    model) is handed back and not kept. `pin[0]` must not be None: see `get_cached_org`."""
+    `pin` must be read BEFORE `load` reads the rows. Rows landing in between move the live pin with
+    them (`model_store.write_datasource`), so what was read is left under one the next call no longer
+    asks for. A `None` from `load` (no such model) is handed back and not kept. `pin[0]` must not be
+    None: see `get_cached_org`."""
     key = (org_id, profile, *pin)
     cached = _ORG_CACHE.get(key)  # fast path: a hit is a single atomic dict.get, no lock
     if cached is not None:
         return cached
     with _ORG_CACHE_LOCK:
+        load_lock = _ORG_LOAD_LOCKS.setdefault((org_id, profile), threading.Lock())
+    with load_lock:
         cached = _ORG_CACHE.get(key)  # double-check: another thread may have loaded it meanwhile
         if cached is not None:
             return cached
         org = load()
         if org is None:
             return None
-        # Drop any stale (org, datasource) entry at a previous version so the cache stays bounded.
-        for stale in [k for k in _ORG_CACHE if k[0] == org_id and k[1] == profile and k != key]:
-            del _ORG_CACHE[stale]
-        _ORG_CACHE[key] = org
+        with _ORG_CACHE_LOCK:
+            # Drop any stale (org, datasource) entry at a previous version so the cache stays bounded.
+            for stale in [k for k in _ORG_CACHE if k[0] == org_id and k[1] == profile and k != key]:
+                del _ORG_CACHE[stale]
+            _ORG_CACHE[key] = org
         return org
 
 
