@@ -184,7 +184,7 @@ def test_nothing_recorded_means_nothing_to_be_stale_against(served, monkeypatch)
     store = Store.from_env()
     store.run_migrations()
     store.close()
-    assert tools._resolve_model_version("demo") is None
+    assert tools._model_version("demo") is None
     with pytest.raises(_Reached):
         _run()
 
@@ -192,7 +192,7 @@ def test_nothing_recorded_means_nothing_to_be_stale_against(served, monkeypatch)
 def test_an_unreadable_version_is_logged_not_silent(served, caplog):
     # No migrations: the store opens and the query fails. The check stands aside, and says so.
     with caplog.at_level("WARNING", logger=tools.__name__):
-        assert tools._resolve_model_version("demo") is None
+        assert tools._model_version("demo") is None
     assert "model_version unavailable" in caplog.text
 
 
@@ -220,7 +220,7 @@ def test_a_store_that_will_not_open_is_logged_not_raised(served, monkeypatch, ca
     # The audit gate owns refusing on an unusable store; the version lookup only stands aside.
     monkeypatch.setenv("AGAMI_DB_URL", "mysql://your-cluster.example/agami")
     with caplog.at_level("WARNING", logger=tools.__name__):
-        assert tools._resolve_model_version("demo") is None
+        assert tools._model_version("demo") is None
     assert "model_version unavailable" in caplog.text
 
 

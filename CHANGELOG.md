@@ -76,6 +76,12 @@ below corresponds to one such version.
 
 ### Fixed
 
+- **A hosted server no longer rebuilds the semantic model for every query's safety check** (#784).
+  The check now uses the copy the server already keeps in memory for the schema and the receipt, so
+  on a large model it takes milliseconds instead of seconds. The live version is still read from the
+  store on every query: a deploy applies to the next one, and a store that cannot answer still
+  refuses it. The in-memory copy is now also told apart by when its version was written, so putting
+  an earlier version back can never bring back a copy read while a later one was being deployed.
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
   `./` source, but other marketplace readers prepend it and looked for the plugin under
   `plugins/plugins/agami`.

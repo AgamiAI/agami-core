@@ -1857,12 +1857,11 @@ _last_outcome: ContextVar[tuple[str, str | None, str | None, int | None] | None]
 )
 
 # The semantic model `_model_safety` resolved for THIS call, so the receipt describes the model the
-# gates actually consulted rather than one re-resolved a moment later — and so the hosted path loads
-# it ONCE per query rather than twice (`_resolve_guard_model` is a full DB or disk load and is not
-# cached at this layer). A ContextVar for the same reason as the two above: the in-process path runs
-# tool handlers on worker threads, so a module global would race. `execute_guarded` clears it on
-# entry, which is the load-bearing half — a model left behind by an earlier call must never describe
-# this one.
+# gates actually consulted rather than one re-resolved a moment later, which a deploy landing in
+# between could make a different model. A ContextVar for the same reason as the two above: the
+# in-process path runs tool handlers on worker threads, so a module global would race.
+# `execute_guarded` clears it on entry, which is the load-bearing half — a model left behind by an
+# earlier call must never describe this one.
 #
 # `_model_safety` cannot simply return it. Its `(sql, verdict)` two-tuple is unpacked by
 # `execute_guarded` and by the enumeration sentinel, and widening the contract of the safety pass to
@@ -2677,10 +2676,16 @@ def _is_store_error(exc: BaseException) -> bool:
 def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
     """(the model the store holds or None, whether the store itself failed), after one retry.
 
+    The model is the server's in-memory copy when it has the live one (`tools.shared_org`, the copy
+    the schema and the receipt are served from): rebuilding a large model takes seconds, and it ran
+    on every query (#784). What is live is asked of the store every time, never remembered, so a
+    deploy applies to the next query and a store that cannot answer still refuses it.
+
     Raises only for a failure that is not the store's — the caller degrades that to disk as before."""
+    from model_store import live_model_pin
     from model_store import load_datasource as _load_db
     from store import Store
-    from tools import _current_org_id
+    from tools import _current_org_id, shared_org
 
     for attempt in (1, 2):
         try:
@@ -2695,7 +2700,16 @@ def _load_guard_model_from_store(profile: str) -> tuple[Any | None, bool]:
                 # multi-tenant server it finds nothing for EVERY tenant, and the fail-closed rule
                 # below then refuses every query. `_default_org`'s own docstring states the contract
                 # this restores: the write and read org "MUST agree".
-                return _load_db(store, profile, org_id=_current_org_id()), False
+                org_id = _current_org_id()
+
+                def load() -> Any:
+                    return _load_db(store, profile, org_id=org_id)
+
+                pin = live_model_pin(store, profile, org_id=org_id)
+                if pin[0] is None:
+                    # Nothing recorded says when this model changes, so no copy of it can be kept.
+                    return load(), False
+                return shared_org(org_id, profile, pin, load), False
             finally:
                 store.close()
         except Exception as exc:
@@ -2756,7 +2770,7 @@ def _resolve_guard_model_checked(profile: str) -> tuple[Any | None, bool]:
         # (here and in `_engine_mismatch`) with nothing kept. The key carries a token that changes
         # when any YAML under the root changes, so an edited model is read again on the next call;
         # `None` is never cached, so a model that is absent now is looked for again next time. The
-        # hosted path above is not memoized: its version token belongs to the store (ACE-028).
+        # hosted path above keeps its copy in `tools.shared_org`, under the store's own version.
         key = (profile, str(root), _disk_model_token(root))
         with _MODEL_MEMO_LOCK:
             hit = _MODEL_MEMO.get(key)

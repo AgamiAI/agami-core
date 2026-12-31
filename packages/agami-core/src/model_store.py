@@ -454,12 +454,24 @@ def newest_model_version(store: Store, datasource: str, org_id: str = DEFAULT_OR
     them undated. Undated rows sort LAST explicitly: `DESC` alone puts NULLs first on Postgres and
     last on SQLite, so one old undated row would otherwise outrank every dated one in production.
     The next deploy removes the extras."""
+    return live_model_pin(store, datasource, org_id=org_id)[0]
+
+
+def live_model_pin(
+    store: Store, datasource: str, org_id: str = DEFAULT_ORG
+) -> tuple[str | None, str | None]:
+    """`newest_model_version`, with when that row was written: what an in-memory model is kept under.
+
+    The version alone does not say which write it came from. A deploy commits the model rows before
+    the version, so a read in between gets the next model under the current version's name, and
+    putting that version back later would find the wrong copy waiting for it (#784). Every write of
+    the version is dated, so the pair never repeats. (None, None) when no version is recorded."""
     rows = store.query(
-        "SELECT version FROM model_version WHERE org_id = ? AND datasource = ? "
+        "SELECT version, created_at FROM model_version WHERE org_id = ? AND datasource = ? "
         "ORDER BY created_at IS NULL, created_at DESC, version DESC",
         (org_id, datasource),
     )
-    return rows[0]["version"] if rows else None
+    return (rows[0]["version"], rows[0]["created_at"]) if rows else (None, None)
 
 
 # ---------------------------------------------------------------------------

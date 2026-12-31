@@ -717,11 +717,17 @@ def _model_version(profile: str) -> str | None:
     Resolved at most ONCE per request per profile: on the hosted path this opens a database
     connection, and the callers within one query are several (`get_cached_org` in each model
     consumer, plus the receipt's own pin)."""
-    return _request_cached(("model_version", profile), lambda: _resolve_model_version(profile))
+    return _model_pin(profile)[0]
 
 
-def _resolve_model_version(profile: str) -> str | None:
-    """`_model_version` without the per-request memo — the actual lookup, split out so the memo has
+def _model_pin(profile: str) -> tuple[str | None, str | None]:
+    """The model version and when it was written (`model_store.live_model_pin`), once per request.
+    The time is None locally, where the version names a snapshot directory."""
+    return _request_cached(("model_pin", profile), lambda: _resolve_model_pin(profile))
+
+
+def _resolve_model_pin(profile: str) -> tuple[str | None, str | None]:
+    """`_model_pin` without the per-request memo — the actual lookup, split out so the memo has
     something to wrap and so a caller that genuinely wants a fresh read has one to call."""
     from store import Store
 
@@ -735,23 +741,23 @@ def _resolve_model_version(profile: str) -> str | None:
         store = Store.from_env()
     except Exception as e:
         _LOG.warning("model_version unavailable for %r: %s", profile, type(e).__name__)
-        return None
+        return None, None
     if store is not None:
-        from model_store import newest_model_version
+        from model_store import live_model_pin
 
         try:
-            return newest_model_version(store, profile, org_id=_current_org_id())
+            return live_model_pin(store, profile, org_id=_current_org_id())
         except Exception as e:
             _LOG.warning("model_version unavailable for %r: %s", profile, type(e).__name__)
-            return None
+            return None, None
         finally:
             store.close()
     try:
         from semantic_model import snapshot as SN
 
-        return SN.newest_version(resolve_artifacts_dir() / profile)
+        return SN.newest_version(resolve_artifacts_dir() / profile), None
     except Exception:
-        return None
+        return None, None
 
 
 def _example_refusal(args: dict[str, Any], profile: str) -> Refusal | None:
@@ -993,10 +999,11 @@ def _credential_org_id() -> str:
 
 # Per-process semantic-model cache (ACE-045). The long-lived server loads the whole model 2-3x per query
 # (_resolve_units + _resolve_receipt) and re-loads it every query; caching serves it warm across queries and
-# users. Keyed (org_id, datasource, model_version): org-scoped so a multi-tenant server never serves one org's
-# model to another, and invalidated when the model version bumps. The execute_sql subprocess is a fresh process
-# per query and does NOT share this (its win is the Slice-1 GuardContext, not a cross-query cache).
-_ORG_CACHE: dict[tuple[str, str, "str | None"], Any] = {}
+# users. Keyed (org_id, datasource, model_version, when that version was written): org-scoped so a multi-tenant
+# server never serves one org's model to another, and invalidated by every deploy or restore. The hosted safety
+# pass reads it too (`execute_sql._load_guard_model_from_store`, #784). The execute_sql subprocess is a fresh
+# process per query and does NOT share this (its win is the Slice-1 GuardContext, not a cross-query cache).
+_ORG_CACHE: dict[tuple[str, str, str, "str | None"], Any] = {}
 # Tool handlers now run in parallel worker threads (mcp_http off-loads them), so this process-global
 # cache is genuinely concurrent. The lock keeps a miss provably race-free: the fast path (a hit) stays
 # lock-free, and only concurrent misses serialize — one loads, the rest double-check and reuse it,
@@ -1008,9 +1015,9 @@ def get_cached_org(profile: str):
     """Load the semantic model for `profile`, cached per process and keyed (org, datasource, version).
     Reuses one Datasource across the loads within a query AND across queries, until the model version
     changes; a cache miss falls back to a fresh `_load_org`."""
-    version = _model_version(profile)  # cheap: one DB row / dir listing, not a full model load
+    pin = _model_pin(profile)  # cheap: one DB row / dir listing, not a full model load
     org_id = _current_org_id()
-    if version is None:
+    if pin[0] is None:
         # No version to detect a model change by (e.g. file mode with no snapshot) — so nothing may
         # be cached ACROSS requests, or we could serve a stale model. The DB-backed server always has
         # a version and never takes this branch.
@@ -1021,7 +1028,18 @@ def get_cached_org(profile: str):
         # full loads of the same YAML. Before this, an unversioned local install paid one per
         # consumer on every query.
         return _request_cached(("org", org_id, profile), lambda: _load_org(profile))
-    key = (org_id, profile, version)
+    return shared_org(org_id, profile, pin, lambda: _load_org(profile))
+
+
+def shared_org(
+    org_id: str, profile: str, pin: tuple[str | None, str | None], load: Callable[[], Any]
+) -> Any:
+    """The process's one copy of the model `pin` names, from `load()` on a miss.
+
+    `pin` must be read BEFORE `load` reads the rows, so a deploy landing in between leaves new
+    content under the old pin, which the next call no longer asks for. A `None` from `load` (no such
+    model) is handed back and not kept. `pin[0]` must not be None: see `get_cached_org`."""
+    key = (org_id, profile, *pin)
     cached = _ORG_CACHE.get(key)  # fast path: a hit is a single atomic dict.get, no lock
     if cached is not None:
         return cached
@@ -1029,7 +1047,9 @@ def get_cached_org(profile: str):
         cached = _ORG_CACHE.get(key)  # double-check: another thread may have loaded it meanwhile
         if cached is not None:
             return cached
-        org = _load_org(profile)
+        org = load()
+        if org is None:
+            return None
         # Drop any stale (org, datasource) entry at a previous version so the cache stays bounded.
         for stale in [k for k in _ORG_CACHE if k[0] == org_id and k[1] == profile and k != key]:
             del _ORG_CACHE[stale]
