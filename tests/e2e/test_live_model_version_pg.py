@@ -13,6 +13,8 @@ belong beside the warehouse the role-floor test reasons about.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -34,6 +36,7 @@ if not harness.PG_ENABLED:
 
 import model_store  # noqa: E402
 import psycopg2  # noqa: E402
+from semantic_model import models as m  # noqa: E402
 from store import Store  # noqa: E402
 
 UNDATED_OLD = "ffff00000000"
@@ -92,3 +95,106 @@ def test_writing_a_version_leaves_one_dated_row_on_postgres(store):
     rows = store.query("SELECT version, created_at FROM model_version WHERE datasource = 'main'")
     assert [r["version"] for r in rows] == [DATED_LIVE]
     assert rows[0]["created_at"]
+
+
+# --- overlapping deploys (#784) ------------------------------------------------------------------
+# Only here can two deploys of one datasource overlap: SQLite admits one writer at a time.
+
+
+def _model(table: str) -> m.Datasource:
+    column = m.Column(name="id", type="integer")
+    declared = m.Table(
+        name=table,
+        schema="public",
+        storage_connection="c",
+        grain=["id"],
+        description=table,
+        columns=[column],
+    )
+    return m.Datasource(
+        datasource="Shop",
+        storage_connections=[m.StorageConnection(name="c", storage_type="PostgreSQL")],
+        subject_areas=[m.SubjectArea(name="sales", tables_defined=[declared])],
+    )
+
+
+class _Deploy:
+    """One writer call on its own connection and thread, optionally held just before it commits."""
+
+    def __init__(self, store: Store, write, *args, hold: bool = False) -> None:
+        self.store = Store.connect(store._url)
+        self.pid = self.store.query("SELECT pg_backend_pid() AS pid")[0]["pid"]
+        self.store.rollback()
+        self.at_commit, self.go = threading.Event(), threading.Event()
+        self.error: Exception | None = None
+        if hold:
+            commit = self.store.commit
+
+            def held() -> None:
+                self.at_commit.set()
+                self.go.wait(30)
+                commit()
+
+            self.store.commit = held
+
+        def run() -> None:
+            try:
+                write(self.store, "main", *args)
+            except Exception as exc:  # noqa: BLE001 — reported by `finish`, on the test's thread
+                self.error = exc
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def settle(self, watcher: Store) -> None:
+        """Until the call is over, or waiting for another deploy."""
+        deadline = time.monotonic() + 30
+        while self.thread.is_alive():
+            blocked = watcher.query(
+                "SELECT cardinality(pg_blocking_pids(?)) AS n", (self.pid,)
+            )[0]["n"]
+            watcher.rollback()
+            if blocked:
+                return
+            assert time.monotonic() < deadline, "the deploy neither finished nor waited"
+            time.sleep(0.02)
+
+    def finish(self) -> None:
+        self.go.set()
+        self.thread.join(30)
+        self.store.close()
+        assert not self.thread.is_alive()
+        assert self.error is None, self.error
+
+
+def test_overlapping_first_deploys_never_change_the_rows_under_a_live_version(store):
+    # With no version yet there is nothing to re-date. If the other deploy could record its version
+    # meanwhile, a server would keep the model it read then after these rows had replaced it.
+    model_store.write_datasource(store, "main", _model("secrets"))
+    second = _Deploy(store, model_store.write_datasource, _model("orders"), hold=True)
+    assert second.at_commit.wait(30)
+    first = _Deploy(store, model_store.write_model_version, DATED_LIVE)
+    first.settle(store)
+    before = model_store.live_model_pin(store, "main")
+    store.rollback()
+
+    second.finish()
+    first.finish()
+
+    after = model_store.live_model_pin(store, "main")
+    assert after[0] == DATED_LIVE
+    assert before == (None, None) or before != after
+
+
+def test_overlapping_deploys_leave_one_model_not_a_mix_of_both(store):
+    model_store.write_datasource(store, "main", _model("customers"))
+    first = _Deploy(store, model_store.write_datasource, _model("secrets"), hold=True)
+    assert first.at_commit.wait(30)
+    second = _Deploy(store, model_store.write_datasource, _model("orders"))
+    second.settle(store)
+
+    first.finish()
+    second.finish()
+
+    tables = store.query("SELECT name FROM model_table WHERE datasource = 'main'")
+    assert [t["name"] for t in tables] == ["orders"]

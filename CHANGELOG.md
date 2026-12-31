@@ -84,6 +84,8 @@ below corresponds to one such version.
   copy is also told apart by when its rows were last written, so one read while a deploy or a restore
   was landing is never used by a query that starts after it. One company's model load no longer holds
   up another's.
+- **Two deploys of one datasource that overlap on Postgres can no longer leave a mix of both models**
+  (#784). They now write one after the other, as they always did on SQLite.
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
   `./` source, but other marketplace readers prepend it and looked for the plugin under
   `plugins/plugins/agami`.

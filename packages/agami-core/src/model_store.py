@@ -98,6 +98,7 @@ def write_datasource(
 ) -> None:
     """(Re)seed the serving rows for `datasource` from a loaded Datasource. Idempotent — clears
     the datasource's existing model rows first, so re-running the deploy reproduces the served model."""
+    _lock_model(store, datasource, org_id)
     for tbl in _MODEL_TABLES:
         # Scoped by org as well as datasource. Without the org predicate one tenant's redeploy would
         # clear EVERY tenant's rows for a same-named datasource — and `prod` is the name everyone uses.
@@ -168,18 +169,22 @@ def _redate_live_version(store: Store, datasource: str, org_id: str) -> None:
 
     Only the live row: a database from before #364 can hold several, and dating them all alike would
     change which one is live."""
-    while True:
-        version, _ = live_model_pin(store, datasource, org_id=org_id)
-        if version is None:
-            return
-        moved = store.execute(
+    version, _ = live_model_pin(store, datasource, org_id=org_id)
+    if version is not None:
+        store.execute(
             "UPDATE model_version SET created_at = ? "
             "WHERE org_id = ? AND datasource = ? AND version = ?",
             (_version_stamp(), org_id, datasource, version),
         )
-        # None moved: an overlapping deploy replaced that version since it was read. Go again.
-        if moved.rowcount:
-            return
+
+
+def _lock_model(store: Store, datasource: str, org_id: str) -> None:
+    """One writer at a time for a datasource's model rows and its version, until the commit.
+
+    Two deploys can overlap: every instance deploys as it boots. Unlocked, one could record its
+    version between the other's look at the live version and its commit, leaving servers on a model
+    those rows replaced, and their rows could land mixed (#784)."""
+    store.lock_until_commit("model", org_id, datasource)
 
 
 def _version_stamp() -> str:
@@ -413,6 +418,7 @@ def write_model_version(
 
     Dated even when the caller passes no time, so no row is ambiguous to a reader that orders by
     date."""
+    _lock_model(store, datasource, org_id)
     stamp = created_at or _version_stamp()
     store.execute(
         "DELETE FROM model_version WHERE org_id = ? AND datasource = ?",
