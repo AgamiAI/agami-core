@@ -12,6 +12,8 @@ below corresponds to one such version.
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-31
+
 ### Added
 
 - **A deployed server asks search engines and AI crawlers to stay out, unless told otherwise.** Every

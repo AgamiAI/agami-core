@@ -7,7 +7,7 @@
   },
   "metadata": {
     "description": "The governance layer between AI and your data. A semantic layer built by AI agents and approved by your team: every join approved, every metric signed off, and the SQL behind every answer. agami-core runs locally and makes no network calls of its own.",
-    "version": "0.10.0",
+    "version": "0.10.1",
     "tags": ["data", "sql", "governance", "governance-layer", "semantic-layer", "semantic-model", "local-first", "fair-code"],
     "repository": "https://github.com/AgamiAI/agami-core",
     "license": "LicenseRef-Agami-FUL"
@@ -17,7 +17,7 @@
       "name": "agami-core",
       "source": "./plugins/agami",
       "description": "The governance layer between AI and your database. Every join is FK-derived or approved by your team, every metric is signed off, and every answer ships a receipt with the SQL and the model version. Runs on your machine through Claude's Bash, Read, and Write tools. No MCP server needed; an optional local MCP server works with Claude Desktop.",
-      "version": "0.10.0",
+      "version": "0.10.1",
       "keywords": ["database", "governance", "governance-layer", "semantic-layer", "semantic-model", "sql", "postgres", "snowflake"],
       "category": "data"
     }
