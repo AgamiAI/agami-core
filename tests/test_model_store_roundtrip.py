@@ -382,6 +382,46 @@ def test_replacing_the_rows_redates_the_live_version_and_no_other():
     s.close()
 
 
+def test_the_redate_follows_a_version_another_deploy_replaced_meanwhile(monkeypatch):
+    # Two deploys can overlap. The version read here can be gone by the time its date is moved, and
+    # moving nothing would leave servers on the copy they hold while the rows underneath changed.
+    s = Store.connect("sqlite://")
+    s.run_migrations()
+    model_store.write_model_version(s, "main", "v2", "2026-01-01T00:00:00")
+    real = model_store.live_model_pin
+    answers = [("v1", "2025-01-01T00:00:00")]  # what was live before the other deploy committed
+    monkeypatch.setattr(
+        model_store,
+        "live_model_pin",
+        lambda *a, **k: answers.pop() if answers else real(*a, **k),
+    )
+
+    model_store.write_datasource(s, "main", Datasource.model_validate(FULL_ORG))
+
+    version, created_at = real(s, "main")
+    assert version == "v2" and created_at > "2026-01-01T00:00:00"
+    s.close()
+
+
+def test_rows_never_land_without_their_redate(tmp_path, monkeypatch):
+    # One transaction: rows committed under an unmoved date are what a server would not notice.
+    url = f"sqlite:///{tmp_path / 'store.db'}"
+    s = Store.connect(url)
+    s.run_migrations()
+
+    def dies(*args, **kwargs):
+        raise RuntimeError("the deploy died here")
+
+    monkeypatch.setattr(model_store, "_redate_live_version", dies)
+    with pytest.raises(RuntimeError):
+        model_store.write_datasource(s, "main", Datasource.model_validate(FULL_ORG))
+    s.close()
+
+    s = Store.connect(url)
+    assert model_store.load_datasource(s, "main") is None
+    s.close()
+
+
 def test_tools_serve_memory_and_version_from_db_no_files(tmp_path, monkeypatch):
     # The spec's "no tool reads a file at runtime": domain context + the receipt version pin come
     # from the DB, with NO artifacts dir on disk.

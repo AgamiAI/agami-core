@@ -82,7 +82,8 @@ below corresponds to one such version.
   query instead of about 150. What is live is still read from the store on every query: a deploy
   applies to the next one, and a copy in memory never stands in for a store that cannot answer. The
   copy is also told apart by when its rows were last written, so one read while a deploy or a restore
-  was landing is never kept. One company's model load no longer holds up another's.
+  was landing is never used by a query that starts after it. One company's model load no longer holds
+  up another's.
 - **`.claude-plugin/marketplace.json` no longer sets `pluginRoot`.** Claude Code ignores it for a
   `./` source, but other marketplace readers prepend it and looked for the plugin under
   `plugins/plugins/agami`.
